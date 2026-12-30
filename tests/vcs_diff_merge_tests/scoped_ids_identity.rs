@@ -406,3 +406,103 @@ fn divergent_rename_next_to_an_identical_copy_names_every_possible_target() {
         assert_eq!(paths(&merge(label, &base, &theirs, &ours)), [several, one]);
     }
 }
+
+#[test]
+fn reusing_old_page_name_does_not_redirect_background_edit_to_new_page() {
+    let page_with_bg = |name: &str, bg: &str, frame: &str, inner: &str| {
+        format!(
+            "page \"{name}\" id=\"main\" bg={bg} {{\n  artboard \"{frame}\" id=\"{frame}\" w=400 h=300 {{\n{inner}\n  }}\n}}\n"
+        )
+    };
+    let orig = page_with_bg("Home", "#111111", "home", &rect("hero", 40));
+    let revised = page_with_bg("Home revised", "#111111", "home", &rect("hero", 40));
+    let fresh_home = page_with_bg("Home", "#222222", "fresh", &rect("banner", 80));
+    let edited_bg = page_with_bg("Home", "#336699", "home", &rect("hero", 40));
+
+    for (label, load) in LOADERS {
+        let base = load(&[("screens/home.akd", &orig)]);
+        let ours = load(&[
+            ("screens/home.akd", &revised),
+            ("screens/new-home.akd", &fresh_home),
+        ]);
+        let theirs = load(&[("screens/home.akd", &edited_bg)]);
+        for (o, t) in [(&ours, &theirs), (&theirs, &ours)] {
+            let merged = merge(label, &base, o, t);
+            assert_clean(label, &merged);
+            let kept_revised = page_named(label, &merged.document, "Home revised");
+            let kept_fresh = page_named(label, &merged.document, "Home");
+            assert_eq!(
+                kept_revised.background.map(|c| c.to_hex_string()),
+                Some("#336699".to_owned()),
+                "{label}: background edit must land on Home revised"
+            );
+            assert_eq!(
+                kept_fresh.background.map(|c| c.to_hex_string()),
+                Some("#222222".to_owned()),
+                "{label}: brand-new Home page must keep its own background"
+            );
+        }
+    }
+}
+
+#[test]
+fn copy_plus_trimmed_rename_does_not_silently_apply_edits_to_copy() {
+    let base_home = page(
+        "Home",
+        "main",
+        "screen",
+        &format!("{}\n{}", rect("card", 100), rect("extra", 50)),
+    );
+    let trimmed_home = page("Home", "main", "screen", &rect("card", 100));
+    let edited_home = page(
+        "Home edited",
+        "main",
+        "screen",
+        &format!("{}\n{}", rect("card", 160), rect("extra", 50)),
+    );
+    let settings = page("Settings", "prefs", "settings", &rect("toggle", 50));
+
+    for (label, load) in LOADERS {
+        let base = load(&[
+            ("screens/home.akd", &base_home),
+            ("screens/settings.akd", &settings),
+        ]);
+        let ours = load(&[
+            ("screens/copy.akd", &base_home),
+            ("screens/renamed.akd", &trimmed_home),
+            ("screens/settings.akd", &settings),
+        ]);
+        let theirs = load(&[
+            ("screens/home.akd", &edited_home),
+            ("screens/settings.akd", &settings),
+        ]);
+        // Without a concurrent edit on the removed file, copy + trimmed rename merges cleanly.
+        let one_sided = merge(label, &base, &ours, &base);
+        assert_clean(label, &one_sided);
+
+        for (o, t) in [(&ours, &theirs), (&theirs, &ours)] {
+            match merge_scenes(&base, o, t) {
+                Ok(merged) => {
+                    validate_document_invariants(&merged.document)
+                        .unwrap_or_else(|e| panic!("{label}: {e}"));
+                    assert!(
+                        !merged.conflicts.is_empty(),
+                        "{label}: ambiguous copy + trimmed rename vs edit must conflict instead of silently editing copy"
+                    );
+                    let copy_card = &merged.document.nodes[&scoped_id("card", "screens/copy.akd")];
+                    assert!(
+                        (copy_card.width - 100.0).abs() < f32::EPSILON,
+                        "{label}: copy.akd#card must NOT silently absorb edits (got width={})",
+                        copy_card.width
+                    );
+                }
+                Err(err) => {
+                    assert_eq!(
+                        label, "fig",
+                        "linked merge knows every file and must produce conflicts, not error: {err}"
+                    );
+                }
+            }
+        }
+    }
+}

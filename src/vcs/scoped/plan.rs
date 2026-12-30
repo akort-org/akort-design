@@ -27,10 +27,17 @@ struct EntityAnalysis {
     has_unknown_file: bool,
 }
 
-/// Local ids of each file per document, read only when one file leaves and several arrive.
+#[derive(Default)]
+struct FileSnapshot<'a> {
+    locals: BTreeSet<String>,
+    pages: BTreeMap<String, &'a str>,
+    leaves: BTreeMap<String, &'a NodeRecord>,
+}
+
+/// Local ids and lightweight content of each file per document, read only when one file leaves and several arrive.
 struct FileContents<'a> {
     docs: &'a [&'a AkDesignDocument],
-    per_doc: Vec<OnceCell<BTreeMap<String, BTreeSet<String>>>>,
+    per_doc: Vec<OnceCell<BTreeMap<String, FileSnapshot<'a>>>>,
 }
 
 impl<'a> FileContents<'a> {
@@ -41,14 +48,19 @@ impl<'a> FileContents<'a> {
         }
     }
 
-    fn of(&self, doc_idx: usize) -> &BTreeMap<String, BTreeSet<String>> {
+    fn of(&self, doc_idx: usize) -> &BTreeMap<String, FileSnapshot<'a>> {
         self.per_doc[doc_idx].get_or_init(|| {
             let doc = self.docs[doc_idx];
-            let mut files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+            let mut files: BTreeMap<String, FileSnapshot<'a>> = BTreeMap::new();
             let mut visited: BTreeSet<&NodeId> = BTreeSet::new();
             // A layer without a file belongs to the file of its container.
             let mut stack: Vec<(&NodeId, Option<Cow<'_, str>>)> =
                 doc.pages.iter().map(|page| (&page.id, None)).collect();
+            let page_names: BTreeMap<&NodeId, &str> = doc
+                .pages
+                .iter()
+                .map(|page| (&page.id, page.name.as_str()))
+                .collect();
             let roots: BTreeMap<&NodeId, &Vec<NodeId>> = doc
                 .pages
                 .iter()
@@ -60,8 +72,16 @@ impl<'a> FileContents<'a> {
                 }
                 let file = node_file(doc, id).or(container);
                 if let Some(file) = &file {
-                    let locals = files.entry(file.clone().into_owned()).or_default();
-                    locals.insert(local_id(id).into_owned());
+                    let snap = files.entry(file.clone().into_owned()).or_default();
+                    let local = local_id(id).into_owned();
+                    if let Some(&page_name) = page_names.get(id) {
+                        snap.pages.insert(local.clone(), page_name);
+                    } else if let Some(node) = doc.nodes.get(id)
+                        && node.children.is_empty()
+                    {
+                        snap.leaves.insert(local.clone(), node);
+                    }
+                    snap.locals.insert(local);
                 }
                 let own = doc.nodes.get(id).map(|node| &node.children);
                 let children = roots.get(id).copied().into_iter().chain(own).flatten();
@@ -71,17 +91,49 @@ impl<'a> FileContents<'a> {
         })
     }
 
-    /// Finds the one file of `added` that shares the most ids with the base file `gone`, if `side` has no `gone` left.
+    /// Finds the sole clear rename target for the removed base file `gone`.
+    /// Returns `None` when zero or multiple added files are plausible descendants (such as a copy next to a trimmed rename).
     fn renamed_to<'f>(&self, gone: &str, side: usize, added: &[&'f String]) -> Option<&'f String> {
         let (base, head) = (self.of(0), self.of(side));
         let old = base.get(gone).filter(|_| !head.contains_key(gone))?;
-        let shared = |file: &String| {
-            head.get(file)
-                .map_or(0, |locals| locals.intersection(old).count())
+        if old.locals.is_empty() {
+            return None;
+        }
+        let other_base_locals: BTreeSet<&str> = base
+            .iter()
+            .filter(|(file, _)| file.as_str() != gone)
+            .flat_map(|(_, snap)| snap.locals.iter().map(String::as_str))
+            .collect();
+        let is_plausible = |file: &String| -> bool {
+            let Some(cand) = head.get(file) else {
+                return false;
+            };
+            let shared = cand.locals.intersection(&old.locals).count();
+            if shared == 0 {
+                return false;
+            }
+            let covers_half = shared * 2 >= old.locals.len() || shared * 2 >= cand.locals.len();
+            if !covers_half {
+                return false;
+            }
+            let unique_shared = base.len() > 1
+                && cand
+                    .locals
+                    .intersection(&old.locals)
+                    .any(|id| !other_base_locals.contains(id.as_str()));
+            let page_match = cand
+                .pages
+                .iter()
+                .any(|(id, name)| old.pages.get(id) == Some(name));
+            let leaf_match = cand.leaves.iter().any(|(id, node)| {
+                old.leaves
+                    .get(id)
+                    .is_some_and(|peer| infer::looks_equal(node, peer))
+            });
+            unique_shared || page_match || leaf_match
         };
-        let top = added.iter().map(|file| shared(file)).max()?;
-        let mut leaders = added.iter().filter(|file| shared(file) == top);
-        match (leaders.next(), leaders.next()) {
+        let mut matches = added.iter().filter(|file| is_plausible(file));
+        match (matches.next(), matches.next()) {
             (Some(file), None) => Some(*file),
             _ => None,
         }

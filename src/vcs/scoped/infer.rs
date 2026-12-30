@@ -94,7 +94,7 @@ fn page_content<'a>(
     content
 }
 
-fn looks_equal(a: &NodeRecord, b: &NodeRecord) -> bool {
+pub(super) fn looks_equal(a: &NodeRecord, b: &NodeRecord) -> bool {
     a.kind == b.kind
         && a.name == b.name
         && a.width.to_bits() == b.width.to_bits()
@@ -103,7 +103,7 @@ fn looks_equal(a: &NodeRecord, b: &NodeRecord) -> bool {
         && a.text.as_ref().map(|t| &t.content) == b.text.as_ref().map(|t| &t.content)
 }
 
-/// Finds the only candidate page most like the file-less page of `doc_idx`: same name, then shared layers, then equal layers.
+/// Finds the only candidate page most like the file-less page of `doc_idx`: shared layers, then equal layers, then same name.
 fn most_similar_page(
     docs: &[&AkDesignDocument],
     slots: &[Holders<'_, PageMeta>],
@@ -115,7 +115,7 @@ fn most_similar_page(
         return files.first().map(|&file| file.to_owned());
     }
     let own = page_content(docs[doc_idx], page);
-    let mut scores: BTreeMap<&str, (bool, usize, usize)> = BTreeMap::new();
+    let mut scores: BTreeMap<&str, (usize, usize, bool)> = BTreeMap::new();
     for (other, file, candidate) in candidates(slots, doc_idx) {
         let content = page_content(docs[other], candidate);
         let shared: Vec<(&NodeRecord, &NodeRecord)> = own
@@ -123,16 +123,30 @@ fn most_similar_page(
             .filter_map(|(local, node)| content.get(local).map(|peer| (*node, *peer)))
             .collect();
         let equal = shared.iter().filter(|(a, b)| looks_equal(a, b)).count();
-        let score = (candidate.name == page.name, shared.len(), equal);
+        let score = (shared.len(), equal, candidate.name == page.name);
         let best = scores.entry(file).or_default();
         *best = score.max(*best);
     }
     let top = *scores.values().max()?;
     let mut leaders = scores.iter().filter(|(_, score)| **score == top);
-    match (leaders.next(), leaders.next()) {
-        (Some((file, _)), None) => Some((*file).to_owned()),
-        _ => None,
+    let (Some((&winner, &(win_shared, _, win_same_name))), None) = (leaders.next(), leaders.next())
+    else {
+        return None;
+    };
+    // Refuse to guess when another candidate file is also a plausible copy/trimmed-rename of this page:
+    // - two candidates both match the page name and share layers, OR
+    // - the leader doesn't match the page name while a competing candidate with shared layers does
+    //   (or also shares at least half the page's layers with equal content).
+    let ambiguous = scores.iter().any(|(&file, &(shared, equal, same_name))| {
+        file != winner
+            && shared > 0
+            && ((win_same_name && same_name)
+                || (!win_same_name && (same_name || (equal > 0 && shared * 2 >= own.len().max(1)))))
+    });
+    if ambiguous && win_shared > 0 {
+        return None;
     }
+    Some(winner.to_owned())
 }
 
 pub(super) fn infer_page_files(plan: &mut ScopeKeyPlan, docs: &[&AkDesignDocument]) {

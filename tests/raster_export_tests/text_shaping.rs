@@ -494,6 +494,7 @@ fn f183_large_layer_blur_renders_at_2x_without_band_seam_at_row_288() {
             visible: true,
             blend_mode: BlendMode::Normal,
             kind: EffectKind::LayerBlur { radius: 128.0 },
+            color_token: None,
         });
         root.children = vec![rect.id.clone()];
         doc.nodes.insert(root.id.clone(), root);
@@ -553,6 +554,7 @@ fn f183_chained_bg_blur_siblings_render_at_2x_and_fall_back_to_1x_on_a_tight_bud
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::BackgroundBlur { radius: 128.0 },
+        color_token: None,
     });
     let mut blur_b = make_node("bg-blur-b", NodeKind::Rectangle, 0.0, 0.0, 1280.0, 800.0);
     blur_b.fills.push(solid_paint(1.0, 0.0, 0.0, 0.004));
@@ -560,6 +562,7 @@ fn f183_chained_bg_blur_siblings_render_at_2x_and_fall_back_to_1x_on_a_tight_bud
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::BackgroundBlur { radius: 128.0 },
+        color_token: None,
     });
     root.children = vec![opaque_band.id.clone(), blur_a.id.clone(), blur_b.id.clone()];
     for n in [root, opaque_band, blur_a, blur_b] {

@@ -141,6 +141,7 @@ fn edited_component_and_instance_native_kiwi_export_without_raw_or_plugin_data()
         id,
         name,
         background: None,
+        background_token: None,
         root_children,
     };
     doc.pages.push(pm);

@@ -341,12 +341,14 @@ fn split_import_display_p3_pages_section_artboard_assets_and_roundtrip_digests()
             id: NodeId::new("page.app"),
             name: "App".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("sec.flows"), NodeId::new("screen.home")],
         },
         PageMeta {
             id: NodeId::new("page.library"),
             name: "Library".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("comp.btn")],
         },
     ];
@@ -516,6 +518,7 @@ fn f32_split_import_persists_exact_page_root_order() {
         id: NodeId::new("page.app"),
         name: "App".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![
             NodeId::new("screen.a"),
             NodeId::new("note.mid"),

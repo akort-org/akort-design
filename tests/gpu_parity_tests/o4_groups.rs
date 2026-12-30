@@ -99,6 +99,7 @@ fn turned_glass_cpu_gpu_parity_oblique_and_near_axis() {
         scene.doc.pages = vec![PageMeta {
             id: "page".into(),
             background: Some(ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
+            background_token: None,
             root_children: vec![scene.root.clone()],
             ..PageMeta::default()
         }];
@@ -167,6 +168,7 @@ fn multi_tile_turned_glass_30_13_deg_matches_across_cpu_bands_and_gpu() {
     scene.doc.pages = vec![PageMeta {
         id: "page".into(),
         background: Some(ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
+        background_token: None,
         root_children: vec![scene.root.clone()],
         ..PageMeta::default()
     }];
@@ -214,6 +216,7 @@ fn turned_glass_on_whole_page_runs_turned_passes_on_cpu_and_gpu() {
     scene.doc.pages = vec![PageMeta {
         id: page_id.clone(),
         background: Some(ColorRgba::new(0.0, 0.0, 0.0, 1.0)),
+        background_token: None,
         root_children: vec![scene.root.clone()],
         ..PageMeta::default()
     }];

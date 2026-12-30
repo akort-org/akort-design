@@ -346,6 +346,7 @@ fn compile_fig_with_budget_rejects_archive_exceeding_max_fig_input_bytes() {
             id: page_id.clone(),
             name: "Page 1".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![rect_id.clone()],
         }],
         ..Default::default()

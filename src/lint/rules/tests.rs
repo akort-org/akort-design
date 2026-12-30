@@ -12,6 +12,7 @@ fn make_doc_with_page() -> (AkDesignDocument, ResolvedView) {
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            background_token: None,
             root_children: Vec::new(),
         }],
         ..AkDesignDocument::default()

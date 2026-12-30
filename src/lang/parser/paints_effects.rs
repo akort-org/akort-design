@@ -725,6 +725,7 @@ impl<'a> Parser<'a> {
             visible,
             blend_mode,
             kind,
+            color_token: None,
         })
     }
 

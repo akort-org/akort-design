@@ -74,6 +74,7 @@ fn document() -> (AkDesignDocument, AssetStore) {
     let page = PageMeta {
         id: NodeId::new("page"),
         name: "Page".to_owned(),
+        background_token: None,
         root_children: vec![node.id.clone()],
         ..PageMeta::default()
     };

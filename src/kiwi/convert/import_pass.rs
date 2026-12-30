@@ -483,6 +483,7 @@ pub(super) fn import_fig_inner(
             id: canvas_id,
             name,
             background,
+            background_token: None,
             root_children,
         });
     }

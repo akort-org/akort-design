@@ -568,6 +568,7 @@ pub(super) fn token_desc(kind: &TokenKind) -> String {
         TokenKind::Number(n) => format!("{n}"),
         TokenKind::HexColor(h) => h.clone(),
         TokenKind::TokenRef(t) => format!("${t}"),
+        TokenKind::FadedTokenRef { name, alpha } => alpha.authored(name),
         TokenKind::StyleRef(s) => format!("@{s}"),
         TokenKind::LBrace => "{".to_owned(),
         TokenKind::RBrace => "}".to_owned(),

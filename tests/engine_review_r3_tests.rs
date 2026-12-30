@@ -711,6 +711,7 @@ fn f193_size_and_opacity_overrides_win_over_component_variable_bindings() {
         pages: vec![PageMeta {
             id: page_id.clone(),
             name: "Page 1".to_owned(),
+            background_token: None,
             root_children: vec![
                 inst_outer_override_id.clone(),
                 inst_outer_default_id.clone(),

@@ -66,6 +66,7 @@ fn doc_with_node(mut node: NodeRecord) -> AkDesignDocument {
             id: page_id,
             name: "Page 1".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![node_id.clone()],
         }],
         ..Default::default()
@@ -434,6 +435,7 @@ fn text_span_keeps_explicit_paint_when_node_fill_is_hidden_translucent_or_layere
                     id: NodeId::new("page"),
                     name: "P".to_owned(),
                     background: None,
+                    background_token: None,
                     root_children: vec![NodeId::new("art")],
                 }],
                 ..AkDesignDocument::default()
@@ -614,6 +616,7 @@ fn text_span_keeps_explicit_paint_when_node_fill_is_hidden_translucent_or_layere
                 id: NodeId::new("page"),
                 name: "P".to_owned(),
                 background: None,
+                background_token: None,
                 root_children: vec![NodeId::new("art")],
             }],
             collections: BTreeMap::from([(

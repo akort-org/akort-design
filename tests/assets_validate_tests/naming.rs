@@ -261,6 +261,7 @@ fn document_validation_rejects_shared_children_bad_parent_pointers_and_missing_s
         id: NodeId::new("page.second"),
         name: "Second".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("frame.shared-root")],
     });
     assert!(matches!(

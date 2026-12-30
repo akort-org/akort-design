@@ -50,6 +50,7 @@ pub(crate) fn progressive_effect(
             .to_owned(),
             raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
         },
+        color_token: None,
     }
 }
 
@@ -474,6 +475,7 @@ fn progressive_layer_blur_with_shadows_matches_cpu_and_gpu() {
             spread: 0.0,
             show_shadow_behind_node: false,
         },
+        color_token: None,
     });
     card.effects.push(Effect {
         visible: true,
@@ -485,6 +487,7 @@ fn progressive_layer_blur_with_shadows_matches_cpu_and_gpu() {
             radius: 4.0,
             spread: 0.0,
         },
+        color_token: None,
     });
     card.effects
         .push(progressive_effect(false, 0.0, 10.0, [0.5, 0.0], [0.5, 1.0]));
@@ -540,6 +543,7 @@ fn progressive_bg_blur_includes_shapes_touching_glass_box() {
         s.doc.pages = vec![akort_design::ir::PageMeta {
             id: "page".into(),
             background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            background_token: None,
             root_children: vec![s.root.clone()],
             ..akort_design::ir::PageMeta::default()
         }];
@@ -649,6 +653,7 @@ fn progressive_bg_blur_standalone_export_matches_whole_page_crop() {
         whole.doc.pages = vec![akort_design::ir::PageMeta {
             id: "page".into(),
             background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            background_token: None,
             root_children: vec![whole.root.clone()],
             ..akort_design::ir::PageMeta::default()
         }];
@@ -675,6 +680,7 @@ fn progressive_bg_blur_standalone_export_matches_whole_page_crop() {
         standalone.doc.pages = vec![akort_design::ir::PageMeta {
             id: "page".into(),
             background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            background_token: None,
             root_children: vec![
                 NodeId::new("board_bg"),
                 NodeId::new("abutting"),
@@ -772,6 +778,7 @@ fn progressive_bg_blur_standalone_downscaled_matches_whole_page_crop() {
         whole.doc.pages = vec![akort_design::ir::PageMeta {
             id: "page".into(),
             background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            background_token: None,
             root_children: vec![whole.root.clone()],
             ..akort_design::ir::PageMeta::default()
         }];
@@ -790,6 +797,7 @@ fn progressive_bg_blur_standalone_downscaled_matches_whole_page_crop() {
         standalone.doc.pages = vec![akort_design::ir::PageMeta {
             id: "page".into(),
             background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            background_token: None,
             root_children: vec![
                 NodeId::new("board_bg"),
                 NodeId::new("strip"),

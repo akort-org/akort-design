@@ -386,6 +386,7 @@ fn canvas_bytes() -> Vec<u8> {
             id: page_id,
             name: "Page 1".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![rect_id.clone()],
         }],
         nodes: BTreeMap::from([(rect_id, rect)]),

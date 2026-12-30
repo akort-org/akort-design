@@ -90,6 +90,7 @@ fn explicit_internal_page_prints_as_the_block() {
         id: NodeId::new(INTERNAL_COMPONENTS_PAGE_ID),
         name: "Internal".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("card")],
     });
 

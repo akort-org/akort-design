@@ -126,6 +126,7 @@ fn live_every_rebuild_reason_and_regressions() {
         doc.pages.push(PageMeta {
             id: NodeId::new("comps"),
             name: "Comps".to_owned(),
+            background_token: None,
             root_children: vec![NodeId::new("comp")],
             ..PageMeta::default()
         });
@@ -195,6 +196,7 @@ fn live_every_rebuild_reason_and_regressions() {
                 visible: true,
                 blend_mode: BlendMode::Normal,
                 kind: EffectKind::LayerBlur { radius: 8.0 },
+                color_token: None,
             });
         assert_rebuild(
             &mut seen,

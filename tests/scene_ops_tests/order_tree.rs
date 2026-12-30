@@ -122,6 +122,7 @@ fn tree_validation_rejects_cycles_orphans_and_dangling_refs() {
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("root")],
         }],
         ..AkDesignDocument::default()
@@ -195,6 +196,7 @@ fn validate_tree_rejects_duplicate_pages_shared_roots_and_invalid_instances() {
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("root"), NodeId::new("inst")],
         }],
         ..AkDesignDocument::default()
@@ -215,6 +217,7 @@ fn validate_tree_rejects_duplicate_pages_shared_roots_and_invalid_instances() {
         id: NodeId::new("page-1"),
         name: "Duplicate".to_owned(),
         background: None,
+        background_token: None,
         root_children: Vec::new(),
     });
     assert!(matches!(
@@ -227,6 +230,7 @@ fn validate_tree_rejects_duplicate_pages_shared_roots_and_invalid_instances() {
         id: NodeId::new("page-2"),
         name: "Second".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("root")],
     });
     assert!(matches!(
@@ -310,6 +314,7 @@ fn occurrence_id_uses_node_id_when_source_id_differs() {
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("node-root-id")],
         }],
         ..AkDesignDocument::default()
@@ -379,6 +384,7 @@ fn total_visits_and_max_ast_depth_limits_enforced() {
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("d-0")],
         }],
         ..AkDesignDocument::default()
@@ -486,6 +492,7 @@ fn instance_inherits_component_layout_and_style_while_preserving_overrides() {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::LayerBlur { radius: 8.0 },
+        color_token: None,
     };
 
     let mut comp = make_node("comp-card", NodeKind::Component, "Card");
@@ -557,6 +564,7 @@ fn instance_inherits_component_layout_and_style_while_preserving_overrides() {
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![
                 NodeId::new("inst-inherit"),
                 NodeId::new("inst-override"),
@@ -636,6 +644,7 @@ fn validate_tree_and_expand_with_limits_honor_custom_limits() {
             id: page_id.clone(),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![root_id.clone()],
         }],
         ..AkDesignDocument::default()
@@ -717,6 +726,7 @@ fn expand_handles_large_file_depth_limit_on_2mb_stack() {
                 id: page_id.clone(),
                 name: "Main".to_owned(),
                 background: None,
+                background_token: None,
                 root_children: vec![NodeId::new("d-0")],
             }],
             ..AkDesignDocument::default()

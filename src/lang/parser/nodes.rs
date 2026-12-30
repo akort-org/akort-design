@@ -63,6 +63,7 @@ impl<'a> Parser<'a> {
             id: page_id,
             name,
             background,
+            background_token: None,
             root_children,
         });
         Ok(())

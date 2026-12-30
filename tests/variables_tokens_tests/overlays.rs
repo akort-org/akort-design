@@ -409,6 +409,7 @@ fn resolve_view_bindings_applies_component_root_pinned_modes_without_clobbering_
         id: page_id.clone(),
         name: "Main".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![inst_id.clone()],
     });
 

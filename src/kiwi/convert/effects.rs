@@ -338,6 +338,7 @@ pub(super) fn effect_from_kiwi(e: &KiwiValue, schema: &KiwiSchema) -> Effect {
         visible,
         blend_mode,
         kind,
+        color_token: None,
     }
 }
 

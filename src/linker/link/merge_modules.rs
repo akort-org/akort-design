@@ -376,6 +376,7 @@ pub(super) fn assemble_pages(
             id: NodeId::new("page.default"),
             name: graph.manifest.manifest.name.clone(),
             background: None,
+            background_token: None,
             root_children,
         });
     } else if !pages.is_empty() {

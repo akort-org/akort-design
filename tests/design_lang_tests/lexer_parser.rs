@@ -321,6 +321,7 @@ design "EscapesAndInts" version=1 {
                 PropertyValue::String("\x1b\x7f".to_owned()),
             )]))),
         },
+        color_token: None,
     });
     widget.component_props.insert(
         "meta".to_owned(),

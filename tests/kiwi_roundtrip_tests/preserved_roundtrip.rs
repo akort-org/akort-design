@@ -47,6 +47,7 @@ fn preserved_foreign_plugin_data_and_exotic_wire_types_roundtrip() {
             id: page_id.clone(),
             name: "Exotic Page".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![exotic_id.clone(), text_path_id.clone()],
         }],
         preserved: Some(preserved.into()),
@@ -103,6 +104,7 @@ fn preserved_foreign_plugin_data_and_exotic_wire_types_roundtrip() {
                         ("refractionRadius".to_owned(), PropertyValue::Float(12.0)),
                     ]))),
                 },
+                color_token: None,
             }],
             ..Default::default()
         },
@@ -585,6 +587,7 @@ fn compact_wire_store_raw_field_derived_text_and_extra_blobs_roundtrip() {
             id: page_id.clone(),
             name: "Page 1".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![rect_id.clone(), text_id.clone()],
         }],
         preserved: Some(preserved.into()),

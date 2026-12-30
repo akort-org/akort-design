@@ -242,6 +242,7 @@ mod tests {
     ) -> DesignResult<(Vec<String>, Vec<String>)> {
         let page = PageMeta {
             id: NodeId::new("page"),
+            background_token: None,
             root_children: vec![root.id.clone()],
             ..PageMeta::default()
         };

@@ -46,6 +46,7 @@ fn build_base_document() -> AkDesignDocument {
             id: page_id.clone(),
             name: "Page 1".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![frame_id.clone()],
         }],
         ..AkDesignDocument::default()

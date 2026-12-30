@@ -303,6 +303,7 @@ pub fn split_import_with_budget(
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: unclaimed_ids
                 .iter()
                 .filter(|id| doc.nodes.get(*id).is_some_and(|n| n.parent.is_none()))

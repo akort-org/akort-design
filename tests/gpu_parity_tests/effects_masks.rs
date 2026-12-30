@@ -825,6 +825,7 @@ fn an_exported_glass_sees_its_page_and_sections_on_both_backends() {
             id: NodeId::new("page"),
             name: "page".to_owned(),
             background: page,
+            background_token: None,
             root_children: vec![scene.root.clone()],
         }];
         (scene.root, scene.background) = (NodeId::new("holder"), None);

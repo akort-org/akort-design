@@ -15,6 +15,7 @@ fn layout_binding_fixes_use_canonical_materializer_keys_and_are_idempotent() {
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("card")],
         }],
         ..AkDesignDocument::default()

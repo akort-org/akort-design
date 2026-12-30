@@ -222,6 +222,7 @@ impl<'a> Parser<'a> {
                 id: page_id,
                 name: IMPLICIT_PAGE_NAME.to_owned(),
                 background: None,
+                background_token: None,
                 root_children,
             });
         }
@@ -232,6 +233,7 @@ impl<'a> Parser<'a> {
                 id: NodeId::new(INTERNAL_COMPONENTS_PAGE_ID),
                 name: "Internal Components".to_owned(),
                 background: None,
+                background_token: None,
                 root_children: std::mem::take(&mut self.internal_roots),
             });
         }

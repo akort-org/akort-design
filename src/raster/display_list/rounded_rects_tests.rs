@@ -88,6 +88,7 @@ fn a_fill_a_clip_and_shadows_share_one_entry() {
         visible: true,
         blend_mode: crate::ir::BlendMode::Normal,
         kind,
+        color_token: None,
     }];
     let child = round("a", NodeKind::Rectangle, BOX, [0.0; 4]);
     let list = record(vec![root, child]);

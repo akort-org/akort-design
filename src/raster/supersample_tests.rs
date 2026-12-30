@@ -22,6 +22,7 @@ fn layer_blur(radius: f32) -> Effect {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::LayerBlur { radius },
+        color_token: None,
     }
 }
 
@@ -30,6 +31,7 @@ fn bg_blur(radius: f32) -> Effect {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::BackgroundBlur { radius },
+        color_token: None,
     }
 }
 
@@ -183,6 +185,7 @@ fn f183_halo_respects_resolved_instance_overrides_and_visibility() {
                 spread: 10.0,
                 show_shadow_behind_node: true,
             },
+            color_token: None,
         }],
     );
     resolved.instances.insert(

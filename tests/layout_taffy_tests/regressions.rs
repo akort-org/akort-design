@@ -225,6 +225,7 @@ fn materialize_node_bindings_applies_styles_and_visual_bindings() {
             spread: 0.0,
             show_shadow_behind_node: false,
         },
+        color_token: None,
     };
 
     let style_fill_paints = vec![

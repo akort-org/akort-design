@@ -74,6 +74,7 @@ fn glass_effect(cfg: GlassCfg) -> Effect {
             kind: "GLASS".to_owned(),
             raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
         },
+        color_token: None,
     }
 }
 
@@ -255,6 +256,7 @@ fn glass_in_blurred_layer_uses_canvas_fallback_with_cpu_gpu_parity() {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::LayerBlur { radius: 4.0 },
+        color_token: None,
     }];
     group.children = ["bar", "glass"].map(Into::into).into();
     let scene = Scene::board(80.0, 80.0, vec![group]).with_nodes(vec![bar, glass]);

@@ -106,6 +106,7 @@ fn build_doc(roots: &[&str], nodes: Vec<NodeRecord>) -> AkDesignDocument {
     let page = PageMeta {
         id: NodeId::new("page"),
         name: "Page".to_owned(),
+        background_token: None,
         root_children: roots.iter().map(|s| NodeId::new(*s)).collect(),
         ..PageMeta::default()
     };
@@ -430,6 +431,7 @@ fn live_public_all_rebuild_reasons_and_unchanged_list() {
         multi.pages.push(PageMeta {
             id: NodeId::new("p2"),
             name: "Comps".to_owned(),
+            background_token: None,
             root_children: vec![NodeId::new("c")],
             ..PageMeta::default()
         });
@@ -475,6 +477,7 @@ fn live_public_all_rebuild_reasons_and_unchanged_list() {
                 visible: true,
                 blend_mode: BlendMode::Normal,
                 kind: EffectKind::BackgroundBlur { radius: 8.0 },
+                color_token: None,
             });
         assert_rebuild(
             &mut seen,

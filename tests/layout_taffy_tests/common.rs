@@ -147,6 +147,7 @@ pub(crate) fn make_doc(root_children: Vec<&str>, nodes: Vec<NodeRecord>) -> AkDe
             id: NodeId::new("page-1"),
             name: "Page 1".to_owned(),
             background: None,
+            background_token: None,
             root_children: root_children.into_iter().map(NodeId::new).collect(),
         }],
         nodes: node_map,

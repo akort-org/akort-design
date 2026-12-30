@@ -134,6 +134,7 @@ fn doc_with(node: NodeRecord) -> AkDesignDocument {
         id: NodeId::new("page-1"),
         name: "Page 1".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![node.id.clone()],
     });
     doc.nodes.insert(node.id.clone(), node);

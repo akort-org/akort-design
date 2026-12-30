@@ -646,6 +646,7 @@ fn single_rect_doc(fills: Vec<Paint>, effects: Vec<Effect>) -> AkDesignDocument 
         id: page_id.clone(),
         name: "Page 1".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![rect_id.clone()],
     });
     doc.nodes.insert(
@@ -733,6 +734,7 @@ fn unknown_paint_and_effect_discriminants_preserve_wire_value() {
                     kind: "UNKNOWN_987".to_owned(),
                     raw: effect_raw,
                 },
+                color_token: None,
             }],
         );
         let fig = compiler
@@ -818,6 +820,7 @@ fn corrupt_unknown_paint_and_effect_kiwi_bytes_fail_compilation() {
                     kind: "UNKNOWN_987".to_owned(),
                     raw: UnknownEffectRaw::from_kiwi_bytes(corrupt),
                 },
+                color_token: None,
             }],
         ),
     ];
@@ -880,6 +883,7 @@ fn corrupt_unknown_paint_and_effect_kiwi_bytes_fail_compilation() {
                     kind: "GLASS".to_owned(),
                     raw: UnknownEffectRaw::from_metadata(bad),
                 },
+                color_token: None,
             }],
         ),
     ];
@@ -920,6 +924,7 @@ fn legacy_null_payload_and_authored_kind_precedence_roundtrip() {
                 kind: "GLASS".to_owned(),
                 raw: UnknownEffectRaw::from_metadata(PropertyValue::Null),
             },
+            color_token: None,
         }],
     );
     let fig = compiler
@@ -969,6 +974,7 @@ fn legacy_null_payload_and_authored_kind_precedence_roundtrip() {
                     kind: "GLASS".to_owned(),
                     raw,
                 },
+                color_token: None,
             }],
         );
         let fig = compiler

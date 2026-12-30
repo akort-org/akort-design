@@ -609,6 +609,9 @@ pub struct Effect {
     pub visible: bool,
     pub blend_mode: BlendMode,
     pub kind: EffectKind,
+    /// The variable that gives a drop or inner shadow its colour; without meaning for other kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_token: Option<String>,
 }
 
 impl Effect {

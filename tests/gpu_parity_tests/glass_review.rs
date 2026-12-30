@@ -33,6 +33,7 @@ fn glass_effect_raw(fields: [(&str, f64); 6]) -> Effect {
             kind: "GLASS".to_owned(),
             raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(map)),
         },
+        color_token: None,
     }
 }
 
@@ -125,6 +126,7 @@ fn scaled_glass_over_bar_with_slice_seam_at_rim_matches_whole_and_cpu() {
                 visible: true,
                 blend_mode: BlendMode::Normal,
                 kind: EffectKind::LayerBlur { radius: 2.0 },
+                color_token: None,
             }];
             let mut s = Scene::board(512.0, 128.0, vec![blurred]);
             for extra in [left_bar, right_bar, glass, scaled] {
@@ -266,6 +268,7 @@ fn glass_standalone_downscaled_matches_whole_page_crop() {
     page_scene.doc.pages = vec![akort_design::ir::PageMeta {
         id: "page".into(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("red"), NodeId::new("artboard")],
         ..akort_design::ir::PageMeta::default()
     }];

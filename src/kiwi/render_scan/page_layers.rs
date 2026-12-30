@@ -453,6 +453,7 @@ mod tests {
                 end_offset: [0.5, 1.0],
             }
             .into_effect(),
+            color_token: None,
         });
         let reach = target_glass_reach(&schema, &glass, None);
         assert!(
@@ -530,6 +531,7 @@ mod tests {
                 end_offset: [0.5, 1.0],
             }
             .into_effect(),
+            color_token: None,
         });
         let reach = target_glass_reach(&schema, &glass, None);
         assert!(
@@ -562,6 +564,7 @@ mod tests {
                     map,
                 )),
             },
+            color_token: None,
         });
         let reach = target_glass_reach(&schema, &glass, None);
         assert!(

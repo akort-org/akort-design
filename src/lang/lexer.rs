@@ -1,4 +1,5 @@
 use crate::error::{DesignError, DesignResult, ParseDiagnostic};
+use crate::ir::TokenAlpha;
 use crate::limits::DesignLimits;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -8,6 +9,11 @@ pub enum TokenKind {
     Number(f64),
     HexColor(String),
     TokenRef(String),
+    /// A colour token with an alpha: `$brand/20%`.
+    FadedTokenRef {
+        name: String,
+        alpha: TokenAlpha,
+    },
     StyleRef(String),
     LBrace,
     RBrace,
@@ -524,11 +530,40 @@ impl<'a> Lexer<'a> {
                 Some("expected an identifier like `bg.surface` or `alias.token`"),
             ));
         }
-        if is_token {
+        if is_token && self.at_alpha_slash() {
+            let name = name.to_owned();
+            let alpha = self.lex_token_alpha(&name)?;
+            Ok(TokenKind::FadedTokenRef { name, alpha })
+        } else if is_token {
             Ok(TokenKind::TokenRef(name.to_owned()))
         } else {
             Ok(TokenKind::StyleRef(name.to_owned()))
         }
+    }
+
+    /// Whether a `/` follows that starts no comment.
+    fn at_alpha_slash(&self) -> bool {
+        self.bytes.get(self.pos) == Some(&b'/')
+            && !matches!(self.bytes.get(self.pos + 1), Some(b'/' | b'*'))
+    }
+
+    fn lex_token_alpha(&mut self, name: &str) -> DesignResult<TokenAlpha> {
+        let (slash, line, col) = (self.pos, self.line, self.col);
+        self.advance_ascii();
+        let start = self.pos;
+        while self.peek_char().is_some_and(is_alpha_char) {
+            self.advance_char();
+        }
+        let text = &self.src[start..self.pos];
+        TokenAlpha::parse_modifier(text).map_err(|error| {
+            self.error(
+                line,
+                col,
+                (slash, self.pos),
+                format!("invalid token reference `${name}/{text}`: {error}"),
+                Some(&error.hint()),
+            )
+        })
     }
 
     fn lex_number(&mut self, start_byte: usize, line: u32, col: u32) -> DesignResult<TokenKind> {
@@ -651,4 +686,9 @@ fn is_ident_continue(b: u8) -> bool {
 
 fn is_ref_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'
+}
+
+/// Runs up to the next delimiter, so that an error shows the whole of a bad alpha.
+fn is_alpha_char(c: char) -> bool {
+    !c.is_whitespace() && !"/,:=()[]{}\"$@#".contains(c)
 }

@@ -439,6 +439,7 @@ pub(super) fn merge_pages(
                     &o.background,
                     &t.background,
                 ),
+                background_token: None,
                 root_children: Vec::new(),
             }),
             _ => None,

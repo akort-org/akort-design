@@ -49,6 +49,7 @@ fn sample_list(budget: &RequestMemoryBudget) -> DisplayList {
             id: NodeId::new("0:1"),
             name: "Page 1".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("1:1")],
         }],
         ..AkDesignDocument::default()

@@ -467,6 +467,7 @@ fn drop_shadow([offset_x, offset_y]: [f32; 2], radius: f32, spread: f32) -> Effe
             spread,
             show_shadow_behind_node: false,
         },
+        color_token: None,
     }
 }
 
@@ -558,6 +559,7 @@ fn random_node(random: &mut Random, depth: u32, nodes: &mut Vec<NodeRecord>) -> 
             visible: true,
             blend_mode: BlendMode::Normal,
             kind,
+            color_token: None,
         });
     }
     if random.chance(15) {
@@ -568,6 +570,7 @@ fn random_node(random: &mut Random, depth: u32, nodes: &mut Vec<NodeRecord>) -> 
             visible: true,
             blend_mode: BlendMode::Normal,
             kind,
+            color_token: None,
         });
     }
     nodes[at] = made;
@@ -587,6 +590,7 @@ fn faded_turned_background_blur_stays_inside_backdrop_surface() {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::BackgroundBlur { radius: 8.0 },
+        color_token: None,
     }];
     let root = node(
         "root",

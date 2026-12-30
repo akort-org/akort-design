@@ -179,6 +179,7 @@ mod tests {
             visible: true,
             blend_mode: BlendMode::Normal,
             kind,
+            color_token: None,
         })
         .collect();
         root
@@ -209,6 +210,7 @@ mod tests {
             visible: true,
             blend_mode: BlendMode::Normal,
             kind,
+            color_token: None,
         };
         let blur = || vec![effect(EffectKind::BackgroundBlur { radius: 4.0 })];
         let inner = |spread| {

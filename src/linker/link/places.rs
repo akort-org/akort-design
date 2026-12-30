@@ -143,6 +143,7 @@ mod tests {
         }
         nodes.insert(holder.id.clone(), holder);
         let mut pages = [PageMeta {
+            background_token: None,
             root_children: nodes.keys().cloned().collect(),
             ..PageMeta::default()
         }];

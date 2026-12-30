@@ -126,6 +126,7 @@ fn f48_svg_export_budget_and_image_deduplication_and_boolean_budget() {
         id: NodeId::new("page-svg-dedup"),
         name: "Dedup".to_owned(),
         background: None,
+        background_token: None,
         root_children,
     });
 
@@ -268,6 +269,7 @@ fn f58_standalone_inside_stroked_line_and_blurred_overflowing_child_not_clipped(
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::LayerBlur { radius: 6.0 },
+        color_token: None,
     });
     let mut child = make_node(
         "overflow-child",
@@ -606,6 +608,7 @@ fn f72_small_passthrough_blur_on_2048_artboard_fits_64mib_budget() {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::LayerBlur { radius: 6.0 },
+        color_token: None,
     });
     board.children = vec![child.id.clone()];
     doc.nodes.insert(board.id.clone(), board);

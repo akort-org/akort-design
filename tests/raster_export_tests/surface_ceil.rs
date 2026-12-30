@@ -35,6 +35,7 @@ fn artboard_doc(w: f32, h: f32) -> AkDesignDocument {
         id: NodeId::new("page"),
         name: "Page".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("board")],
     });
     doc

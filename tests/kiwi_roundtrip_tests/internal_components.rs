@@ -43,6 +43,7 @@ fn page(id: &str, name: &str, roots: &[&str]) -> PageMeta {
         id: NodeId::new(id),
         name: name.to_owned(),
         background: None,
+        background_token: None,
         root_children: roots.iter().map(|r| NodeId::new(*r)).collect(),
     }
 }

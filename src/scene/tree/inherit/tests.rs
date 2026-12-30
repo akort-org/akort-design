@@ -434,6 +434,7 @@ fn a_complete_wire_instance_inherits_only_after_a_swap() {
             visible: true,
             blend_mode: Default::default(),
             kind: EffectKind::LayerBlur { radius: 4.0 },
+            color_token: None,
         }],
         corner_radii: CornerRadii::uniform(8.0),
         ..node(id, NodeKind::Component, &[])

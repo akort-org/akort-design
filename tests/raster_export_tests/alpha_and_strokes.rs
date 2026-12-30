@@ -126,6 +126,7 @@ fn scene(nodes: Vec<NodeRecord>) -> AkDesignDocument {
         id: NodeId::new("page"),
         name: "Page".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![root.id.clone()],
     });
     doc.nodes.insert(root.id.clone(), root);

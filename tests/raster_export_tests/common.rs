@@ -298,6 +298,7 @@ pub(crate) fn build_comprehensive_card_doc() -> (AkDesignDocument, MockAssets) {
             spread: 1.0,
             show_shadow_behind_node: false,
         },
+        color_token: None,
     });
     card.effects.push(Effect {
         visible: true,
@@ -309,6 +310,7 @@ pub(crate) fn build_comprehensive_card_doc() -> (AkDesignDocument, MockAssets) {
             radius: 3.0,
             spread: 0.0,
         },
+        color_token: None,
     });
 
     let stops = vec![
@@ -423,6 +425,7 @@ pub(crate) fn build_comprehensive_card_doc() -> (AkDesignDocument, MockAssets) {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::LayerBlur { radius: 2.0 },
+        color_token: None,
     });
 
     let mut donut = make_node("donut", NodeKind::Ellipse, 112.0, 48.0, 40.0, 40.0);
@@ -513,6 +516,7 @@ pub(crate) fn build_comprehensive_card_doc() -> (AkDesignDocument, MockAssets) {
                 PropertyValue::Float(0.4),
             )]))),
         },
+        color_token: None,
     });
 
     let mut unsupported_paints = make_node(
@@ -586,6 +590,7 @@ pub(crate) fn build_comprehensive_card_doc() -> (AkDesignDocument, MockAssets) {
         id: NodeId::new("page-1"),
         name: "Page 1".to_owned(),
         background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+        background_token: None,
         root_children: vec![NodeId::new("card")],
     });
     (doc, assets)

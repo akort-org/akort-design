@@ -175,6 +175,7 @@ fn stroke_paint_overrides_win_over_component_strokes_and_shared_stroke_style() {
         pages: vec![PageMeta {
             id: page_id.clone(),
             name: "Page 1".to_owned(),
+            background_token: None,
             root_children: vec![
                 inst_outer_empty_id.clone(),
                 inst_outer_solid_id.clone(),
@@ -324,6 +325,7 @@ fn layer_font_overrides_win_over_shared_text_style() {
     let doc = AkDesignDocument {
         pages: vec![PageMeta {
             id: page_id.clone(),
+            background_token: None,
             root_children: ["nested", "plain", "kept", "won"].map(NodeId::new).to_vec(),
             ..PageMeta::default()
         }],

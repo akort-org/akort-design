@@ -561,6 +561,7 @@ fn parity_noise_effect() -> Effect {
             kind: "NOISE".to_owned(),
             raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
         },
+        color_token: None,
     }
 }
 
@@ -577,6 +578,7 @@ fn parity_texture_effect(clip_to_shape: bool) -> Effect {
             kind: "GRAIN".to_owned(),
             raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
         },
+        color_token: None,
     }
 }
 

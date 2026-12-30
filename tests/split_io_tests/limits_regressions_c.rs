@@ -208,6 +208,7 @@ fn f34_sync_back_rejects_dangling_token_and_style_references() {
         id: NodeId::new("page.app"),
         name: "App".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("screen.home")],
     }];
 
@@ -371,6 +372,7 @@ fn f34_sync_back_rejects_dangling_token_and_style_references() {
                 id: NodeId::new("page.app"),
                 name: "App".to_owned(),
                 background: None,
+                background_token: None,
                 root_children: Vec::new(),
             }],
             ..Default::default()

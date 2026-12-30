@@ -103,6 +103,7 @@ fn split_import_and_sync_back_preserve_section_nested_components() {
         id: NodeId::new("page.app"),
         name: "App".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("sec.flows"), NodeId::new("screen.home")],
     }];
 
@@ -312,6 +313,7 @@ fn section_nested_artboard_component_promoted_without_screen_to_page_edge() {
         id: NodeId::new("page.app"),
         name: "App".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("sec.flows"), NodeId::new("screen.home")],
     }];
 
@@ -578,6 +580,7 @@ fn f32_nested_component_in_screen_promotes_without_screen_to_screen_edge() {
         id: NodeId::new("page.app"),
         name: "App".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("screen.a"), NodeId::new("screen.b")],
     }];
 

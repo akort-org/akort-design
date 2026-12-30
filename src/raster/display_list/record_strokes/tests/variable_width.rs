@@ -134,6 +134,7 @@ fn layout_bounds_and_svg_export_hold_double_width_variable_strokes() {
         id: NodeId::new("page"),
         name: "page".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![node.id.clone()],
     };
     page.root_children = vec![node.id.clone()];
@@ -187,12 +188,14 @@ fn layout_bounds_and_svg_export_hold_double_width_variable_strokes() {
             spread: 0.0,
             show_shadow_behind_node: false,
         },
+        color_token: None,
     });
     cdoc.nodes.insert(cnode.id.clone(), cnode.clone());
     cdoc.pages.push(crate::ir::PageMeta {
         id: page_id.clone(),
         name: "page".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![cnode.id.clone()],
     });
     let csvg = export_svg_with_budget(
@@ -365,6 +368,7 @@ fn variable_width_strokes_with_shadow_match_between_whole_frame_and_slices() {
             spread: 0.0,
             show_shadow_behind_node: false,
         },
+        color_token: None,
     });
     let mut curve = wp_vector(
         "M 0 80 C 20 -20 50 -20 50 40 C 50 100 80 100 96 10",

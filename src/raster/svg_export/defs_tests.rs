@@ -568,6 +568,7 @@ fn vector_mask_svg_diagnostic_names_only_present_extras_including_texture() {
             kind: "GRAIN".to_owned(),
             raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(tex_fields)),
         },
+        color_token: None,
     });
     let tex_msgs = svg_mask_messages(tex_mask);
     assert_eq!(tex_msgs.len(), 1, "expected 1 diagnostic, got {tex_msgs:?}");
@@ -593,6 +594,7 @@ fn vector_mask_svg_diagnostic_names_only_present_extras_including_texture() {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::LayerBlur { radius: 4.0 },
+        color_token: None,
     });
     let sb_msgs = svg_mask_messages(sb_mask);
     assert_eq!(sb_msgs.len(), 1, "expected 1 diagnostic, got {sb_msgs:?}");

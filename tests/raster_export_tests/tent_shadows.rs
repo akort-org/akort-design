@@ -42,6 +42,7 @@ fn render(budget: RequestMemoryBudget, rounding: FigmaRounding) -> RasterOutput 
             spread: 0.0,
             show_shadow_behind_node: false,
         },
+        color_token: None,
     });
     frame.children = vec![card.id.clone()];
     let mut doc = AkDesignDocument::default();
@@ -156,6 +157,7 @@ fn effect(kind: EffectKind) -> Effect {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind,
+        color_token: None,
     }
 }
 

@@ -49,6 +49,7 @@ fn export(nodes: Vec<NodeRecord>, target: &str, emoji: Option<u32>) -> DisplayLi
             id: NodeId::new("page"),
             name: "page".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![nodes[0].id.clone()],
         }],
         nodes: nodes.into_iter().map(|n| (n.id.clone(), n)).collect(),
@@ -154,6 +155,7 @@ fn an_emoji_in_the_underlay_is_noted() {
             visible: true,
             blend_mode: BlendMode::Normal,
             kind: EffectKind::BackgroundBlur { radius: 6.0 },
+            color_token: None,
         }];
         vec![root, text(), glass]
     };

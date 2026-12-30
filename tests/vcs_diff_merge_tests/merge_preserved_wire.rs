@@ -113,6 +113,7 @@ fn build_wire_doc(
             id: NodeId::new("page-1"),
             name: "P1".to_owned(),
             background: None,
+            background_token: None,
             root_children: roots,
         }],
         nodes,
@@ -168,6 +169,7 @@ fn merge_remaps_non_colliding_branch_guids_and_colliding_page_guids() {
         id: NodeId::new("page-ours"),
         name: "Ours Page".to_owned(),
         background: None,
+        background_token: None,
         root_children: Vec::new(),
     });
     let ours_p = ours.preserved.as_mut().expect("ours");
@@ -196,6 +198,7 @@ fn merge_remaps_non_colliding_branch_guids_and_colliding_page_guids() {
         id: NodeId::new("page-theirs"),
         name: "Theirs Page".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("theirs-page-child")],
     });
     theirs
@@ -464,6 +467,7 @@ fn shared_request_memory_budget_across_import_merge_and_compile() {
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("dashboard")],
         }],
         nodes: BTreeMap::from([

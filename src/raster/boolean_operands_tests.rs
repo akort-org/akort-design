@@ -298,6 +298,7 @@ fn stroke_only_vector_renders_in_svg_and_boolean_for_plain_variable_and_wavering
             id: page_id.clone(),
             name: "Page".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![vec_node.id.clone()],
         });
         doc.nodes.insert(vec_node.id.clone(), vec_node);

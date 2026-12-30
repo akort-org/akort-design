@@ -706,6 +706,7 @@ pub(super) fn with_transient_components<'a>(
             id: NodeId::new(INTERNAL_COMPONENTS_PAGE_ID),
             name: "Internal Components".to_owned(),
             background: None,
+            background_token: None,
             root_children: roots.clone(),
         }),
     }

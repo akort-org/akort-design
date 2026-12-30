@@ -16,6 +16,7 @@ fn recursive_instance_variant_override_expansion_and_guards() {
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("screen")],
         }],
         ..AkDesignDocument::default()
@@ -259,6 +260,7 @@ fn slot_fill_substitution_unfilled_filled_nested_and_empty_default() {
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("modal-unfilled"), NodeId::new("modal-filled")],
         }],
         ..AkDesignDocument::default()
@@ -357,6 +359,7 @@ fn explicit_empty_slot_override_suppresses_default_and_ignores_variant_matching(
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("modal-cleared")],
         }],
         ..AkDesignDocument::default()
@@ -440,6 +443,7 @@ fn slot_anchor_places_empty_slot_fills_inside_nested_frame_at_fractional_positio
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![
                 NodeId::new("inst"),
                 NodeId::new("inst-unfilled"),
@@ -562,6 +566,7 @@ fn repeated_empty_slot_anchor_across_sibling_containers_expands_once() {
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("inst")],
         }],
         ..AkDesignDocument::default()
@@ -667,6 +672,7 @@ fn instance_inherits_root_style_refs_and_variable_bindings_unless_fills_overridd
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![
                 NodeId::new("inst-inherit"),
                 NodeId::new("inst-direct-fill"),

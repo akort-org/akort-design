@@ -627,6 +627,7 @@ mod tests {
                 visible: true,
                 blend_mode: BlendMode::Normal,
                 kind: EffectKind::LayerBlur { radius: 4.0 },
+                color_token: None,
             }]
             .into(),
         );

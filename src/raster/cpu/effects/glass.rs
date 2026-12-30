@@ -620,6 +620,7 @@ mod tests {
                 ("dispersion", EffectValue::Float(0.5)),
                 ("frost", EffectValue::Float(2.0)),
             ]),
+            color_token: None,
         };
         let left_bar = rect_node(
             "left",

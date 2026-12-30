@@ -652,6 +652,7 @@ fn diff_emits_complete_page_summary_for_added_and_removed_pages() {
             b: 0.75,
             a: 1.0,
         }),
+        background_token: None,
         root_children: vec![archive.id.clone()],
     });
     base.nodes.insert(archive.id.clone(), archive);
@@ -677,6 +678,7 @@ fn diff_emits_complete_page_summary_for_added_and_removed_pages() {
             b: 1.0,
             a: 1.0,
         }),
+        background_token: None,
         root_children: vec![settings.id.clone()],
     });
     head.nodes.insert(settings.id.clone(), settings);
@@ -859,6 +861,7 @@ fn diff_summaries_preserve_sorted_widened_keys_and_reject_lossy_coercion() {
             b: 1.0_f32,
             a: 1.0_f32,
         }),
+        background_token: None,
         root_children: Vec::new(),
     });
 

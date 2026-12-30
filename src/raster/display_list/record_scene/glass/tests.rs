@@ -14,6 +14,7 @@ fn blurred(children: &[&str]) -> NodeRecord {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::BackgroundBlur { radius: 8.0 },
+        color_token: None,
     }];
     root
 }
@@ -185,6 +186,7 @@ fn a_blur_knows_what_the_shadows_of_its_round_clip_paint() {
             spread,
             show_shadow_behind_node: false,
         },
+        color_token: None,
     };
     let found = |effects: Vec<Effect>| {
         let mut root = node("root", NodeKind::Frame, BOX, &["glass"]);
@@ -248,6 +250,7 @@ fn glass_effect_records_before_fill_with_decoded_fields() {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind,
+        color_token: None,
     }];
     let list = record_root(vec![root], &ResolvedView::default(), "root");
     assert_eq!(command_tags(&list), ["begin", "glass", "fill", "end"]);
@@ -296,6 +299,7 @@ fn asymmetric_corner_radii_evaluate_per_quadrant() {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind,
+        color_token: None,
     }];
     let list = record_root(vec![root], &ResolvedView::default(), "root");
     let PaintCmd::Glass { spec, .. } = list.commands[1] else {
@@ -345,6 +349,7 @@ fn malformed_glass_fields_and_non_normal_effect_blend_mode_emit_diagnostics() {
             kind: "GLASS".to_owned(),
             raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
         },
+        color_token: None,
     }];
     let list = record_root(vec![root], &ResolvedView::default(), "root");
     let defaulted: Vec<_> = list
@@ -401,6 +406,7 @@ fn malformed_glass_fields_and_non_normal_effect_blend_mode_emit_diagnostics() {
             kind: "GLASS".to_owned(),
             raw: UnknownEffectRaw::from_kiwi_bytes(kiwi_bytes),
         },
+        color_token: None,
     }];
     let kiwi_list = record_root(vec![kiwi_root], &ResolvedView::default(), "kiwi_root");
     assert!(
@@ -426,6 +432,7 @@ fn boolean_glass_resolves_outline_at_drawn_scale_and_reports_empty_outline() {
             ("refraction", EffectValue::Float(0.0)),
             ("light", EffectValue::Float(0.5)),
         ]),
+        color_token: None,
     };
 
     // Union of a 0.00005 x 100 rect scaled by 2,000,000 in X draws a 100x100 square at scene scale.
@@ -508,6 +515,7 @@ fn non_rect_glass_drops_diagnostic_for_proven_cases_and_keeps_it_for_bevel_and_r
             visible: true,
             blend_mode: BlendMode::Normal,
             kind: word.effect(fields),
+            color_token: None,
         }];
         record_root(vec![el], &ResolvedView::default(), "el")
     };

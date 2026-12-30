@@ -646,6 +646,7 @@ mod tests {
                 id: NodeId::new("page-1"),
                 name: "P1".into(),
                 background: None,
+                background_token: None,
                 root_children: roots,
             }],
             nodes,

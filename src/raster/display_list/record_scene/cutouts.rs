@@ -172,6 +172,7 @@ mod tests {
                 spread: 0.0,
                 show_shadow_behind_node,
             },
+            color_token: None,
         }];
         pill
     }

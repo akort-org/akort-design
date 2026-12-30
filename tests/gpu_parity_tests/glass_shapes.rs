@@ -59,6 +59,7 @@ fn glass_effect(cfg: GlassCfg) -> Effect {
             kind: "GLASS".to_owned(),
             raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
         },
+        color_token: None,
     }
 }
 

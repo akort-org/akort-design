@@ -590,6 +590,7 @@ fn missing_document(
         .collect();
     let page = PageMeta {
         id: NodeId::new("stored-geometry-missing"),
+        background_token: None,
         root_children: missing.keys().map(|id| NodeId::new(id.as_str())).collect(),
         ..PageMeta::default()
     };
@@ -822,6 +823,7 @@ mod tests {
             self.facts.boxes.sort_and_dedup();
             let page = PageMeta {
                 id: NodeId::new("1:1"),
+                background_token: None,
                 root_children: vec![NodeId::new("1:50")],
                 ..PageMeta::default()
             };

@@ -52,6 +52,7 @@ fn texture_effect(size: [f32; 2], radius: f32, clip_to_shape: bool) -> Effect {
             kind: "GRAIN".to_owned(),
             raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
         },
+        color_token: None,
     }
 }
 
@@ -74,6 +75,7 @@ fn noise_mono(size: [f32; 2], density: f32, color: ColorRgba) -> Effect {
             kind: "NOISE".to_owned(),
             raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
         },
+        color_token: None,
     }
 }
 
@@ -336,6 +338,7 @@ fn texture_hash_independent_rule_identities_hold() {
                 spread: 0.0,
                 show_shadow_behind_node: true,
             },
+            color_token: None,
         });
         ell.effects.push(noise_mono(
             [4.0, 4.0],
@@ -634,6 +637,7 @@ fn texture_scaled_stacked_unclipped_matches_padded_board_and_reports_ancestor_sh
                 spread: 0.0,
                 show_shadow_behind_node: true,
             },
+            color_token: None,
         });
         let mut sh_scene = Scene::board(96.0, 96.0, vec![parent]);
         sh_scene.doc.nodes.insert(child.id.clone(), child);

@@ -57,6 +57,7 @@ fn doc_of(nodes: Vec<NodeRecord>) -> AkDesignDocument {
             id: NodeId::new("page"),
             name: "page".to_owned(),
             background: None,
+            background_token: None,
             root_children: root.into_iter().collect(),
         }],
         ..AkDesignDocument::default()
@@ -374,6 +375,7 @@ fn every_effect_kind_is_recorded_without_raw_bytes() {
                 spread: 1.0,
                 show_shadow_behind_node: true,
             },
+            color_token: None,
         },
         Effect {
             visible: false,
@@ -385,16 +387,19 @@ fn every_effect_kind_is_recorded_without_raw_bytes() {
                 radius: 3.0,
                 spread: 0.5,
             },
+            color_token: None,
         },
         Effect {
             visible: true,
             blend_mode: BlendMode::Normal,
             kind: EffectKind::LayerBlur { radius: 6.0 },
+            color_token: None,
         },
         Effect {
             visible: true,
             blend_mode: BlendMode::Normal,
             kind: EffectKind::BackgroundBlur { radius: 12.0 },
+            color_token: None,
         },
         Effect {
             visible: true,
@@ -406,6 +411,7 @@ fn every_effect_kind_is_recorded_without_raw_bytes() {
                     metadata: Some(PropertyValue::Bool(true)),
                 },
             },
+            color_token: None,
         },
     ];
 
@@ -762,6 +768,7 @@ fn heap_bytes_counts_metadata_and_releases_on_drop() {
             kind: "CUSTOM_FX".to_owned(),
             raw: UnknownEffectRaw::default(),
         },
+        color_token: None,
     }];
     node.style_refs
         .insert("fill".to_owned(), "Surface".to_owned());

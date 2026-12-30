@@ -511,6 +511,7 @@ mod tests {
                 kind: "GRAIN".to_owned(),
                 raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
             },
+            color_token: None,
         };
 
         let mut node = crate::ir::NodeRecord {
@@ -555,6 +556,7 @@ mod tests {
                 kind: "GRAIN".to_owned(),
                 raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
             },
+            color_token: None,
         };
 
         let mut child = crate::ir::NodeRecord {
@@ -587,6 +589,7 @@ mod tests {
         doc.pages.push(crate::ir::PageMeta {
             id: NodeId::new("page"),
             name: "page".to_owned(),
+            background_token: None,
             root_children: vec![NodeId::new("parent")],
             ..crate::ir::PageMeta::default()
         });
@@ -635,6 +638,7 @@ mod tests {
                 kind: "GRAIN".to_owned(),
                 raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
             },
+            color_token: None,
         };
 
         let mut child = crate::ir::NodeRecord {
@@ -665,6 +669,7 @@ mod tests {
         doc.pages.push(crate::ir::PageMeta {
             id: NodeId::new("page"),
             name: "page".to_owned(),
+            background_token: None,
             root_children: vec![NodeId::new("frame")],
             ..crate::ir::PageMeta::default()
         });

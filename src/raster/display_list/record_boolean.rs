@@ -628,6 +628,7 @@ mod tests {
             visible: true,
             blend_mode: BlendMode::Normal,
             kind,
+            color_token: None,
         })
         .collect();
         n

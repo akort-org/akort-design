@@ -82,6 +82,7 @@ fn shared_styles_and_get_variable_defs_subtree_and_mcp() {
                     spread: 0.0,
                     show_shadow_behind_node: false,
                 },
+                color_token: None,
             }],
             documentation: None,
             guides: Vec::new(),
@@ -676,6 +677,7 @@ fn f138_scoped_variable_defs_honors_max_expanded_instances_without_silent_drop()
         id: NodeId::new("page.1"),
         name: "Page 1".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![comp_id, board_id.clone()],
     });
     // 15 authored nodes total (1 artboard + 2 component nodes + 12 instances),

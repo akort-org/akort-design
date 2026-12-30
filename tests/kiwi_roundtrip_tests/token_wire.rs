@@ -91,6 +91,7 @@ fn doc_with(nodes: Vec<NodeRecord>) -> AkDesignDocument {
         id: page,
         name: "Page 1".to_owned(),
         background: None,
+        background_token: None,
         root_children: roots,
     });
     doc

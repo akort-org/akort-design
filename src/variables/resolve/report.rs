@@ -6,8 +6,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, McpResolvedSharedStyle, McpStructuredContent,
     McpToolResult, McpVariableCollectionSummary, McpVariableDefsContent, NodeId, NodeKind,
-    OccurrenceId, ResolvedTokens, SourceId, ThemeOverlay, VariableCollection, VariableMode,
-    VariableValue,
+    OccurrenceId, ResolvedTokens, ThemeOverlay, VariableCollection, VariableMode, VariableValue,
 };
 use crate::limits::{DEFAULT_MAX_MATRIX, DesignLimits};
 use crate::variables::export::{TokenExportFormat, export_tokens_scoped};
@@ -560,18 +559,15 @@ pub fn default_max_matrix() -> usize {
 }
 
 fn find_node_id(doc: &AkDesignDocument, raw_id: &str) -> DesignResult<NodeId> {
-    let direct = NodeId::new(raw_id);
-    if doc.nodes.contains_key(&direct) {
-        return Ok(direct);
+    match doc.find_node(raw_id) {
+        crate::ir::FoundNode::One(id) if doc.nodes.contains_key(&id) => Ok(id),
+        crate::ir::FoundNode::One(_) | crate::ir::FoundNode::None => {
+            Err(DesignError::NotFound(format!("node `{raw_id}` not found")))
+        }
+        crate::ir::FoundNode::Many(addrs) => Err(DesignError::InvalidParams(
+            crate::ir::scoped_id::ambiguous_node_message(raw_id, &addrs),
+        )),
     }
-    if let Some((id, _)) = doc
-        .nodes
-        .iter()
-        .find(|(_, n)| n.source_id.as_ref().map(SourceId::as_str) == Some(raw_id))
-    {
-        return Ok(id.clone());
-    }
-    Err(DesignError::NotFound(format!("node `{raw_id}` not found")))
 }
 
 fn collect_subtree_ids(doc: &AkDesignDocument, root_id: &NodeId) -> DesignResult<Vec<NodeId>> {

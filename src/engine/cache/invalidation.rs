@@ -237,13 +237,11 @@ pub fn compute_invalidation_closure(
                 .entry(comp_id.clone())
                 .or_default()
                 .push(inst_id.clone());
-        } else if let Some(target) = doc.nodes.values().find(|n| {
-            n.source_id
-                .as_ref()
-                .is_some_and(|s| s.as_str() == comp_id.as_str())
-        }) {
+        } else if let crate::ir::FoundNode::One(target_id) = doc.find_node(comp_id.as_str())
+            && doc.nodes.contains_key(&target_id)
+        {
             component_instances
-                .entry(target.id.clone())
+                .entry(target_id)
                 .or_default()
                 .push(inst_id.clone());
         }

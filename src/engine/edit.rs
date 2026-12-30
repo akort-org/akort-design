@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::edit::{EditOp, EditRefusal, FillValue, OverrideEdit, SourcePatch, patch_source};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::{DirEntryMeta, FileDigest, FileSection, WorkspaceFs};
+use crate::ir::scoped_id::{
+    FoundNode, OccSegment, local_id, parse_occurrence_path, split_address, split_scoped_id,
+};
 use crate::ir::{
     AkDesignDocument, EditPlan, FilePrecondition, NodeId, OverrideValue, PaintKind, ParseMode,
     PlannedFileWrite, VariableType,
@@ -117,7 +120,7 @@ impl DesignEngine {
                 return Ok(PrepareResult::NoChanges);
             }
 
-            let grouped = match group_ops_by_module(&linked, ops) {
+            let (grouped, canonical_ops) = match group_ops_by_module(&linked, ops) {
                 Ok(grouped) => grouped,
                 Err((op, reason)) => return Ok(PrepareResult::Refused { op, reason }),
             };
@@ -188,7 +191,7 @@ impl DesignEngine {
             let observed = match relink_and_trace(
                 &fs,
                 file,
-                ops,
+                &canonical_ops,
                 &linked.document,
                 &patched_texts,
                 &peeked,
@@ -228,39 +231,237 @@ type GroupedOps = BTreeMap<String, Vec<(usize, EditOp)>>;
 fn group_ops_by_module(
     linked: &LinkedProject,
     ops: &[EditOp],
-) -> Result<GroupedOps, (usize, EditRefusal)> {
+) -> Result<(GroupedOps, Vec<EditOp>), (usize, EditRefusal)> {
     let mut grouped: GroupedOps = BTreeMap::new();
+    let mut canonical_ops = Vec::with_capacity(ops.len());
     for (idx, op) in ops.iter().enumerate() {
-        let rel_path = resolve_op_module(linked, op).map_err(|reason| (idx, reason))?;
-        grouped.entry(rel_path).or_default().push((idx, op.clone()));
+        let (rel_path, local_op, canonical_op) =
+            resolve_and_localize_op(linked, op).map_err(|reason| (idx, reason))?;
+        grouped.entry(rel_path).or_default().push((idx, local_op));
+        canonical_ops.push(canonical_op);
     }
-    Ok(grouped)
+    Ok((grouped, canonical_ops))
 }
 
-fn resolve_op_module(linked: &LinkedProject, op: &EditOp) -> Result<String, EditRefusal> {
+fn resolve_and_localize_op(
+    linked: &LinkedProject,
+    op: &EditOp,
+) -> Result<(String, EditOp, EditOp), EditRefusal> {
     match op {
-        EditOp::MoveNode { node, .. }
-        | EditOp::ResizeNode { node, .. }
-        | EditOp::SetFill { node, .. }
-        | EditOp::SetOpacity { node, .. }
-        | EditOp::SetText { node, .. } => resolve_node_module(linked, node),
-        EditOp::SetOverride { instance, .. } => resolve_node_module(linked, instance),
+        EditOp::MoveNode { node, x, y } => {
+            let (canonical, file) = resolve_node_module(linked, node)?;
+            let local = NodeId::new(local_id(&canonical).as_ref());
+            Ok((
+                file,
+                EditOp::MoveNode {
+                    node: local,
+                    x: *x,
+                    y: *y,
+                },
+                EditOp::MoveNode {
+                    node: canonical,
+                    x: *x,
+                    y: *y,
+                },
+            ))
+        }
+        EditOp::ResizeNode {
+            node,
+            width,
+            height,
+        } => {
+            let (canonical, file) = resolve_node_module(linked, node)?;
+            let local = NodeId::new(local_id(&canonical).as_ref());
+            Ok((
+                file,
+                EditOp::ResizeNode {
+                    node: local,
+                    width: *width,
+                    height: *height,
+                },
+                EditOp::ResizeNode {
+                    node: canonical,
+                    width: *width,
+                    height: *height,
+                },
+            ))
+        }
+        EditOp::SetFill { node, index, value } => {
+            let (canonical, file) = resolve_node_module(linked, node)?;
+            let local = NodeId::new(local_id(&canonical).as_ref());
+            Ok((
+                file,
+                EditOp::SetFill {
+                    node: local,
+                    index: *index,
+                    value: value.clone(),
+                },
+                EditOp::SetFill {
+                    node: canonical,
+                    index: *index,
+                    value: value.clone(),
+                },
+            ))
+        }
+        EditOp::SetOpacity { node, opacity } => {
+            let (canonical, file) = resolve_node_module(linked, node)?;
+            let local = NodeId::new(local_id(&canonical).as_ref());
+            Ok((
+                file,
+                EditOp::SetOpacity {
+                    node: local,
+                    opacity: *opacity,
+                },
+                EditOp::SetOpacity {
+                    node: canonical,
+                    opacity: *opacity,
+                },
+            ))
+        }
+        EditOp::SetText { node, content } => {
+            let (canonical, file) = resolve_node_module(linked, node)?;
+            let local = NodeId::new(local_id(&canonical).as_ref());
+            Ok((
+                file,
+                EditOp::SetText {
+                    node: local,
+                    content: content.clone(),
+                },
+                EditOp::SetText {
+                    node: canonical,
+                    content: content.clone(),
+                },
+            ))
+        }
+        EditOp::SetOverride {
+            instance,
+            target_path,
+            value,
+        } => {
+            let (canonical, file) = resolve_node_module(linked, instance)?;
+            let local_inst = NodeId::new(local_id(&canonical).as_ref());
+            let local_target = localize_override_target_path(&linked.document, target_path);
+            let local_value = localize_override_value(linked, &file, value)?;
+            Ok((
+                file,
+                EditOp::SetOverride {
+                    instance: local_inst,
+                    target_path: local_target,
+                    value: local_value,
+                },
+                EditOp::SetOverride {
+                    instance: canonical,
+                    target_path: target_path.clone(),
+                    value: value.clone(),
+                },
+            ))
+        }
         EditOp::SetToken {
             collection, name, ..
-        } => resolve_token_module(linked, collection, name),
+        } => {
+            let file = resolve_token_module(linked, collection, name)?;
+            Ok((file, op.clone(), op.clone()))
+        }
     }
 }
 
-fn resolve_node_module(linked: &LinkedProject, node: &NodeId) -> Result<String, EditRefusal> {
+fn localize_override_target_path(doc: &AkDesignDocument, target_path: &str) -> String {
+    if target_path.is_empty()
+        || target_path.starts_with("__akort_")
+        || target_path.starts_with("@prop:")
+        || target_path.starts_with("slot:")
+    {
+        return target_path.to_owned();
+    }
+    if let Some((_, local)) = split_address(target_path)
+        && !local.contains('/')
+    {
+        return local.to_owned();
+    }
+    if let Some(segments) = parse_occurrence_path(doc, target_path) {
+        return segments
+            .into_iter()
+            .map(|seg| match seg {
+                OccSegment::Address { local, .. } => local.to_owned(),
+                OccSegment::Plain(raw) => match split_scoped_id(raw) {
+                    Some((local, _)) => local.into_owned(),
+                    None => raw.to_owned(),
+                },
+            })
+            .collect::<Vec<_>>()
+            .join("/");
+    }
+    target_path
+        .split('/')
+        .map(|seg| match split_scoped_id(seg) {
+            Some((local, _)) => local.into_owned(),
+            None => seg.to_owned(),
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn localize_override_value(
+    linked: &LinkedProject,
+    module_file: &str,
+    value: &OverrideEdit,
+) -> Result<OverrideEdit, EditRefusal> {
+    let OverrideEdit::Component(comp_id) = value else {
+        return Ok(value.clone());
+    };
+    match linked.document.find_node(comp_id.as_str()) {
+        FoundNode::One(canonical) => {
+            let local = local_id(&canonical);
+            let target_file = linked.document.node_file(&canonical);
+            if target_file.as_deref() == Some(module_file) {
+                return Ok(OverrideEdit::Component(NodeId::new(local.as_ref())));
+            }
+            if let Some(target_file) = target_file
+                && let Some(loaded) = linked.graph.modules.get(module_file)
+                && let Some(imp) = loaded
+                    .parsed
+                    .uses
+                    .iter()
+                    .find(|imp| imp.module_path == target_file.as_ref())
+            {
+                return Ok(OverrideEdit::Component(NodeId::new(format!(
+                    "{}.{}",
+                    imp.alias, local
+                ))));
+            }
+            Ok(OverrideEdit::Component(NodeId::new(local.as_ref())))
+        }
+        FoundNode::Many(addresses) => Err(EditRefusal::AmbiguousNode {
+            node: comp_id.as_str().to_owned(),
+            addresses,
+        }),
+        FoundNode::None => Ok(value.clone()),
+    }
+}
+
+fn resolve_node_module(
+    linked: &LinkedProject,
+    node: &NodeId,
+) -> Result<(NodeId, String), EditRefusal> {
+    let canonical = match linked.document.find_node(node.as_str()) {
+        FoundNode::One(id) => id,
+        FoundNode::Many(addresses) => {
+            return Err(EditRefusal::AmbiguousNode {
+                node: node.as_str().to_owned(),
+                addresses,
+            });
+        }
+        FoundNode::None => return Err(EditRefusal::NodeNotFound),
+    };
     let span = linked
         .source_index
         .node_to_file
-        .get(node)
+        .get(&canonical)
         .ok_or(EditRefusal::NodeNotFound)?;
     if span.file.is_empty() || !linked.graph.modules.contains_key(&span.file) {
         return Err(EditRefusal::NodeNotFound);
     }
-    Ok(span.file.clone())
+    Ok((canonical, span.file.clone()))
 }
 
 fn resolve_token_module(
@@ -401,9 +602,15 @@ fn unusable_fill_token(
     let paint = match fill {
         BoundFill::Own(index) => rec.fills.get(index)?,
         BoundFill::Override(path) => {
+            let local_want = localize_override_target_path(doc, path);
             let mut overrides = rec.instance_overrides.iter().rev();
             overrides.find_map(|ov| match &ov.value {
-                OverrideValue::Fills(paints) if ov.target_path == path => paints.first(),
+                OverrideValue::Fills(paints)
+                    if ov.target_path == path
+                        || localize_override_target_path(doc, &ov.target_path) == local_want =>
+                {
+                    paints.first()
+                }
                 _ => None,
             })?
         }

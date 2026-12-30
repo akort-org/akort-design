@@ -103,8 +103,22 @@ pub fn get_code_connect_map(
         Some(ids) => {
             let mut filtered = BTreeMap::new();
             for id in ids {
-                if let Some(entry) = doc.code_connect.get(id) {
-                    filtered.insert(id.clone(), entry.clone());
+                match doc.find_node(id) {
+                    crate::ir::FoundNode::One(canonical) => {
+                        if let Some(entry) = doc.code_connect.get(canonical.as_str()) {
+                            filtered.insert(canonical.as_str().to_owned(), entry.clone());
+                        }
+                    }
+                    crate::ir::FoundNode::Many(addrs) => {
+                        return Err(DesignError::InvalidParams(
+                            crate::ir::scoped_id::ambiguous_node_message(id, &addrs),
+                        ));
+                    }
+                    crate::ir::FoundNode::None => {
+                        if let Some(entry) = doc.code_connect.get(id) {
+                            filtered.insert(id.clone(), entry.clone());
+                        }
+                    }
                 }
             }
             Ok(filtered)

@@ -273,18 +273,7 @@ pub(super) fn has_layout_box(
     occ_id: &OccurrenceId,
     node: &NodeRecord,
 ) -> bool {
-    if resolved.layout.contains_key(occ_id) {
-        return true;
-    }
-    let direct = OccurrenceId::new(node.id.as_str());
-    if resolved.layout.contains_key(&direct) {
-        return true;
-    }
-    node.source_id.as_ref().is_some_and(|src| {
-        resolved
-            .layout
-            .contains_key(&OccurrenceId::new(src.as_str()))
-    })
+    crate::raster::transforms::lookup_layout_box(resolved, occ_id, node).is_some()
 }
 
 pub(super) fn image_filters_are_identity(filters: ImageFilters) -> bool {

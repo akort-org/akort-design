@@ -581,10 +581,7 @@ pub(super) struct DropCursorFrame {
 }
 
 pub(super) fn node_segment(node: &NodeRecord) -> &str {
-    node.source_id
-        .as_ref()
-        .map(SourceId::as_str)
-        .unwrap_or_else(|| node.id.as_str())
+    crate::ir::scoped_id::unscoped_source_segment(node)
 }
 
 pub(super) fn join_rel(prefix: &str, part: &str) -> String {
@@ -634,7 +631,8 @@ pub(super) fn override_matches_node(
     if !target_path.contains('/') {
         return target_path == segment
             || target_path == node.id.as_str()
-            || node.source_id.as_ref().map(SourceId::as_str) == Some(target_path)
+            || (crate::ir::split_scoped_id(node.id.as_str()).is_none()
+                && node.source_id.as_ref().map(SourceId::as_str) == Some(target_path))
             || (!node.name.is_empty() && target_path == node.name);
     }
     false

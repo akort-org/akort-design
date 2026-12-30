@@ -11,7 +11,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
 use crate::ir::{
     AkDesignDocument, LintIssue, LintSeverity, ModuleKind, NodeKind, SOURCE_ID_PATTERN,
-    is_valid_source_id,
+    is_valid_source_id, split_scoped_id,
 };
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::source_path::strip_source_ext;
@@ -197,7 +197,18 @@ pub(super) fn validate_strict_naming_issues(doc: &AkDesignDocument) -> Vec<LintI
     for (node_id, node) in &doc.nodes {
         let id_str = node_id.as_str();
         let record_id_str = node.id.as_str();
-        if !is_valid_source_id(id_str) {
+        let genuine_scope =
+            split_scoped_id(id_str).filter(|(_, scope_path)| match doc.provenance.as_ref() {
+                Some(prov) => prov
+                    .node_sources
+                    .get(node_id)
+                    .is_some_and(|span| span.file == *scope_path),
+                None => true,
+            });
+        let check_id = genuine_scope
+            .as_ref()
+            .map_or(id_str, |(local, _)| local.as_ref());
+        if !is_valid_source_id(check_id) {
             issues.push(LintIssue {
                 rule: "strict-node-id".to_owned(),
                 severity: LintSeverity::Error,
@@ -217,12 +228,10 @@ pub(super) fn validate_strict_naming_issues(doc: &AkDesignDocument) -> Vec<LintI
                     file: None,
                     line: None,
                     message: format!("node `{id_str}` is missing an explicit source_id"),
-                    fix_hint: Some(format!("assign `source_id = \"{id_str}\"`")),
+                    fix_hint: Some(format!("assign `source_id = \"{check_id}\"`")),
                 });
             }
-            Some(source_id)
-                if source_id.as_str() != id_str || source_id.as_str() != record_id_str =>
-            {
+            Some(source_id) if id_str != record_id_str || source_id.as_str() != check_id => {
                 issues.push(LintIssue {
                     rule: "source-id-mismatch".to_owned(),
                     severity: LintSeverity::Error,
@@ -548,4 +557,114 @@ fn is_valid_kebab_segment(segment: &str) -> bool {
     bytes[1..]
         .iter()
         .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+}
+
+#[cfg(test)]
+mod scoped_id_tests {
+    use std::collections::BTreeMap;
+
+    use crate::ir::{
+        AkDesignDocument, NodeId, NodeKind, NodeRecord, ProjectProvenance, SourceId, SourceSpan,
+        scoped_id,
+    };
+
+    use super::validate_strict_naming_issues;
+
+    fn node(id: &NodeId, source_id: Option<&str>) -> NodeRecord {
+        NodeRecord {
+            id: id.clone(),
+            source_id: source_id.map(|s| SourceId::new(s).expect("valid source_id")),
+            kind: NodeKind::Rectangle,
+            name: "Banner".to_owned(),
+            ..NodeRecord::default()
+        }
+    }
+
+    #[test]
+    fn genuinely_scoped_ids_pass_with_matching_provenance_or_no_provenance() {
+        let home_header = scoped_id("header", "screens/home.akd");
+        let mut nodes = BTreeMap::new();
+        nodes.insert(home_header.clone(), node(&home_header, Some("header")));
+
+        let mut node_sources = BTreeMap::new();
+        node_sources.insert(
+            home_header.clone(),
+            SourceSpan::file_only("screens/home.akd"),
+        );
+        let with_prov = AkDesignDocument {
+            nodes: nodes.clone(),
+            provenance: Some(ProjectProvenance {
+                node_sources,
+                ..ProjectProvenance::default()
+            }),
+            ..AkDesignDocument::default()
+        };
+        assert!(
+            validate_strict_naming_issues(&with_prov).is_empty(),
+            "unexpected issues with matching provenance"
+        );
+
+        let without_prov = AkDesignDocument {
+            nodes,
+            provenance: None,
+            ..AkDesignDocument::default()
+        };
+        assert!(
+            validate_strict_naming_issues(&without_prov).is_empty(),
+            "unexpected issues without provenance"
+        );
+    }
+
+    #[test]
+    fn fake_at_id_with_mismatched_provenance_and_bad_local_fail_strict_check() {
+        let fake = NodeId::new("header@other:file.akd");
+        let mut nodes = BTreeMap::new();
+        nodes.insert(fake.clone(), node(&fake, Some("header")));
+        let mut node_sources = BTreeMap::new();
+        node_sources.insert(fake.clone(), SourceSpan::file_only("screens/home.akd"));
+        let doc = AkDesignDocument {
+            nodes,
+            provenance: Some(ProjectProvenance {
+                node_sources,
+                ..ProjectProvenance::default()
+            }),
+            ..AkDesignDocument::default()
+        };
+        let rules: Vec<String> = validate_strict_naming_issues(&doc)
+            .into_iter()
+            .map(|i| i.rule)
+            .collect();
+        assert!(rules.iter().any(|r| r == "strict-node-id"), "{rules:?}");
+        assert!(rules.iter().any(|r| r == "source-id-mismatch"), "{rules:?}");
+
+        let bad_local = scoped_id("Bad_Id", "screens/home.akd");
+        let mut nodes = BTreeMap::new();
+        nodes.insert(bad_local.clone(), node(&bad_local, None));
+        let doc_bad = AkDesignDocument {
+            nodes,
+            provenance: None,
+            ..AkDesignDocument::default()
+        };
+        let rules: Vec<String> = validate_strict_naming_issues(&doc_bad)
+            .into_iter()
+            .map(|i| i.rule)
+            .collect();
+        assert!(rules.iter().any(|r| r == "strict-node-id"), "{rules:?}");
+        assert!(rules.iter().any(|r| r == "missing-source-id"), "{rules:?}");
+
+        let bare = NodeId::new("good-box");
+        let mut nodes = BTreeMap::new();
+        nodes.insert(bare.clone(), node(&bare, Some("other-box")));
+        let doc_bare = AkDesignDocument {
+            nodes,
+            provenance: None,
+            ..AkDesignDocument::default()
+        };
+        let rules: Vec<String> = validate_strict_naming_issues(&doc_bare)
+            .into_iter()
+            .map(|i| i.rule)
+            .collect();
+        assert!(rules.iter().any(|r| r == "source-id-mismatch"), "{rules:?}");
+        assert!(!rules.iter().any(|r| r == "strict-node-id"), "{rules:?}");
+    }
 }

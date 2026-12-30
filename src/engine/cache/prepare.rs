@@ -124,27 +124,16 @@ fn lookup_node_for_occurrence<'a>(
     doc: &'a AkDesignDocument,
     occ_id: &OccurrenceId,
 ) -> Option<&'a NodeRecord> {
-    let direct = NodeId::new(occ_id.as_str());
-    if let Some(node) = doc.nodes.get(&direct) {
-        return Some(node);
-    }
-    if let Some(node) = doc.nodes.values().find(|n| {
-        n.source_id
-            .as_ref()
-            .is_some_and(|s| s.as_str() == occ_id.as_str())
-    }) {
+    if let crate::ir::FoundNode::One(id) = doc.find_node(occ_id.as_str())
+        && let Some(node) = doc.nodes.get(&id)
+    {
         return Some(node);
     }
     let seg = occ_id.as_str().rsplit('/').next()?;
-    if seg != occ_id.as_str() {
-        let seg_id = NodeId::new(seg);
-        if let Some(node) = doc.nodes.get(&seg_id) {
-            return Some(node);
-        }
-        return doc
-            .nodes
-            .values()
-            .find(|n| n.source_id.as_ref().is_some_and(|s| s.as_str() == seg));
+    if seg != occ_id.as_str()
+        && let crate::ir::FoundNode::One(id) = doc.find_node(seg)
+    {
+        return doc.nodes.get(&id);
     }
     None
 }

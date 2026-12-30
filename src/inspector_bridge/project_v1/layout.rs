@@ -546,7 +546,9 @@ impl<'a> Projector<'a> {
             return Some(bx);
         }
         if let Some(parent) = parent_occ {
-            if let Some(source_id) = &node.source_id {
+            if crate::ir::split_scoped_id(node.id.as_str()).is_none()
+                && let Some(source_id) = &node.source_id
+            {
                 let candidate = parent.child(source_id.as_str());
                 if let Some(&bx) = self.layout.get(&candidate)
                     && !self.layout_alias_owned_by_other(
@@ -594,7 +596,9 @@ impl<'a> Projector<'a> {
             {
                 return Some(bx);
             }
-            if let Some(source_id) = &node.source_id {
+            if crate::ir::split_scoped_id(node.id.as_str()).is_none()
+                && let Some(source_id) = &node.source_id
+            {
                 let key = OccurrenceId::from_source(source_id);
                 if let Some(&bx) = self.layout.get(&key)
                     && !self.layout_alias_owned_by_other(

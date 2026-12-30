@@ -168,13 +168,8 @@ fn format_human_report(report: &InspectReport, files: Option<&InspectFilesJson>)
 
 fn write_hit_block(out: &mut String, idx: usize, hit: &InspectHit, element_path: Option<&str>) {
     let d = &hit.details;
-    let _ = write!(
-        out,
-        "[{idx}] {:?} {:?} id={}",
-        d.kind,
-        d.name,
-        hit.node_id.as_str(),
-    );
+    let display_id = akort_design::ir::scoped_id::human_node_id(hit.node_id.as_str());
+    let _ = write!(out, "[{idx}] {:?} {:?} id={display_id}", d.kind, d.name,);
     if hit.occurrence_id.as_str() != hit.node_id.as_str() {
         let _ = write!(out, " occ={}", hit.occurrence_id.as_str());
     }

@@ -10,6 +10,7 @@ use crate::ir::{
     CompactWireStore, DerivedSymbolText, DerivedTextData, NodeId, PluginDataRecord,
     PreservedFigData, ProjectProvenance, RawBlobRef, RawWireField, WireGuid,
 };
+use crate::kiwi::convert::settled_level;
 use crate::kiwi::schema_table::{
     KiwiDefKind, KiwiFieldType, KiwiSchema, KiwiValue, SchemaTranscodeError,
     SchemaTranscodeErrorKind, decode_field_exact_with_limits, decode_message_exact_with_limits,
@@ -497,7 +498,7 @@ pub(super) fn remap_single_preserved(
         baseline_collection_digests,
         baseline_variable_digests: src.baseline_variable_digests.clone(),
         baseline_style_digests,
-        text_level: src.text_level,
+        text_level: settled_level(src.text_level),
     })
 }
 

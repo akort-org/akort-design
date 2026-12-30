@@ -10,9 +10,8 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::{FileDigest, WorkspaceFs};
 use crate::ir::{
     DocumentColorProfile, ModuleKind, OverrideValue, Paint, PaintKind, ParseMode, ParsedModule,
-    PreservedFigData, SharedPreservedFigData, WireGuid,
+    PreservedFigData, SharedPreservedFigData, TEXT_LEVEL, WireGuid,
 };
-use crate::kiwi::convert::STATED_LOOK_LEVEL;
 use crate::kiwi::schema_table::{decode_binary_schema_with_limits, try_default_fig_schema};
 use crate::kiwi::stream::{
     compose_preserved_wire_stores, transcode_and_remap_derived_text,
@@ -62,9 +61,6 @@ pub struct ProjectGraph {
     pub asset_digests: BTreeMap<String, String>,
     pub total_files: usize,
     pub total_bytes: usize,
-    /// Modules whose text does not tell what an instance states from what its record copies.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub older_texts: BTreeSet<String>,
 }
 
 pub fn load_project_graph(
@@ -272,7 +268,7 @@ fn load_project_graph_impl(
         envelope_blobs.insert(normalized_ref, blobs);
     }
 
-    let mut older_texts = BTreeSet::new();
+    let mut older_texts = BTreeMap::new();
     for (rel_path, module) in &mut modules {
         let named = match &module.parsed.preservation_ref {
             Some(ref_path) => Some(validate_rel_module_path(ref_path)?),
@@ -283,11 +279,14 @@ fn load_project_graph_impl(
         };
         let own_envelope = named.as_ref().unwrap_or(&primary_sidecar);
         let level = text_levels.get(own_envelope);
-        if level.is_some_and(|level| *level < STATED_LOOK_LEVEL) {
-            older_texts.insert(rel_path.clone());
+        if let Some(level) = level.filter(|level| **level < TEXT_LEVEL) {
+            older_texts.insert(rel_path.clone(), *level);
         }
         let own = named.and_then(|path| envelope_blobs.get(&path));
         settle_module(&mut module.parsed, own)?;
+    }
+    if let Some(preserved) = &mut preservation {
+        preserved.set_module_text_levels(older_texts);
     }
 
     let mut asset_digests: BTreeMap<String, String> = BTreeMap::new();
@@ -324,7 +323,6 @@ fn load_project_graph_impl(
         asset_digests,
         total_files,
         total_bytes,
-        older_texts,
     })
 }
 

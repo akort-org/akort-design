@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use crate::ir::{
-    AkDesignDocument, FixReplacement, LintFixOp, LintFixPlan, NodeId, NodeRecord, PaintKind,
-    ParsedModule, ProjectSourceIndex, normalize_f32,
+    AkDesignDocument, BindingField, FixReplacement, LintFixOp, LintFixPlan, NodeId, NodeRecord,
+    PaintKind, ParsedModule, ProjectSourceIndex, normalize_f32,
 };
 use crate::lint::rules::StyleFix;
 
@@ -146,14 +146,23 @@ fn apply_fix_op_to_node(node: &mut NodeRecord, op: &LintFixOp) -> bool {
                 }
                 changed
             }),
-            "corner_radii.top_left" => value_as_f32(&op.replacement)
-                .is_some_and(|v| apply_f32_field(&mut node.corner_radii.top_left, v)),
-            "corner_radii.top_right" => value_as_f32(&op.replacement)
-                .is_some_and(|v| apply_f32_field(&mut node.corner_radii.top_right, v)),
-            "corner_radii.bottom_right" => value_as_f32(&op.replacement)
-                .is_some_and(|v| apply_f32_field(&mut node.corner_radii.bottom_right, v)),
-            "corner_radii.bottom_left" => value_as_f32(&op.replacement)
-                .is_some_and(|v| apply_f32_field(&mut node.corner_radii.bottom_left, v)),
+            "corner_radii.top_left" => value_as_f32(&op.replacement).is_some_and(|v| {
+                // A corner that an instance leaves to its component is fixed there.
+                node.states(BindingField::CornerRadiusTopLeft)
+                    && apply_f32_field(&mut node.corner_radii.top_left, v)
+            }),
+            "corner_radii.top_right" => value_as_f32(&op.replacement).is_some_and(|v| {
+                node.states(BindingField::CornerRadiusTopRight)
+                    && apply_f32_field(&mut node.corner_radii.top_right, v)
+            }),
+            "corner_radii.bottom_right" => value_as_f32(&op.replacement).is_some_and(|v| {
+                node.states(BindingField::CornerRadiusBottomRight)
+                    && apply_f32_field(&mut node.corner_radii.bottom_right, v)
+            }),
+            "corner_radii.bottom_left" => value_as_f32(&op.replacement).is_some_and(|v| {
+                node.states(BindingField::CornerRadiusBottomLeft)
+                    && apply_f32_field(&mut node.corner_radii.bottom_left, v)
+            }),
             "auto_layout.gap" => match (&mut node.auto_layout, value_as_f32(&op.replacement)) {
                 (Some(al), Some(v)) => apply_f32_field(&mut al.gap, v),
                 _ => false,

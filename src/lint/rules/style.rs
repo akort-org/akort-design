@@ -510,7 +510,10 @@ impl<'a> StyleChecker<'a> {
             {
                 continue;
             }
-            let read = |node: &NodeRecord| Some(radius_fields_for(&node.corner_radii)[corner].1);
+            let read = |node: &NodeRecord| {
+                let radius = radius_fields_for(&node.corner_radii)[corner].1;
+                node.states(spec.field).then_some(radius)
+            };
             let author = self.author(inst, radius, &read, &|ov| states_radius(ov, corner, radius));
             out.push(StyleValue {
                 author,

@@ -932,3 +932,21 @@ fn patches_every_test_akdesign_fixture_with_each_applicable_op() {
         assert!(counts[k] > 0, "expected op kind {k} applied on fixtures");
     }
 }
+
+#[test]
+fn an_opacity_set_on_an_instance_is_a_statement_even_if_it_is_the_default() {
+    let source = "design \"D\" version=1 {\n  component \"C\" id=\"c\" w=9 h=9 opacity=0.5\n  artboard \"S\" id=\"s\" w=90 h=90 {\n    instance \"c\" id=\"i\"\n  }\n}\n";
+    for opacity in [1.0, 0.5, 0.25] {
+        let op = EditOp::SetOpacity {
+            node: id("i"),
+            opacity,
+        };
+        let (text, _) = patch_ok(source, &[op]);
+        let limits = DesignLimits::default();
+        let module = parse_source_with_limits(&text, None, ParseMode::Strict, &limits);
+        let doc = module.expect("parse").document;
+        let own = &doc.nodes[&id("i")];
+        assert!(own.states_opacity(), "{text}");
+        assert_eq!(own.opacity, opacity);
+    }
+}

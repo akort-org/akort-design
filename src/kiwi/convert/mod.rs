@@ -33,6 +33,7 @@ mod raw_match;
 mod render_facts;
 mod render_only;
 mod scene_headers;
+mod settle_texts;
 mod stated_look;
 mod stroke_fresh;
 mod stroke_looks;
@@ -68,12 +69,11 @@ pub use legacy_upgrade::{
     estimate_sidecar_json_parse_peak_bytes, upgrade_legacy_preserved_envelope_with_budget,
 };
 pub(crate) use older_import::{lost_thumbnails, moved_components};
-pub(crate) use opacity_units::name_stored_percent;
 pub(crate) use paints::RawStylePaintDecoder;
 pub(crate) use path_encode::parse_svg_path_strict;
 pub(crate) use raw_match::match_preserved_stroke_geometry_with_reader;
 pub(crate) use render_only::{RenderOnlyDocument, import_fig_for_render};
-pub(crate) use stated_look::{STATED_LOOK_LEVEL, settle_older_looks};
+pub(crate) use settle_texts::{has_older_text, settle_document, settle_older_texts, settled_level};
 pub(crate) use stroke_fresh::{
     VectorStrokePlan, join_centerline_paths, network_centerline, resolve_vector_stroke_centerline,
     same_f32, stored_stroke_matches_wire_with_reader, stroke_looks_equal,

@@ -177,3 +177,50 @@ fn layout_binding_fixes_use_canonical_materializer_keys_and_are_idempotent() {
         plan_2.ops
     );
 }
+
+#[test]
+fn a_fix_on_an_instance_is_a_statement_of_it() {
+    let source = r#"design "D" version=1 {
+  component "C" id="c" w=40 h=40 radius=12 opacity=0.5
+  artboard "S" id="s" w=90 h=90 {
+    instance "c" id="own" radius=7 opacity=3
+    instance "c" id="free"
+  }
+}
+"#;
+    let parse = |text: &str| {
+        let parsed = crate::lang::parse_source(text, None, crate::ir::ParseMode::Strict);
+        parsed.expect("parse").document
+    };
+    let mut doc = parse(source);
+    let op = |id: &str, property: &str, value: f32| LintFixOp {
+        node_id: NodeId::new(id),
+        property: property.to_owned(),
+        replacement: FixReplacement::from(value),
+    };
+    let corners = ["top_left", "top_right", "bottom_right", "bottom_left"];
+    let corners = corners.map(|corner| format!("corner_radii.{corner}"));
+    let mut ops = vec![op("own", "opacity", 1.0)];
+    ops.extend(corners.iter().map(|corner| op("own", corner, 0.0)));
+    ops.extend(corners.iter().map(|corner| op("free", corner, 8.0)));
+    let plan = LintFixPlan {
+        ops,
+        summary: String::new(),
+    };
+    assert_eq!(apply_fix_plan(&mut doc, &plan), 5);
+
+    let text = crate::traits::DesignFormatter::format(&crate::lang::AkDesignFormatter::new(), &doc);
+    let again = parse(&text);
+    let own = &again.nodes[&NodeId::new("own")];
+    assert!(own.states_opacity() && own.states_corner_radii(), "{text}");
+    assert_eq!(
+        (own.opacity, own.corner_radii),
+        (1.0, CornerRadii::default())
+    );
+    let free = &again.nodes[&NodeId::new("free")];
+    assert!(
+        !free.states_opacity() && !free.states_corner_radii(),
+        "{text}"
+    );
+    assert_eq!(free.corner_radii, CornerRadii::default());
+}

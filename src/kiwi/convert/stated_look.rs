@@ -19,7 +19,7 @@ use super::utf::{guid_from_kiwi, write_corner_radii};
 use super::variables::extract_alias_guid;
 
 /// Texts below this level print the copies in a record and have no words for a stated default.
-pub(crate) const STATED_LOOK_LEVEL: u32 = 14;
+pub(super) const STATED_LOOK_LEVEL: u32 = 14;
 
 const BINDING_MAPS: [&str; 2] = ["variableConsumptionMap", "parameterConsumptionMap"];
 /// Wire names of the corners in the order of `CornerRadii`.
@@ -290,8 +290,8 @@ fn settle(
     as_text(node);
 }
 
-/// Reads the instances of the modules `older`, whose texts are below [`STATED_LOOK_LEVEL`], as a text of today.
-pub(crate) fn settle_older_looks(
+/// Reads the instances among `older`, nodes whose texts are below [`STATED_LOOK_LEVEL`], as a text of today.
+pub(super) fn settle_older_looks(
     doc: &mut AkDesignDocument,
     older: &BTreeSet<NodeId>,
     limits: &DesignLimits,

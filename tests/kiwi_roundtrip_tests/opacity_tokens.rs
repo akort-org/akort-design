@@ -257,6 +257,12 @@ pub(crate) fn black() -> (&'static str, KiwiValue) {
 
 /// A file as Figma writes it: `x` is 20 and gives a width of 20 and an opacity of 20 %; an instance binds `y`, 60.
 pub(crate) fn figma_file() -> Vec<u8> {
+    figma_file_at(0, "")
+}
+
+/// [`figma_file`] with every number of a layer or a variable raised by `at` and `end` behind every name.
+pub(crate) fn figma_file_at(at: u32, end: &str) -> Vec<u8> {
+    let id = |name: &str| format!("{name}{end}");
     let word = KiwiValue::enum_named;
     let list = KiwiValue::Array;
     let internal = |local: u32, ty: &str, name: &str, mut fields: Extra| {
@@ -269,9 +275,9 @@ pub(crate) fn figma_file() -> Vec<u8> {
             ("dataType", word("FLOAT")),
             ("resolvedDataType", word("FLOAT")),
         ]);
-        let entry = kv_obj([("modeID", mk_guid(1, 71)), ("variableData", data)]);
+        let entry = kv_obj([("modeID", mk_guid(1, at + 71)), ("variableData", data)]);
         vec![
-            ("variableSetID", kv_obj([("guid", mk_guid(1, 70))])),
+            ("variableSetID", kv_obj([("guid", mk_guid(1, at + 70))])),
             ("variableResolvedType", word("FLOAT")),
             (
                 "variableDataValues",
@@ -279,34 +285,40 @@ pub(crate) fn figma_file() -> Vec<u8> {
             ),
         ]
     };
-    let mode = kv_obj([("id", mk_guid(1, 71)), ("name", text("m"))]);
+    let mode = kv_obj([("id", mk_guid(1, at + 71)), ("name", text("m"))]);
     let canvas = vec![
         ("parentIndex", mk_pi(0, 0, "#")),
         ("internalOnly", KiwiValue::Bool(true)),
     ];
-    let both = binds(&[("WIDTH", 72), ("OPACITY", 72)]);
-    let row = row(&[(1, 21)], vec![binds(&[("OPACITY", 73)])]);
+    let both = binds(&[("WIDTH", at + 72), ("OPACITY", at + 72)]);
+    let row = row(&[(1, at + 21)], vec![binds(&[("OPACITY", at + 73)])]);
     fig(
         vec![
-            layer_nc(10, 1, "ROUNDED_RECTANGLE", "both", vec![black(), both]),
-            layer_nc(20, 1, "SYMBOL", "master", vec![]),
             layer_nc(
-                21,
-                20,
+                at + 10,
+                1,
                 "ROUNDED_RECTANGLE",
-                "leaf",
-                vec![black(), binds(&[("OPACITY", 72)])],
+                &id("both"),
+                vec![black(), both],
             ),
-            instance_nc(30, "use", 20, vec![row]),
+            layer_nc(at + 20, 1, "SYMBOL", &id("master"), vec![]),
+            layer_nc(
+                at + 21,
+                at + 20,
+                "ROUNDED_RECTANGLE",
+                &id("leaf"),
+                vec![black(), binds(&[("OPACITY", at + 72)])],
+            ),
+            instance_nc(at + 30, &id("use"), at + 20, vec![row]),
             mk_nc(0, 1, "CANVAS", "Internal Only Canvas", canvas),
             internal(
-                70,
+                at + 70,
                 "VARIABLE_SET",
-                "Set",
+                &id("Set"),
                 vec![("variableSetModes", list(vec![mode]))],
             ),
-            internal(72, "VARIABLE", "x", number(20.0)),
-            internal(73, "VARIABLE", "y", number(60.0)),
+            internal(at + 72, "VARIABLE", "x", number(20.0)),
+            internal(at + 73, "VARIABLE", "y", number(60.0)),
         ],
         vec![],
     )

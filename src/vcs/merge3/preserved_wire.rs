@@ -6,6 +6,7 @@ use crate::ir::{
     DiffValue, DocumentColorProfile, NodeId, NodeRecord, PreservedFigData, RawBlobRef,
     RawWireField, WireGuid,
 };
+use crate::kiwi::convert::settled_level;
 use crate::kiwi::schema_table::{
     KiwiSchema, SchemaTranscodeError, decode_message_exact_with_limits,
     encode_message_strict_with_budget, try_transcode_value_between_schemas_with_budget,
@@ -962,7 +963,7 @@ pub(super) fn merge_preserved(
                 baseline_collection_digests: baselines.baseline_collection_digests,
                 baseline_variable_digests: baselines.baseline_variable_digests,
                 baseline_style_digests: baselines.baseline_style_digests,
-                text_level: o.text_level.min(t.text_level),
+                text_level: settled_level(o.text_level.min(t.text_level)),
             };
             if out.wire_store.is_empty() {
                 ensure_required_blobs_on_preserved(

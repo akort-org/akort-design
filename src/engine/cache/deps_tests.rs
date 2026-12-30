@@ -43,7 +43,6 @@ fn empty_graph() -> ProjectGraph {
         asset_digests: BTreeMap::new(),
         total_files: 0,
         total_bytes: 0,
-        older_texts: Default::default(),
     }
 }
 

@@ -397,7 +397,6 @@ fn f22_module_aware_autofix_rewrites_alias_local_and_skips_unimported() {
         asset_digests: BTreeMap::new(),
         total_files: 3,
         total_bytes: 0,
-        older_texts: Default::default(),
     };
 
     let linked = link_project(graph).expect("link initial project");
@@ -544,7 +543,6 @@ fn f22_module_aware_autofix_rewrites_alias_local_and_skips_unimported() {
         asset_digests: BTreeMap::new(),
         total_files: 3,
         total_bytes: home_src.len(),
-        older_texts: Default::default(),
     };
     let relinked = link_project(updated_graph).expect("re-link updated project cleanly");
     assert!(matches!(

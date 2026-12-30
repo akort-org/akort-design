@@ -513,6 +513,7 @@ pub struct SharedPreservedFigData {
     inner: Arc<PreservedFigData>,
     budget_guard: ReservationHandle,
     import_diagnostics: ImportDiagnostics,
+    module_text_levels: Option<Arc<BTreeMap<String, u32>>>,
 }
 
 impl SharedPreservedFigData {
@@ -521,6 +522,7 @@ impl SharedPreservedFigData {
             inner: Arc::new(data),
             budget_guard: ReservationHandle::empty(),
             import_diagnostics: ImportDiagnostics::default(),
+            module_text_levels: None,
         }
     }
 
@@ -529,6 +531,7 @@ impl SharedPreservedFigData {
             inner: Arc::new(data),
             budget_guard,
             import_diagnostics: ImportDiagnostics::default(),
+            module_text_levels: None,
         }
     }
 
@@ -554,6 +557,17 @@ impl SharedPreservedFigData {
 
     pub fn set_import_diagnostics(&mut self, diagnostics: ImportDiagnostics) {
         self.import_diagnostics = diagnostics;
+    }
+
+    /// The level of each module with an older text than [`TEXT_LEVEL`]; `None` if all have the `text_level` of the data.
+    ///
+    /// Data composed of several envelopes has the lowest of their levels, which is not that of every text.
+    pub(crate) fn module_text_levels(&self) -> Option<&BTreeMap<String, u32>> {
+        self.module_text_levels.as_deref()
+    }
+
+    pub(crate) fn set_module_text_levels(&mut self, levels: BTreeMap<String, u32>) {
+        self.module_text_levels = Some(Arc::new(levels));
     }
 
     pub fn into_inner(self) -> PreservedFigData {

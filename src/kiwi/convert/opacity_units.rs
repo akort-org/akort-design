@@ -69,26 +69,27 @@ fn bind_percent(fields: &mut BTreeMap<String, String>, token: String) {
 }
 
 /// Texts below this level name the percentage of a Figma file with the key of the fraction.
-const PERCENT_KEY_LEVEL: u32 = 13;
+pub(super) const PERCENT_KEY_LEVEL: u32 = 13;
 
 /// Gives the bindings that an older text took from a Figma file the key for percent; others were added by hand.
-pub(crate) fn name_stored_percent(
+///
+/// `older` are the nodes of texts below [`PERCENT_KEY_LEVEL`].
+pub(super) fn name_stored_percent(
     doc: &mut AkDesignDocument,
+    older: &BTreeSet<NodeId>,
     limits: &DesignLimits,
 ) -> DesignResult<()> {
-    let older = doc.preserved.as_ref();
-    let Some(preserved) =
-        older.filter(|p| p.text_level < PERCENT_KEY_LEVEL && !p.wire_store.is_empty())
-    else {
+    let Some(preserved) = doc.preserved.as_ref().filter(|p| !p.wire_store.is_empty()) else {
         return Ok(());
     };
-    let guid_of = |(id, node): (&NodeId, &NodeRecord)| {
+    let guid_of = |id: &NodeId| {
+        let node = doc.nodes.get(id)?;
         fraction_token(&node.variable_bindings.fields)?;
         let guid = node.wire_guid;
         let guid = guid.or_else(|| preserved.source_to_wire.get(id).copied())?;
         Some((guid, id.clone()))
     };
-    let bound: Vec<(WireGuid, NodeId)> = doc.nodes.iter().filter_map(guid_of).collect();
+    let bound: Vec<(WireGuid, NodeId)> = older.iter().filter_map(guid_of).collect();
     if bound.is_empty() {
         return Ok(());
     }

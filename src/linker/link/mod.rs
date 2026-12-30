@@ -11,13 +11,13 @@ use sha2::{Digest, Sha256};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, CodeConnectEntry, DocumentColorProfile, NodeId, NodeRecord,
-    ProjectProvenance, ProjectSourceIndex, SharedStyle, SourceSpan, ThemeOverlay,
-    VariableCollection, VariableValue, ViewportSpec, normalize_f32,
+    ProjectProvenance, ProjectSourceIndex, SharedPreservedFigData, SharedStyle, SourceSpan,
+    TEXT_LEVEL, ThemeOverlay, VariableCollection, VariableValue, ViewportSpec, normalize_f32,
 };
-use crate::kiwi::convert::{name_stored_percent, settle_older_looks};
+use crate::kiwi::convert::settle_older_texts;
 use crate::layout::check_stated_matrix;
 use crate::limits::DesignLimits;
-use crate::linker::graph::ProjectGraph;
+use crate::linker::graph::{LoadedModule, ProjectGraph};
 use crate::raster::vector_outline::round_authored_vector;
 
 pub(crate) use refs::strip_collection_prefix;
@@ -175,6 +175,27 @@ pub fn build_cache_key_for_project(
         referenced_assets: linked.graph.asset_digests.clone(),
     };
     Ok(compute_build_cache_key(&input))
+}
+
+/// The nodes of older texts with the level of their text.
+fn older_nodes(
+    modules: &BTreeMap<String, LoadedModule>,
+    preserved: Option<&SharedPreservedFigData>,
+) -> BTreeMap<NodeId, u32> {
+    let Some(preserved) = preserved.filter(|own| own.text_level < TEXT_LEVEL) else {
+        return BTreeMap::new();
+    };
+    let level_of = |path: &str| match preserved.module_text_levels() {
+        Some(levels) => levels.get(path).copied(),
+        None => Some(preserved.text_level),
+    };
+    let modules = modules.iter();
+    let older = modules.filter_map(|(path, module)| Some((module, level_of(path)?)));
+    let nodes = older.flat_map(|(module, level)| {
+        let ids = module.parsed.document.nodes.keys();
+        ids.map(move |id| (id.clone(), level))
+    });
+    nodes.collect()
 }
 
 pub fn link_project(graph: ProjectGraph) -> DesignResult<LinkedProject> {
@@ -389,12 +410,14 @@ pub fn link_project_with_limits(
         preserved: graph.preservation.take(),
         provenance: Some(provenance),
     };
-    name_stored_percent(&mut document, &limits)?;
-    let older = graph.older_texts.iter();
-    let older = older.filter_map(|path| graph.modules.get(path));
-    let older = older.flat_map(|module| module.parsed.document.nodes.keys());
-    settle_older_looks(&mut document, &older.cloned().collect(), &limits)?;
+    let levels = older_nodes(&graph.modules, document.preserved.as_ref());
+    let module_levels = document.preserved.as_ref();
+    let module_levels = module_levels.and_then(|own| own.module_text_levels().cloned());
+    settle_older_texts(&mut document, &levels, &limits)?;
     graph.preservation.clone_from(&document.preserved);
+    if let (Some(own), Some(levels)) = (&mut graph.preservation, module_levels) {
+        own.set_module_text_levels(levels);
+    }
 
     Ok(LinkedProject {
         document,

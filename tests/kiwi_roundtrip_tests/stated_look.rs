@@ -3,14 +3,15 @@ use std::collections::BTreeMap;
 
 use akort_design::engine::DesignEngine;
 use akort_design::ir::{AkDesignDocument, NodeId, NodeRecord, ParseMode, TEXT_LEVEL, ThemeOverlay};
-use akort_design::kiwi::KiwiValue;
-use akort_design::lang::AkDesignParser;
+use akort_design::kiwi::{KiwiValue, import_fig};
+use akort_design::lang::{AkDesignFormatter, AkDesignParser};
 use akort_design::linker::{link_project, load_project_graph};
+use akort_design::traits::DesignFormatter as _;
 use akort_design::vcs::merge_scenes;
 use tempfile::TempDir;
 
 use crate::opacity_projects::{files_below, rewrite};
-use crate::opacity_tokens::{black, engine_with, parse, pixels};
+use crate::opacity_tokens::{black, engine_with, figma_file_at, parse, pixels};
 use crate::override_keys::{Extra, fig, instance_nc, layer_nc, row, wire_nodes};
 use crate::preserved_roundtrip::mk_guid;
 
@@ -288,6 +289,106 @@ fn each_text_is_read_at_the_level_of_its_own_envelope() {
         (false, false),
         "the old text printed the copy"
     );
+}
+
+#[test]
+fn a_fraction_in_a_new_text_is_no_percent_beside_an_older_one() {
+    let (dir, engine) = engine_with("a.fig", &figma_file_at(0, ""));
+    std::fs::write(dir.path().join("b.fig"), figma_file_at(100, "2")).expect("write");
+    engine.import("a.fig", "a").expect("import");
+    engine.import("b.fig", "b").expect("import");
+    rewrite(dir.path(), |name, own| {
+        let level = |level: u32| format!(r#""text_level": {level}"#);
+        let own = if name.contains("/b.") {
+            own.replace("page1", "page2")
+        } else {
+            own
+        };
+        if name.contains("/a.") && name.ends_with(".json") {
+            own.replace(&level(TEXT_LEVEL), &level(12))
+        } else if name.ends_with(".akd") {
+            // The key of version 1.3.0, which names a fraction today.
+            assert!(own.contains("bind opacity_percent"), "{own}");
+            own.replace("bind opacity_percent", "bind opacity")
+        } else {
+            own
+        }
+    });
+    let entry = joined(dir.path());
+    let doc = linked(&engine, entry);
+    let keys = |id: &str| -> Vec<String> {
+        let fields = node(&doc, id).variable_bindings.fields.keys();
+        let keys = fields.filter(|key| key.starts_with("opacity"));
+        keys.cloned().collect()
+    };
+    assert_eq!(keys("both"), ["opacity_percent"], "once, not twice");
+    assert_eq!(keys("both2"), ["opacity"], "20 as a fraction");
+    for direct in [false, true] {
+        let alpha = |id: &str| pixels(&engine, entry, id, direct, None)[3];
+        assert_eq!([alpha("both"), alpha("both2")], [51, 255], "{direct}");
+    }
+}
+
+/// The project of `fig` as a text of `level` has it, before anything reads it in the light of its records.
+fn text_of_level(fig: &[u8], level: u32, change: impl Fn(String) -> String) -> AkDesignDocument {
+    let (doc, _) = import_fig(fig).expect("import");
+    let mut own = parse(&change(AkDesignFormatter::new().format(&doc)));
+    let mut preserved = doc.preserved.expect("preserved");
+    preserved.text_level = level;
+    own.preserved = Some(preserved);
+    own
+}
+
+#[test]
+fn a_merge_reads_each_side_at_its_own_level() {
+    let mut sharp = radii([0.0; 4]);
+    sharp.push(("opacity", float(1.0)));
+    let source = fig(
+        vec![
+            layer_nc(20, 1, "SYMBOL", "master", look(0.5, 12.0)),
+            saved(30, 1, "copy", 20, vec![], look(0.5, 12.0)),
+            saved(
+                31,
+                1,
+                "own",
+                20,
+                vec![row(&[(1, 20)], sharp)],
+                look(1.0, 0.0),
+            ),
+        ],
+        vec![],
+    );
+    let plain = |own: String| own.replace(" opacity=1", "").replace(" radius=0", "");
+    let older =
+        |own: String| plain(own).replace("id=\"copy\"", "id=\"copy\" opacity=0.5 radius=12");
+    let states = |doc: &AkDesignDocument, id: &str| {
+        (
+            node(doc, id).states_opacity(),
+            node(doc, id).states_corner_radii(),
+        )
+    };
+    let old = text_of_level(&source, 13, older);
+    let kept = text_of_level(&source, TEXT_LEVEL, |own| own);
+    let gone = text_of_level(&source, TEXT_LEVEL, plain);
+    for (base, ours, theirs, expected) in [
+        (&old, &old, &gone, false),
+        (&old, &gone, &old, false),
+        (&kept, &old, &gone, false),
+        (&old, &old, &kept, true),
+        (&old, &old, &old, true),
+        (&kept, &kept, &old, true),
+    ] {
+        let merged = merge_scenes(base, ours, theirs).expect("merge");
+        assert!(merged.conflicts.is_empty(), "{:?}", merged.conflicts);
+        let doc = &merged.document;
+        assert_eq!(states(doc, "own"), (expected, expected));
+        assert_eq!(states(doc, "copy"), (false, false));
+        // What a merge wrote is a text of today, so reading it again changes nothing.
+        let level = doc.preserved.as_ref().expect("preserved").text_level;
+        assert_eq!(level, TEXT_LEVEL);
+        let again = merge_scenes(doc, doc, doc).expect("merge");
+        assert_eq!(again.document.nodes, doc.nodes);
+    }
 }
 
 /// Makes one project of the two imports and returns its entry.

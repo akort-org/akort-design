@@ -122,18 +122,19 @@ pub(crate) struct OwnLook {
 }
 
 impl NodeRecord {
-    fn is_own(&self, field: BindingField) -> bool {
+    /// Whether the node has a value of its own for `field`, its opacity or a corner radius.
+    pub(crate) fn states(&self, field: BindingField) -> bool {
         self.kind != NodeKind::Instance || self.stated_look.has(field)
     }
 
     /// Whether the node has an opacity of its own, which replaces that of its component.
     pub fn states_opacity(&self) -> bool {
-        self.is_own(BindingField::Opacity)
+        self.states(BindingField::Opacity)
     }
 
     /// Whether the node has a radius of its own for any corner.
     pub fn states_corner_radii(&self) -> bool {
-        CORNERS.into_iter().any(|corner| self.is_own(corner))
+        CORNERS.into_iter().any(|corner| self.states(corner))
     }
 
     /// Whether the node states an opacity without a token, so that its number counts.
@@ -146,7 +147,7 @@ impl NodeRecord {
     pub(crate) fn states_literal_corner(&self) -> bool {
         let fields = &self.variable_bindings.fields;
         let mut corners = CORNERS.into_iter();
-        corners.any(|corner| self.is_own(corner) && effective_binding(fields, corner).is_none())
+        corners.any(|corner| self.states(corner) && effective_binding(fields, corner).is_none())
     }
 
     /// Sets the opacity as a statement of this node.
@@ -268,7 +269,7 @@ impl NodeRecord {
     pub(crate) fn shown_radii(&self) -> ShownRadii {
         let radii = corners_of(self.corner_radii);
         let [top_left, top_right, bottom_right, bottom_left] =
-            std::array::from_fn(|i| self.is_own(CORNERS[i]).then_some(radii[i]));
+            std::array::from_fn(|i| self.states(CORNERS[i]).then_some(radii[i]));
         ShownRadii {
             top_left,
             top_right,

@@ -14,6 +14,7 @@ mod inspect;
 mod page_token_warning;
 mod png_compression;
 mod render_batch;
+mod reuse_lints;
 mod source_ext;
 mod sync_back;
 mod token_alpha;

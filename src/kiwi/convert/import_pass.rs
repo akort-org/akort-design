@@ -36,11 +36,12 @@ use super::override_paths::OverridePathIndex;
 use super::paints::resolve_imported_image_hash;
 use super::render_facts;
 use super::scene_headers::{NodeDecoder, RecordSource};
+use super::semantic_id::{
+    INVALID_SEMANTIC_ID, INVALID_SEMANTIC_ID_MESSAGE, SemanticId, assign_semantic_id,
+};
 use super::text::links;
 use super::unsaid;
-use super::utf::{
-    color_from_kiwi, disambiguate_source_id, guid_from_kiwi, plugin_data_from_nc, read_akort_plugin,
-};
+use super::utf::{color_from_kiwi, guid_from_kiwi, plugin_data_from_nc, read_akort_plugin};
 use super::{faded_colors, opacity_units};
 
 const ABSENT_MESSAGE: &str = "a component, style or variable is not in the file; what uses it keeps the reference and shows what it states itself, and a build names each one";
@@ -300,7 +301,6 @@ pub(super) fn import_fig_inner(
     let mut guid_to_node_id: BTreeMap<WireGuid, NodeId> = BTreeMap::new();
     let mut guid_to_source_id: BTreeMap<WireGuid, Option<SourceId>> = BTreeMap::new();
     let mut used_node_ids: BTreeSet<NodeId> = BTreeSet::new();
-    let mut used_source_ids: BTreeSet<SourceId> = BTreeSet::new();
     let mut unsaid_fields = ImportDiagnostics::default();
     let mut canvas_entries: Vec<(String, WireGuid, NodeId, String, Option<ColorRgba>)> = Vec::new();
     let mut children_by_parent: BTreeMap<WireGuid, Vec<(String, WireGuid)>> = BTreeMap::new();
@@ -339,24 +339,31 @@ pub(super) fn import_fig_inner(
         let semantic_id = match &file {
             // Already unique over the whole file, so the ids below equal those of a full import.
             Some(file) => file.semantic_ids.get(&guid).cloned(),
-            None => read_akort_plugin(&plugin_data_from_nc(&nc), AKORT_SEMANTIC_ID_KEY)
-                .and_then(|s| SourceId::new(s).ok()),
+            None => {
+                let plugins = plugin_data_from_nc(&nc);
+                match read_akort_plugin(&plugins, AKORT_SEMANTIC_ID_KEY) {
+                    Some(raw) => match SemanticId::parse(raw) {
+                        Some(parsed) => Some(parsed),
+                        None => {
+                            if purpose == ImportPurpose::Editable {
+                                unsaid_fields.record(
+                                    INVALID_SEMANTIC_ID,
+                                    INVALID_SEMANTIC_ID_MESSAGE,
+                                    Some(&guid.to_string()),
+                                );
+                            }
+                            None
+                        }
+                    },
+                    None => None,
+                }
+            }
         };
         let (node_id, resolved_source_id) = match semantic_id {
             Some(sid) => {
-                let candidate_id = NodeId::from(sid.clone());
-                if !used_source_ids.contains(&sid) && !used_node_ids.contains(&candidate_id) {
-                    used_source_ids.insert(sid.clone());
-                    used_node_ids.insert(candidate_id.clone());
-                    (candidate_id, Some(sid))
-                } else {
-                    let disambiguated_sid =
-                        disambiguate_source_id(&sid, guid, &used_source_ids, &used_node_ids);
-                    let fallback_id = NodeId::from(disambiguated_sid.clone());
-                    used_source_ids.insert(disambiguated_sid.clone());
-                    used_node_ids.insert(fallback_id.clone());
-                    (fallback_id, Some(disambiguated_sid))
-                }
+                let (node_id, source_id) =
+                    assign_semantic_id(&sid, guid, &mut used_node_ids).into_parts();
+                (node_id, Some(source_id))
             }
             None => {
                 let fallback = NodeId::new(guid.to_string());

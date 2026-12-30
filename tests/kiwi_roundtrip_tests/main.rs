@@ -34,6 +34,7 @@ mod proportions;
 mod regressions_a;
 mod regressions_b;
 mod render_memory;
+mod scoped_ids;
 mod shadow_tokens;
 mod side_weights;
 mod slices;

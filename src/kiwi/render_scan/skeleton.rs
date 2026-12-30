@@ -2,7 +2,8 @@
 use std::collections::BTreeMap;
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{SourceId, WireBlobSlice, WireByteRange, WireGuid};
+use crate::ir::{WireBlobSlice, WireByteRange, WireGuid};
+use crate::kiwi::convert::semantic_id::SemanticId;
 use crate::kiwi::schema_table::{
     FieldSelection, KiwiSchema, SchemaIndex, alloc_exact_vec_budgeted, push_budgeted,
 };
@@ -83,7 +84,7 @@ pub(crate) struct Skeleton {
     /// `parentIndex.position` of every node, joined.
     pub(crate) positions: String,
     /// Final ids over the whole file, disambiguated as a full import does; nodes without one are absent.
-    pub(crate) semantic_ids: BTreeMap<WireGuid, SourceId>,
+    pub(crate) semantic_ids: BTreeMap<WireGuid, SemanticId>,
     /// Payload ranges in the decompressed message, by blob index.
     pub(crate) blob_ranges: Vec<WireByteRange>,
     /// The last record of every GUID unless it is REMOVED, sorted by GUID: the records a full import reads.

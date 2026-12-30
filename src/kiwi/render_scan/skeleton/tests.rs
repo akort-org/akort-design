@@ -422,6 +422,70 @@ fn semantic_ids_equal_those_of_a_full_import() {
 }
 
 #[test]
+fn scoped_semantic_ids_stay_distinct_and_disambiguate_exact_duplicates() {
+    let budget = RequestMemoryBudget::default();
+    let symbol = |id| Record::new(id, "SYMBOL");
+    let records = [
+        Record::new(0, "DOCUMENT"),
+        Record::new(1, "CANVAS")
+            .under(0, "!")
+            .named("main@screens:home.akd"),
+        Record::new(2, "CANVAS")
+            .under(0, "\"")
+            .named("main@screens:settings.akd"),
+        internal_canvas(3).under(0, "~"),
+        symbol(10).under(3, "!").named("card@components:card.akd"),
+        symbol(11).under(3, "\"").named("card@components:other.akd"),
+        symbol(20).under(1, "!").named("card@components:card.akd"),
+        Record::new(21, "TEXT")
+            .under(20, "!")
+            .named("title@components:card.akd"),
+        Record::new(30, "FRAME")
+            .under(1, "\"")
+            .named("header@screens:home.akd"),
+        Record::new(31, "FRAME")
+            .under(2, "!")
+            .named("header@screens:settings.akd"),
+        Record::new(32, "FRAME").under(2, "\"").named("header"),
+        Record::new(33, "FRAME")
+            .under(2, "#")
+            .named("header@screens:home.akd"),
+        Record::new(34, "FRAME")
+            .under(2, "$")
+            .named("header@bad/path"),
+    ];
+    let skeleton = scan(records, &budget);
+    assert_eq!(
+        ids(&skeleton),
+        [
+            (1, "main@screens:home.akd"),
+            (2, "main@screens:settings.akd"),
+            (11, "card@components:other.akd"),
+            (20, "card@components:card.akd"),
+            (21, "title@components:card.akd"),
+            (30, "header@screens:home.akd"),
+            (31, "header@screens:settings.akd"),
+            (32, "header"),
+            (33, "header-g1-33"),
+        ]
+    );
+    assert_eq!(skeleton.visible_twin(4), Some(6));
+    assert_eq!(skeleton.visible_twin(5), None);
+    assert_eq!(
+        skeleton.semantic_ids[&WireGuid::new(1, 30)]
+            .source_id()
+            .as_str(),
+        "header"
+    );
+    assert_eq!(
+        skeleton.semantic_ids[&WireGuid::new(1, 33)]
+            .source_id()
+            .as_str(),
+        "header-g1-33"
+    );
+}
+
+#[test]
 fn a_small_budget_is_respected_and_released() {
     let budget = RequestMemoryBudget::default();
     let skeleton = scan([Record::new(1, "FRAME").named("card")], &budget);

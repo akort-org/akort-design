@@ -7,6 +7,7 @@ use crate::ir::{
     StrokeCap, TextAutoResize, TextStyle, Transform2D,
 };
 use crate::layout::build_local_transform2d;
+use crate::scene::tree::split_property_target;
 
 mod placement;
 
@@ -189,14 +190,10 @@ fn complete_font(own: &mut LayerFontOverride, stored: &LayerFontOverride) {
 
 /// Whether two targets are one but for the id of the property at their end.
 fn is_same_target(own: &str, stored: &str, props: &RelatedProps) -> bool {
-    let split = |path: &str| {
-        let (at, id) = path.rsplit_once("@prop:")?;
-        Some((at.to_owned(), id.to_owned()))
-    };
     own == stored
-        || split(own)
-            .zip(split(stored))
-            .is_some_and(|(own, stored)| own.0 == stored.0 && props.are_one(&own.1, &stored.1))
+        || split_property_target(own)
+            .zip(split_property_target(stored))
+            .is_some_and(|(own, stored)| own.0 == stored.0 && props.are_one(own.1, stored.1))
 }
 
 fn complete_override(
@@ -215,5 +212,28 @@ fn complete_override(
         {
             complete_font(own, stored);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scoped_id_containing_at_prop_is_not_treated_as_component_property_target() {
+        let mut props = RelatedProps::default();
+        props
+            .0
+            .insert("card.akd".to_owned(), "other.akd".to_owned());
+        assert!(!is_same_target(
+            "title@prop:card.akd",
+            "title@prop:other.akd",
+            &props
+        ));
+        assert!(is_same_target(
+            "title@prop:card.akd/@prop:card.akd",
+            "title@prop:card.akd/@prop:other.akd",
+            &props
+        ));
     }
 }

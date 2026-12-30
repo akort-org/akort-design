@@ -5,6 +5,7 @@ use tiny_skia::PathSegment;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     CornerRadii, NodeRecord, OccurrenceId, PreparedRenderData, Stroke, Transform2D, normalize_f32,
+    split_scoped_id,
 };
 use crate::kiwi::schema_table::KiwiValue;
 use crate::kiwi::wire::reserve_additional;
@@ -735,7 +736,8 @@ pub(super) fn find_compiled_geometry<'a>(
     if let Some(geom) = prep.geometries.get(&OccurrenceId::new(node.id.as_str())) {
         return Some(geom);
     }
-    if let Some(sid) = &node.source_id
+    if split_scoped_id(node.id.as_str()).is_none()
+        && let Some(sid) = &node.source_id
         && let Some(geom) = prep.geometries.get(&OccurrenceId::from_source(sid))
     {
         return Some(geom);

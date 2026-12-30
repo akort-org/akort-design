@@ -40,6 +40,7 @@ mod raw_match;
 mod render_facts;
 mod render_only;
 mod scene_headers;
+pub(crate) mod semantic_id;
 mod settle_texts;
 mod shadow_tokens;
 mod stated_look;

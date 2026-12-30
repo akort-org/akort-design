@@ -10,9 +10,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::wire_render_only::{RetainedMessage, RetainedMessageBuilder};
 use crate::ir::{
-    CompactWireStore, SourceId, UnloadedLayers, WireBlobSlice, WireByteRange, WireGuid,
-    WireNodeSlice,
+    CompactWireStore, UnloadedLayers, WireBlobSlice, WireByteRange, WireGuid, WireNodeSlice,
 };
+use crate::kiwi::convert::semantic_id::SemanticId;
 use crate::kiwi::schema_table::{KiwiSchema, alloc_exact_vec_budgeted};
 use crate::kiwi::wire::reserve_additional;
 use crate::kiwi::wire::stream_read::KiwiDataChunk;
@@ -97,7 +97,7 @@ pub(crate) struct ScopedMessage {
 #[derive(Debug)]
 pub(crate) struct FileIndex {
     /// Ids of the kept nodes that have one, disambiguated over the whole file.
-    pub(crate) semantic_ids: BTreeMap<WireGuid, SourceId>,
+    pub(crate) semantic_ids: BTreeMap<WireGuid, SemanticId>,
     /// Every GUID that a full import would read and this one left out.
     pub(crate) pruned_guids: BTreeSet<WireGuid>,
     /// The target that made the import keep the whole file, because no page root holds it.
@@ -270,7 +270,7 @@ impl FileIndex {
         let mut semantic_ids = std::mem::take(&mut skeleton.semantic_ids);
         semantic_ids.retain(|guid, _| !pruned_guids.contains(guid));
         let id_bytes = semantic_ids.values().fold(0_usize, |sum, id| {
-            sum.saturating_add(MAP_ENTRY_BYTES + id.capacity())
+            sum.saturating_add(MAP_ENTRY_BYTES + id.heap_bytes())
         });
         drop(skeleton);
         reserve_additional(budget, &mut reservation, id_bytes)?;

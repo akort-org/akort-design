@@ -18,7 +18,6 @@ mod png_compression;
 mod render_batch;
 mod reuse_lints;
 mod scoped_ids;
-#[cfg(feature = "gpu")]
 #[path = "../support/skip.rs"]
 mod skip;
 mod source_ext;

@@ -11,12 +11,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 
 use crate::{
-    CMD_TIMEOUT, CmdOutput, McpClient, assert_mcp_err, run_akort, run_akort_ok, run_bounded,
+    CMD_TIMEOUT, CmdOutput, McpClient, assert_mcp_err, run_akort, run_akort_ok, run_bounded, skip,
     write_file,
 };
-
-#[path = "../support/skip.rs"]
-mod skip;
 
 const MANIFEST: &str = "name = \"Scoped\"\npages = []\n";
 const CARD: &str = "\

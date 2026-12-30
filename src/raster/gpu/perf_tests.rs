@@ -1,13 +1,14 @@
 use std::borrow::Cow;
 use std::sync::PoisonError;
 
-use super::device::GpuContext;
+use super::device::{GpuContext, with_fail_timestamp_device_request_for_test};
 use super::native::{RuntimeSlot, prewarm_slot, render_in_slot};
 use super::pass_timer::{
-    NOTE_RUNTIME_REBUILT, NOTE_TIMESTAMPS_UNAVAILABLE, PassSlot, RawPassTimestamp,
-    TimestampDecision, commit_submitted, convert_timestamps, decide_timestamps, discard_pending,
-    install_for_frame, next, pack_resolve_ranges, should_rebuild_for_timestamps,
-    unavailable_note_message, with_chunk_queries_for_test,
+    NOTE_RUNTIME_REBUILT, NOTE_TIMESTAMPS_FAILED, NOTE_TIMESTAMPS_RETRY_ABANDONED,
+    NOTE_TIMESTAMPS_UNAVAILABLE, PassSlot, RawPassTimestamp, TimestampDecision, commit_submitted,
+    convert_timestamps, decide_timestamps, discard_pending, fail_timer_for_test, install_for_frame,
+    next, pack_resolve_ranges, reset, should_rebuild_for_timestamps, unavailable_note_message,
+    with_chunk_queries_for_test,
 };
 use super::readback::{ensure_healthy, gpu_or_skip};
 use super::replay::GpuReplayTarget;
@@ -67,11 +68,12 @@ fn timestamp_decision_pure_logic_covers_all_combinations() {
     );
     assert_eq!(decide_timestamps(true, ts), TimestampDecision::Enable);
 
-    assert!(!should_rebuild_for_timestamps(false, empty, ts));
-    assert!(!should_rebuild_for_timestamps(false, ts, ts));
-    assert!(!should_rebuild_for_timestamps(true, ts, ts));
-    assert!(!should_rebuild_for_timestamps(true, empty, empty));
-    assert!(should_rebuild_for_timestamps(true, empty, ts));
+    assert!(!should_rebuild_for_timestamps(false, empty, ts, false));
+    assert!(!should_rebuild_for_timestamps(false, ts, ts, false));
+    assert!(!should_rebuild_for_timestamps(true, ts, ts, false));
+    assert!(!should_rebuild_for_timestamps(true, empty, empty, false));
+    assert!(!should_rebuild_for_timestamps(true, empty, ts, true));
+    assert!(should_rebuild_for_timestamps(true, empty, ts, false));
 
     let msg = unavailable_note_message("MockGPU", wgpu::Backend::Vulkan);
     assert!(msg.contains("MockGPU"), "{msg}");
@@ -252,8 +254,9 @@ fn profiled_gpu_frame_records_spans_counters_and_hardware_pass_timings() {
             .map(|p| p.start_us)
             .fold(f64::INFINITY, f64::min);
         assert!(
-            min_start.abs() < 1e-6,
-            "expected relative start from 0, got {min_start}"
+            min_start >= 0.0 && min_start <= report.wall_ms * 1_000.0,
+            "expected pass start within session wall time, got {min_start}us vs wall {}ms",
+            report.wall_ms
         );
         for pass in &report.gpu_passes {
             assert!(
@@ -542,4 +545,247 @@ fn aborted_encoder_queries_are_skipped_without_failing_or_poisoning_device() {
     );
     let labels: Vec<&str> = report.gpu_passes.iter().map(|p| p.label.as_str()).collect();
     assert_eq!(labels, vec!["submitted-first", "submitted-last"]);
+}
+
+#[test]
+fn cold_start_timestamp_device_failure_retries_without_timestamps_and_does_not_retry_rebuild() {
+    let Some(probe) = gpu_or_skip("cold_start_timestamp_device_failure") else {
+        return;
+    };
+    if !probe
+        .adapter
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY)
+    {
+        return;
+    }
+    drop(probe);
+
+    let baseline_slot = RuntimeSlot::default();
+    let baseline = render_pixels(&baseline_slot);
+
+    let slot = RuntimeSlot::default();
+    let session = ProfileSession::start("cold-start-ts-fail");
+    let pixels = with_fail_timestamp_device_request_for_test(true, || render_pixels(&slot));
+    let report = session.finish();
+    assert_eq!(pixels, baseline);
+    assert!(report.gpu_passes.is_empty());
+    let note = report
+        .notes
+        .iter()
+        .find(|n| n.code == NOTE_TIMESTAMPS_UNAVAILABLE)
+        .expect("expected GpuTimestampsUnavailable note on cold-start fallback");
+    assert!(
+        note.message.contains("injected TIMESTAMP_QUERY failure"),
+        "{note:?}"
+    );
+    let fallback_dev = slot_device(&slot).unwrap();
+    assert!(
+        !fallback_dev
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY)
+    );
+
+    // A later profiled frame must not retry rebuilding a runtime after cold-start timestamp failure.
+    let session2 = ProfileSession::start("cold-start-ts-fail-second");
+    let pixels2 = render_pixels(&slot);
+    let report2 = session2.finish();
+    assert_eq!(pixels2, baseline);
+    assert_eq!(slot_device(&slot).unwrap(), fallback_dev);
+    assert!(
+        report2
+            .notes
+            .iter()
+            .any(|n| n.code == NOTE_TIMESTAMPS_UNAVAILABLE),
+        "{:?}",
+        report2.notes
+    );
+    assert!(
+        !report2.notes.iter().any(|n| n.code == NOTE_RUNTIME_REBUILT),
+        "{:?}",
+        report2.notes
+    );
+}
+
+#[test]
+fn cached_runtime_timestamp_upgrade_failure_keeps_cached_runtime_and_does_not_retry() {
+    let Some(probe) = gpu_or_skip("cached_runtime_timestamp_upgrade_failure") else {
+        return;
+    };
+    if !probe
+        .adapter
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY)
+    {
+        return;
+    }
+    drop(probe);
+
+    let slot = RuntimeSlot::default();
+    let baseline = render_pixels(&slot);
+    let orig_dev = slot_device(&slot).unwrap();
+
+    let session = ProfileSession::start("upgrade-fail");
+    let pixels = with_fail_timestamp_device_request_for_test(true, || render_pixels(&slot));
+    let report = session.finish();
+    assert_eq!(pixels, baseline);
+    assert_eq!(slot_device(&slot).unwrap(), orig_dev);
+    assert!(report.gpu_passes.is_empty());
+    let note = report
+        .notes
+        .iter()
+        .find(|n| n.code == NOTE_TIMESTAMPS_UNAVAILABLE)
+        .expect("expected GpuTimestampsUnavailable note");
+    assert!(
+        note.message.contains("injected TIMESTAMP_QUERY failure"),
+        "{note:?}"
+    );
+    assert!(
+        !report.notes.iter().any(|n| n.code == NOTE_RUNTIME_REBUILT),
+        "{:?}",
+        report.notes
+    );
+
+    // Subsequent profiled frames must keep using the cached runtime without retrying replacement.
+    let session2 = ProfileSession::start("upgrade-fail-no-retry");
+    let pixels2 = render_pixels(&slot);
+    let report2 = session2.finish();
+    assert_eq!(pixels2, baseline);
+    assert_eq!(slot_device(&slot).unwrap(), orig_dev);
+    assert!(
+        report2
+            .notes
+            .iter()
+            .any(|n| n.code == NOTE_TIMESTAMPS_UNAVAILABLE),
+        "{:?}",
+        report2.notes
+    );
+    assert!(
+        !report2.notes.iter().any(|n| n.code == NOTE_RUNTIME_REBUILT),
+        "{:?}",
+        report2.notes
+    );
+}
+
+#[test]
+fn pass_timer_reset_notes_abandoned_passes_and_preserves_earlier_failure() {
+    let Some(probe) = gpu_or_skip("pass_timer_reset_notes_abandoned_passes") else {
+        return;
+    };
+    if !probe
+        .adapter
+        .features()
+        .contains(wgpu::Features::TIMESTAMP_QUERY)
+    {
+        return;
+    }
+    drop(probe);
+
+    let run_clear = |ctx: &GpuContext, view: &wgpu::TextureView, label: &'static str| {
+        let mut encoder = ctx
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        let ts = next(label);
+        drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some(label),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            timestamp_writes: ts.writes(),
+            ..Default::default()
+        }));
+        ctx.submit([encoder.finish()]);
+        commit_submitted();
+    };
+
+    // Case A: abandoned submitted passes are noted and retry passes still record cleanly.
+    let session = ProfileSession::start("reset-note");
+    let ctx = GpuContext::new_headless_blocking().unwrap();
+    let tex = ctx.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("reset-test-tex"),
+        size: wgpu::Extent3d {
+            width: 8,
+            height: 8,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+        texture_binding_view_dimension: None,
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+    let timer = install_for_frame(&ctx);
+    run_clear(&ctx, &view, "abandoned-1");
+    run_clear(&ctx, &view, "abandoned-2");
+    super::readback::wait_for_submission(&ctx, None).unwrap();
+    reset();
+    run_clear(&ctx, &view, "retry-1");
+    super::readback::wait_for_submission(&ctx, None).unwrap();
+    timer.finish_and_record(&ctx);
+    let report = session.finish();
+
+    let labels: Vec<&str> = report.gpu_passes.iter().map(|p| p.label.as_str()).collect();
+    assert_eq!(labels, vec!["retry-1"]);
+    let omitted = report
+        .notes
+        .iter()
+        .find(|n| n.code == NOTE_TIMESTAMPS_RETRY_ABANDONED)
+        .expect("expected GpuPassesOmittedOnRetry note");
+    assert!(omitted.message.contains("2"), "{omitted:?}");
+    assert!(omitted.message.contains("CPU"), "{omitted:?}");
+
+    // Case B: an earlier timer failure survives reset() and is still reported as GpuTimestampsFailed.
+    let session2 = ProfileSession::start("reset-keeps-failure");
+    let timer2 = install_for_frame(&ctx);
+    run_clear(&ctx, &view, "abandoned-before-fail");
+    super::readback::wait_for_submission(&ctx, None).unwrap();
+    fail_timer_for_test("synthetic query OOM");
+    reset();
+    timer2.finish_and_record(&ctx);
+    let report2 = session2.finish();
+
+    assert!(
+        report2
+            .notes
+            .iter()
+            .any(|n| n.code == NOTE_TIMESTAMPS_RETRY_ABANDONED),
+        "{:?}",
+        report2.notes
+    );
+    let failed = report2
+        .notes
+        .iter()
+        .find(|n| n.code == NOTE_TIMESTAMPS_FAILED)
+        .expect("expected earlier failure reason to survive reset");
+    assert!(failed.message.contains("synthetic query OOM"), "{failed:?}");
+}
+
+#[test]
+fn gpu_init_wait_records_slot_lock_and_prewarm_join() {
+    if gpu_or_skip("gpu_init_wait_records_slot_lock_and_prewarm_join").is_none() {
+        return;
+    }
+    let slot = RuntimeSlot::default();
+    let session = ProfileSession::start("init-wait");
+    let prewarm = super::prewarm(crate::ir::RenderBackend::Gpu);
+    let _ = render_pixels(&slot);
+    drop(prewarm);
+    let report = session.finish();
+
+    let wait = report
+        .stages
+        .iter()
+        .find(|s| s.stage == Stage::GpuInitWait)
+        .expect("expected Stage::GpuInitWait from slot lock and prewarm join");
+    assert!(wait.count >= 2, "expected lock + join waits, got {wait:?}");
 }

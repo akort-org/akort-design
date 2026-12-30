@@ -21,6 +21,8 @@ pub(super) const NOTE_TIMESTAMPS_UNAVAILABLE: &str = "GpuTimestampsUnavailable";
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) const NOTE_TIMESTAMPS_FAILED: &str = "GpuTimestampsFailed";
 #[cfg(not(target_arch = "wasm32"))]
+pub(super) const NOTE_TIMESTAMPS_RETRY_ABANDONED: &str = "GpuPassesOmittedOnRetry";
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const NOTE_RUNTIME_REBUILT: &str = "GpuRuntimeRebuiltForTimestamps";
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -49,14 +51,16 @@ pub(super) fn decide_timestamps(
     }
 }
 
-/// True when a cached runtime lacks `TIMESTAMP_QUERY` while profiling is active and the adapter supports it.
+/// True when a cached runtime lacks `TIMESTAMP_QUERY` while profiling is active, the adapter supports it, and an earlier upgrade did not already fail.
 #[cfg(any(not(target_arch = "wasm32"), test))]
 pub(super) fn should_rebuild_for_timestamps(
     profiling_active: bool,
     device_features: wgpu::Features,
     adapter_features: wgpu::Features,
+    retry_blocked: bool,
 ) -> bool {
     profiling_active
+        && !retry_blocked
         && !device_features.contains(wgpu::Features::TIMESTAMP_QUERY)
         && adapter_features.contains(wgpu::Features::TIMESTAMP_QUERY)
 }
@@ -206,7 +210,7 @@ pub(super) fn discard_pending() {
     }
 }
 
-/// Clears all recorded chunks and passes before retrying a frame after OOM or a limit error.
+/// Clears recorded chunks and passes before a retry, noting omitted submitted passes and keeping any earlier failure reason.
 pub(super) fn reset() {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -215,13 +219,24 @@ pub(super) fn reset() {
         }
         let _ = ACTIVE_TIMER.try_with(|cell| {
             if let Some(state) = cell.borrow_mut().as_mut() {
+                state.abandoned_passes =
+                    state.abandoned_passes.saturating_add(state.submitted.len());
                 state.pending.clear();
                 state.submitted.clear();
                 state.chunks.clear();
-                state.failed = None;
+                state.started = Instant::now();
             }
         });
     }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn fail_timer_for_test(reason: &str) {
+    let _ = ACTIVE_TIMER.try_with(|cell| {
+        if let Some(state) = cell.borrow_mut().as_mut() {
+            state.failed = Some(reason.to_owned());
+        }
+    });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -295,10 +310,30 @@ struct PassTimerState {
     chunks: Vec<QueryChunk>,
     pending: Vec<PassSlot>,
     submitted: Vec<PassSlot>,
+    abandoned_passes: usize,
     failed: Option<String>,
     chunk_capacity: u32,
     device: wgpu::Device,
     started: Instant,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for PassTimerState {
+    fn drop(&mut self) {
+        note_abandoned_passes(&mut self.abandoned_passes);
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn note_abandoned_passes(abandoned: &mut usize) {
+    let count = std::mem::take(abandoned);
+    if count > 0 {
+        crate::perf::note(NOTE_TIMESTAMPS_RETRY_ABANDONED, || {
+            format!(
+                "{count} GPU pass(es) from abandoned retry attempt(s) were omitted from gpu_passes; CPU stages still include the abandoned attempt"
+            )
+        });
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -481,7 +516,9 @@ pub(super) fn install_with_chunk_queries(
         .contains(wgpu::Features::TIMESTAMP_QUERY)
     {
         crate::perf::note(NOTE_TIMESTAMPS_UNAVAILABLE, || {
-            unavailable_note_message(&ctx.adapter_info.name, ctx.adapter_info.backend)
+            ctx.timestamp_retry_blocked.clone().unwrap_or_else(|| {
+                unavailable_note_message(&ctx.adapter_info.name, ctx.adapter_info.backend)
+            })
         });
         return PassTimerGuard::inert();
     }
@@ -490,6 +527,7 @@ pub(super) fn install_with_chunk_queries(
         chunks: Vec::new(),
         pending: Vec::new(),
         submitted: Vec::new(),
+        abandoned_passes: 0,
         failed: None,
         chunk_capacity,
         device: ctx.device.clone(),
@@ -515,8 +553,9 @@ fn read_u64_le(bytes: &[u8], offset: u64) -> Option<u64> {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn resolve_and_record(state: PassTimerState, ctx: &GpuContext) {
-    if let Some(reason) = state.failed {
+fn resolve_and_record(mut state: PassTimerState, ctx: &GpuContext) {
+    note_abandoned_passes(&mut state.abandoned_passes);
+    if let Some(reason) = state.failed.take() {
         crate::perf::note(NOTE_TIMESTAMPS_FAILED, || reason);
         return;
     }

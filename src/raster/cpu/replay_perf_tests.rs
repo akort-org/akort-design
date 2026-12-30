@@ -550,3 +550,168 @@ fn boolean_icon_textured_and_glyph_run_map_to_expected_ops() {
     // 1 FillBoolean + 1 DrawSvgIcon + 4 textured-source fills + 1 combined glyph run = 7.
     assert_eq!(op_count(&report, PaintOp::Fill), 7);
 }
+
+#[test]
+fn culled_out_of_band_ops_do_not_increment_paint_op_counts() {
+    let budget = RequestMemoryBudget::new(16 * 1024 * 1024);
+    let mut b = DisplayListBuilder::new([0.0, 0.0, 40.0, 240.0], None, budget).unwrap();
+
+    // Every command below sits at y = 200..220, far outside the visible band y = 0..20.
+    let off_rect = rect(&mut b, [4.0, 200.0, 20.0, 20.0]);
+    let off_rect_b = rect(&mut b, [8.0, 202.0, 20.0, 20.0]);
+
+    // 1. Out-of-band stroke (reaches replay_stroke and is culled by draws_no_visible_row).
+    b.push_cmd(PaintCmd::StrokePath {
+        path: off_rect,
+        fill_rule: RULE,
+        transform: Transform2D::identity(),
+        node_size: [20.0, 20.0],
+        stroke: stroke_spec(),
+        paint: ResolvedPaint::Solid(BLUE),
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    })
+    .unwrap();
+
+    // 2. Out-of-band image-painted fill (bypasses index_after_hidden for diagnostics).
+    b.push_cmd(PaintCmd::FillPath {
+        path: off_rect,
+        fill_rule: RULE,
+        transform: Transform2D::identity(),
+        node_size: [20.0, 20.0],
+        paint: ResolvedPaint::Image {
+            asset_hash: "asset-1".to_owned(),
+            node_id: "n-img".to_owned(),
+            scale_mode: ImageScaleMode::Fill,
+            image_transform: None,
+            scaling_factor: 1.0,
+            turns: QuarterTurns::default(),
+            filters: None,
+            is_video_poster: false,
+            is_direct: false,
+        },
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    })
+    .unwrap();
+
+    // 3. Out-of-band Boolean fill, Boolean stroke, and Boolean shadow.
+    let leaf = |path| BooleanExpr::Leaf {
+        path,
+        fill_rule: RULE,
+        transform: Transform2D::identity(),
+    };
+    let off_bool = b
+        .push_boolean(BooleanExpr::Combine {
+            op: BooleanOp::Union,
+            children: vec![leaf(off_rect), leaf(off_rect_b)],
+        })
+        .unwrap();
+    b.push_cmd(PaintCmd::FillBoolean {
+        bool_id: off_bool,
+        transform: Transform2D::identity(),
+        node_size: [24.0, 22.0],
+        paint: ResolvedPaint::Solid(RED),
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    })
+    .unwrap();
+    b.push_cmd(PaintCmd::StrokeBoolean {
+        bool_id: off_bool,
+        transform: Transform2D::identity(),
+        node_size: [24.0, 22.0],
+        weight: 2.0,
+        align: StrokeAlign::Center,
+        paint: ResolvedPaint::Solid(BLUE),
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    })
+    .unwrap();
+    b.push_cmd(PaintCmd::DropShadow {
+        source: EffectSource::Boolean(off_bool),
+        color: BLUE,
+        offset: [0.0, 2.0],
+        radius: 2.0,
+        spread: 0.0,
+        show_behind_node: true,
+        blend_mode: BlendMode::Normal,
+        is_layered: false,
+    })
+    .unwrap();
+    b.push_cmd(PaintCmd::InnerShadow {
+        source: EffectSource::Boolean(off_bool),
+        color: BLUE,
+        offset: [0.0, 1.0],
+        radius: 2.0,
+        spread: 0.0,
+        blend_mode: BlendMode::Normal,
+    })
+    .unwrap();
+
+    // 4. Out-of-band inline image + SVG icon, plus singular (non-invertible) inline image.
+    let inline = InlineImage::new(2, 2, vec![255; 16]).unwrap();
+    let shift_off = Transform2D {
+        m00: 1.0,
+        m01: 0.0,
+        m02: 0.0,
+        m10: 0.0,
+        m11: 1.0,
+        m12: 200.0,
+    };
+    b.push_cmd(PaintCmd::DrawInlineImage {
+        image: inline.clone(),
+        transform: shift_off,
+        node_size: [12.0, 12.0],
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    })
+    .unwrap();
+    b.push_cmd(PaintCmd::DrawInlineImage {
+        image: inline,
+        transform: Transform2D {
+            m00: 0.0,
+            m01: 0.0,
+            m02: 0.0,
+            m10: 0.0,
+            m11: 0.0,
+            m12: 0.0,
+        },
+        node_size: [12.0, 12.0],
+        blend_mode: BlendMode::Normal,
+        opacity: 1.0,
+    })
+    .unwrap();
+    b.push_cmd(PaintCmd::DrawSvgIcon {
+        tinted_svg: r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><rect width="10" height="10" fill="red"/></svg>"#.to_owned(),
+        transform: shift_off,
+        svg_size: [10.0, 10.0],
+        node_size: [10.0, 10.0],
+    })
+    .unwrap();
+
+    let dl = b.finish();
+    let assets = OneAsset {
+        bytes: small_png(),
+        served: Served::InMemory,
+    };
+    let mut target = Pixmap::new(40, 240).unwrap();
+    let params = CpuReplayParams {
+        viewport_ts: Transform::identity(),
+        eff_scale: 1.0,
+        passes: Passes::Mean,
+        band_cull_active: true,
+        band_cull_pad_px: 0.0,
+    };
+    let mut backend = CpuTinySkiaBackend::new(&assets, RequestMemoryBudget::new(32 * 1024 * 1024));
+    let mut diags = Vec::new();
+    let session = ProfileSession::start("culled-band");
+    backend
+        .replay_band_into_pixmap(&dl, &mut target, params, 0..20, &mut diags)
+        .unwrap();
+    let report = session.finish();
+
+    assert_eq!(op_count(&report, PaintOp::Stroke), 0, "{:?}", report.ops);
+    assert_eq!(op_count(&report, PaintOp::Fill), 0, "{:?}", report.ops);
+    assert_eq!(op_count(&report, PaintOp::Shadow), 0, "{:?}", report.ops);
+    assert_eq!(op_count(&report, PaintOp::Image), 0, "{:?}", report.ops);
+}

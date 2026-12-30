@@ -354,7 +354,16 @@ fn reduced_images_are_tapped_but_inline_images_stay_bilinear() {
     let identity = (Transform2D::identity().into(), Transform::identity());
     let normal = BlendMode::Normal;
     backend
-        .draw_inline_image(&mut target, None, &inline, identity, [1.0; 2], normal, 1.0)
+        .draw_inline_image(
+            &mut target,
+            None,
+            &inline,
+            identity,
+            [1.0; 2],
+            normal,
+            1.0,
+            true,
+        )
         .unwrap();
     assert_eq!(target.data(), [0, 0, 0, 255]);
 }

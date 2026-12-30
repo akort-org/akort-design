@@ -581,6 +581,7 @@ impl CpuTinySkiaBackend<'_> {
         Ok(Some(table))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_svg_icon(
         &mut self,
         target: &mut Pixmap,
@@ -589,6 +590,7 @@ impl CpuTinySkiaBackend<'_> {
         transform: Transform,
         svg_size: [f32; 2],
         node_size: [f32; 2],
+        visible: bool,
     ) -> DesignResult<()> {
         let tree = match usvg::Tree::from_str(tinted_svg, &icon_usvg_options()) {
             Ok(tree) => tree,
@@ -604,6 +606,7 @@ impl CpuTinySkiaBackend<'_> {
             self.push_diag("IconRenderFallback", None, message);
             return Ok(());
         }
+        let _op = visible.then(|| crate::perf::op(crate::perf::PaintOp::Fill));
 
         let scale_to_box =
             Transform::from_scale(node_size[0].max(1.0) / svg_w, node_size[1].max(1.0) / svg_h);
@@ -635,12 +638,14 @@ impl CpuTinySkiaBackend<'_> {
         node_size: [f32; 2],
         blend_mode: BlendMode,
         opacity: f32,
+        visible: bool,
     ) -> DesignResult<()> {
         let [node_w, node_h] = node_size;
         let invertible = transform.invert().is_some_and(|ts| ts.is_finite());
         if opacity <= 0.0 || node_w <= 0.0 || node_h <= 0.0 || !invertible {
             return Ok(());
         }
+        let _op = visible.then(|| crate::perf::op(crate::perf::PaintOp::Image));
         let (mut pixmap, _res) = self.alloc_pixmap_evicting(image.width(), image.height())?;
         pixmap.data_mut().copy_from_slice(image.rgba());
 

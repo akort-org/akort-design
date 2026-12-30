@@ -55,6 +55,7 @@ impl CpuTinySkiaBackend<'_> {
         let Some(region) = region.and_then(|region| region.within_rows(rows)) else {
             return Ok(true);
         };
+        let _op = (spec.color.a > 0.0).then(|| crate::perf::op(crate::perf::PaintOp::Shadow));
         let noise = NoiseTile::of(self.look.dither)
             .map_err(|error| DesignError::Render(error.to_string()))?;
         let own = match own {

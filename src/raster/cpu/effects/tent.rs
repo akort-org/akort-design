@@ -157,6 +157,7 @@ impl CpuTinySkiaBackend<'_> {
         let Some(region) = region.and_then(|region| region.within_rows(rows)) else {
             return Ok(());
         };
+        let _op = crate::perf::op(crate::perf::PaintOp::Shadow);
         // Cutting a curve changes its coverage, so the mask is cut only where the node's own fill is.
         let own_region = own_bounds.and_then(|bounds| around(bounds, OWN_MARGIN));
         let own_mask = match own.zip(own_region) {

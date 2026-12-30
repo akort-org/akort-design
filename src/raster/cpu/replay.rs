@@ -193,7 +193,6 @@ impl CpuTinySkiaBackend<'_> {
                 idx = after;
                 continue;
             }
-            let _op = super::replay_perf::cmd_op(cmd);
             match cmd {
                 PaintCmd::BeginSubtree {
                     cull_bounds,
@@ -217,7 +216,7 @@ impl CpuTinySkiaBackend<'_> {
                 }
                 PaintCmd::FillPath { .. } => {
                     let (target, clip) = surfaces.target_and_clip();
-                    self.replay_fill(dl, target, clip, view, idx)?;
+                    self.replay_fill_inner(dl, target, clip, view, idx, true)?;
                 }
                 PaintCmd::StrokePath {
                     path,
@@ -467,9 +466,17 @@ impl CpuTinySkiaBackend<'_> {
                     svg_size,
                     node_size,
                 } => {
+                    let visible = !self.draws_no_visible_row(
+                        view,
+                        [0.0, 0.0, node_size[0], node_size[1]],
+                        view.place(*transform),
+                        0.0,
+                    );
                     let ts = view.canvas_ts(*transform);
                     let (target, clip) = surfaces.target_and_clip();
-                    self.draw_svg_icon(target, clip, tinted_svg, ts, *svg_size, *node_size)?;
+                    self.draw_svg_icon(
+                        target, clip, tinted_svg, ts, *svg_size, *node_size, visible,
+                    )?;
                 }
                 PaintCmd::DrawInlineImage {
                     image,
@@ -478,16 +485,24 @@ impl CpuTinySkiaBackend<'_> {
                     blend_mode,
                     opacity,
                 } => {
+                    let place = view.place(*transform);
+                    let visible = !self.draws_no_visible_row(
+                        view,
+                        [0.0, 0.0, node_size[0], node_size[1]],
+                        place,
+                        0.0,
+                    );
                     let ts = view.canvas_ts(*transform);
                     let (target, clip) = surfaces.target_and_clip();
                     self.draw_inline_image(
                         target,
                         clip,
                         image,
-                        (view.place(*transform), ts),
+                        (place, ts),
                         *node_size,
                         *blend_mode,
                         *opacity,
+                        visible,
                     )?;
                 }
             }
@@ -502,7 +517,7 @@ impl CpuTinySkiaBackend<'_> {
         surfaces.finish()
     }
 
-    /// Draws the `FillPath` at `idx`.
+    /// Draws the `FillPath` at `idx` without recording a separate op (used by grouped glyph runs).
     pub(super) fn replay_fill(
         &mut self,
         dl: &DisplayList,
@@ -510,6 +525,18 @@ impl CpuTinySkiaBackend<'_> {
         clip: Option<&Mask>,
         view: ReplayView,
         idx: usize,
+    ) -> DesignResult<()> {
+        self.replay_fill_inner(dl, target, clip, view, idx, false)
+    }
+
+    fn replay_fill_inner(
+        &mut self,
+        dl: &DisplayList,
+        target: &mut Pixmap,
+        clip: Option<&Mask>,
+        view: ReplayView,
+        idx: usize,
+        record_op: bool,
     ) -> DesignResult<()> {
         let Some(PaintCmd::FillPath {
             path,
@@ -524,8 +551,9 @@ impl CpuTinySkiaBackend<'_> {
             return Err(malformed(idx, "expected a fill"));
         };
         let is_sharp_rect = dl.is_sharp_rect(*path, *node_size);
+        let path_bounds = dl.path(*path).map(|p| p.bounds);
         let cut_bounds = (!is_sharp_rect && dl.is_in_its_node(*path, *node_size))
-            .then(|| dl.path(*path).map(|p| p.bounds))
+            .then_some(path_bounds)
             .flatten();
         let geom = PaintGeometry {
             shape: shape(dl, view, *path, *fill_rule, *transform)?,
@@ -536,6 +564,13 @@ impl CpuTinySkiaBackend<'_> {
             node_size: *node_size,
             rows: self.surface_rows(view, target.height()),
         };
+        let visible = record_op
+            && *opacity > 0.0
+            && !geom.shape.outline.is_empty()
+            && !path_bounds.is_some_and(|b| self.draws_no_visible_row(view, b, geom.place, 0.0));
+        let _op = visible
+            .then(|| super::replay_perf::fill_op(paint))
+            .flatten();
         self.dispatch_paint_fill(dl, target, clip, geom, paint, *blend_mode, *opacity)
     }
 
@@ -576,12 +611,16 @@ impl CpuTinySkiaBackend<'_> {
         };
         let place = surfaces.view().place(cmd.transform);
         let ink = expanded.stroke_path.bounds;
+        let missed = self.draws_no_visible_row(surfaces.view(), ink, place, 0.0);
         if expanded.arrow_caps_path.is_none()
             && !matches!(cmd.paint, ResolvedPaint::Image { .. })
-            && self.draws_no_visible_row(surfaces.view(), ink, place, 0.0)
+            && missed
         {
             return Ok(());
         }
+        let _op = (!missed || expanded.arrow_caps_path.is_some())
+            .then(|| super::replay_perf::stroke_op(cmd.paint))
+            .flatten();
         let geom = PaintGeometry {
             shape: Shape {
                 outline: (&expanded.stroke_path).into(),
@@ -675,6 +714,9 @@ impl CpuTinySkiaBackend<'_> {
         let Some((outline, _res)) = outline else {
             return Ok(());
         };
+        let _op = (!self.draws_no_visible_row(view, outline.bounds, place.of_canvas_paths(), 0.0))
+            .then(|| super::replay_perf::stroke_op(cmd.paint))
+            .flatten();
         let geom = PaintGeometry {
             shape: Shape {
                 outline: (&outline).into(),
@@ -793,6 +835,18 @@ impl CpuTinySkiaBackend<'_> {
             (mask, res)
         });
         let paint_mask = clipped.as_ref().map_or(&coverage.mask, |(m, _)| m);
+        let visible = geom.rows.is_none_or(|(top, bottom)| {
+            let stride = cw as usize;
+            let start = (top as usize).saturating_mul(stride);
+            let end = (bottom as usize).min(ch as usize).saturating_mul(stride);
+            paint_mask
+                .data()
+                .get(start..end)
+                .is_some_and(|slice| slice.iter().any(|&alpha| alpha > 0))
+        });
+        let _op = visible
+            .then(|| super::replay_perf::boolean_op(stroke.is_some(), cmd.paint))
+            .flatten();
         self.dispatch_paint_fill(
             dl,
             target,

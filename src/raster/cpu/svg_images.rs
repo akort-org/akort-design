@@ -561,7 +561,15 @@ mod tests {
         let mut backend = CpuTinySkiaBackend::new(&NoAssets, budget.clone());
         let mut target = Pixmap::new(20, height).unwrap();
         backend
-            .draw_svg_icon(&mut target, None, &svg(body), ts, [20.0; 2], [20.0; 2])
+            .draw_svg_icon(
+                &mut target,
+                None,
+                &svg(body),
+                ts,
+                [20.0; 2],
+                [20.0; 2],
+                true,
+            )
             .unwrap();
         assert_eq!(budget.current_bytes(), 0);
         (target, std::mem::take(&mut backend.diagnostics))

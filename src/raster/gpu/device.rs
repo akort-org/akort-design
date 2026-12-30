@@ -197,8 +197,10 @@ fn shared_instance() -> DesignResult<SharedInstance> {
             "no wgpu backend is compiled in for this target platform".to_owned(),
         ));
     }
-    let create =
-        || wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()).into();
+    let create = || {
+        let _span = crate::perf::span(crate::perf::Stage::GpuAdapterInit);
+        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle()).into()
+    };
     #[cfg(not(target_arch = "wasm32"))]
     let instance = lock_recovering(&INSTANCE)
         .get_or_insert_with(create)
@@ -253,14 +255,108 @@ pub struct GpuContext {
     pub always_copy_backdrops: bool,
     /// TEST HOOK, not a setting: one texel per output pixel at once, as for a frame that is too large for two.
     pub single_texel: bool,
+    /// Set once requesting `TIMESTAMP_QUERY` failed for this runtime so later frames do not retry rebuilding it.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) timestamp_retry_blocked: Option<String>,
     /// The last field, because fields drop in order and it stands for all of them.
     _instance_use: Arc<()>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TimestampRequestMode {
+    Auto,
+    #[cfg(not(target_arch = "wasm32"))]
+    RequireForUpgrade,
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+thread_local! {
+    static FAIL_TIMESTAMP_DEVICE_REQUEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Forces `request_device` calls that ask for `TIMESTAMP_QUERY` to fail for the duration of `f`.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn with_fail_timestamp_device_request_for_test<T>(
+    fail: bool,
+    f: impl FnOnce() -> T,
+) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            let _ = FAIL_TIMESTAMP_DEVICE_REQUEST.try_with(|cell| cell.set(self.0));
+        }
+    }
+    let prev = FAIL_TIMESTAMP_DEVICE_REQUEST.with(|cell| cell.replace(fail));
+    let _reset = Reset(prev);
+    f()
+}
+
+fn should_inject_timestamp_device_failure(required_features: wgpu::Features) -> bool {
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    {
+        required_features.contains(wgpu::Features::TIMESTAMP_QUERY)
+            && FAIL_TIMESTAMP_DEVICE_REQUEST
+                .try_with(|cell| cell.get())
+                .unwrap_or(false)
+    }
+    #[cfg(not(all(test, not(target_arch = "wasm32"))))]
+    {
+        let _ = required_features;
+        false
+    }
+}
+
+async fn request_adapter_timed(
+    instance: &wgpu::Instance,
+    compatible_surface: Option<&wgpu::Surface<'_>>,
+) -> DesignResult<(wgpu::Adapter, wgpu::AdapterInfo)> {
+    let _span = crate::perf::span(crate::perf::Stage::GpuAdapterInit);
+    let adapter = instance
+        .request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface,
+            force_fallback_adapter: false,
+            ..Default::default()
+        })
+        .await
+        .map_err(|error| {
+            DesignError::UnsupportedFeature(format!("no usable GPU adapter: {error}"))
+        })?;
+    let adapter_info = adapter.get_info();
+    Ok((adapter, adapter_info))
+}
+
+async fn request_device_timed(
+    adapter: &wgpu::Adapter,
+    adapter_info: &wgpu::AdapterInfo,
+    required_features: wgpu::Features,
+) -> DesignResult<(wgpu::Device, wgpu::Queue)> {
+    let _span = crate::perf::span(crate::perf::Stage::GpuDeviceInit);
+    if should_inject_timestamp_device_failure(required_features) {
+        return Err(DesignError::Render(format!(
+            "GPU device request failed on adapter `{}`: injected TIMESTAMP_QUERY failure",
+            adapter_info.name
+        )));
+    }
+    adapter
+        .request_device(&wgpu::DeviceDescriptor {
+            required_features,
+            required_limits: required_limits(&adapter.limits()),
+            ..Default::default()
+        })
+        .await
+        .map_err(|error| {
+            DesignError::Render(format!(
+                "GPU device request failed on adapter `{}`: {error}",
+                adapter_info.name
+            ))
+        })
 }
 
 impl GpuContext {
     /// Concurrent native callers must use [`Self::new_headless_blocking`], which serializes the setup.
     pub async fn new_headless_async() -> DesignResult<Self> {
-        Self::init(shared_instance()?, None).await
+        Self::init(shared_instance()?, None, TimestampRequestMode::Auto).await
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -269,62 +365,99 @@ impl GpuContext {
         futures_executor::block_on(Self::new_headless_async())
     }
 
+    /// Creates a replacement context requiring `TIMESTAMP_QUERY`; fails without retrying when unavailable.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn new_headless_with_timestamps_blocking() -> DesignResult<Self> {
+        let _setup = lock_recovering(&CONTEXT_SETUP);
+        futures_executor::block_on(async {
+            Self::init(
+                shared_instance()?,
+                None,
+                TimestampRequestMode::RequireForUpgrade,
+            )
+            .await
+        })
+    }
+
     /// `surface` must come from this same `instance`; use [`create_instance`] to build it.
     #[cfg(target_arch = "wasm32")]
     pub async fn new_for_surface_async(
         instance: wgpu::Instance,
         surface: &wgpu::Surface<'_>,
     ) -> DesignResult<Self> {
-        Self::init(instance.into(), Some(surface)).await
+        Self::init(instance.into(), Some(surface), TimestampRequestMode::Auto).await
     }
 
     async fn init(
         shared: SharedInstance,
         compatible_surface: Option<&wgpu::Surface<'_>>,
+        timestamp_mode: TimestampRequestMode,
     ) -> DesignResult<Self> {
         let SharedInstance { instance, in_use } = shared;
-        let (adapter, adapter_info) = {
-            let _span = crate::perf::span(crate::perf::Stage::GpuAdapterInit);
-            let adapter = instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    compatible_surface,
-                    force_fallback_adapter: false,
-                    ..Default::default()
-                })
-                .await
-                .map_err(|error| {
-                    DesignError::UnsupportedFeature(format!("no usable GPU adapter: {error}"))
-                })?;
-            let adapter_info = adapter.get_info();
-            (adapter, adapter_info)
-        };
-        let required_features =
-            match decide_timestamps(crate::perf::is_active(), adapter.features()) {
-                TimestampDecision::Enable => wgpu::Features::TIMESTAMP_QUERY,
-                TimestampDecision::Unavailable => {
-                    crate::perf::note(NOTE_TIMESTAMPS_UNAVAILABLE, || {
-                        unavailable_note_message(&adapter_info.name, adapter_info.backend)
-                    });
-                    wgpu::Features::empty()
+        let (mut adapter, mut adapter_info) =
+            request_adapter_timed(&instance, compatible_surface).await?;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut timestamp_retry_blocked = None;
+        let (device, queue) = match timestamp_mode {
+            #[cfg(not(target_arch = "wasm32"))]
+            TimestampRequestMode::RequireForUpgrade => {
+                if !adapter.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
+                    return Err(DesignError::UnsupportedFeature(unavailable_note_message(
+                        &adapter_info.name,
+                        adapter_info.backend,
+                    )));
                 }
-                TimestampDecision::Inactive => wgpu::Features::empty(),
-            };
-        let (device, queue) = {
-            let _span = crate::perf::span(crate::perf::Stage::GpuDeviceInit);
-            adapter
-                .request_device(&wgpu::DeviceDescriptor {
-                    required_features,
-                    required_limits: required_limits(&adapter.limits()),
-                    ..Default::default()
-                })
-                .await
-                .map_err(|error| {
-                    DesignError::Render(format!(
-                        "GPU device request failed on adapter `{}`: {error}",
-                        adapter_info.name
-                    ))
-                })?
+                request_device_timed(&adapter, &adapter_info, wgpu::Features::TIMESTAMP_QUERY)
+                    .await?
+            }
+            TimestampRequestMode::Auto => {
+                match decide_timestamps(crate::perf::is_active(), adapter.features()) {
+                    TimestampDecision::Enable => {
+                        match request_device_timed(
+                            &adapter,
+                            &adapter_info,
+                            wgpu::Features::TIMESTAMP_QUERY,
+                        )
+                        .await
+                        {
+                            Ok(pair) => pair,
+                            Err(error) => {
+                                let reason = format!(
+                                    "GPU device request with TIMESTAMP_QUERY failed on adapter `{}` ({:?}): {error}; running without GPU pass timestamps",
+                                    adapter_info.name, adapter_info.backend
+                                );
+                                crate::perf::note(NOTE_TIMESTAMPS_UNAVAILABLE, || reason.clone());
+                                #[cfg(not(target_arch = "wasm32"))]
+                                {
+                                    timestamp_retry_blocked = Some(reason);
+                                }
+                                #[cfg(target_arch = "wasm32")]
+                                let _ = reason;
+                                // Re-request adapter because some backends allow only one request_device per adapter.
+                                (adapter, adapter_info) =
+                                    request_adapter_timed(&instance, compatible_surface).await?;
+                                request_device_timed(
+                                    &adapter,
+                                    &adapter_info,
+                                    wgpu::Features::empty(),
+                                )
+                                .await?
+                            }
+                        }
+                    }
+                    TimestampDecision::Unavailable => {
+                        crate::perf::note(NOTE_TIMESTAMPS_UNAVAILABLE, || {
+                            unavailable_note_message(&adapter_info.name, adapter_info.backend)
+                        });
+                        request_device_timed(&adapter, &adapter_info, wgpu::Features::empty())
+                            .await?
+                    }
+                    TimestampDecision::Inactive => {
+                        request_device_timed(&adapter, &adapter_info, wgpu::Features::empty())
+                            .await?
+                    }
+                }
+            }
         };
 
         let uncaptured_error = ErrorSlot::default();
@@ -362,6 +495,8 @@ impl GpuContext {
             forced_slices: ForcedSlices::from_environment()?,
             always_copy_backdrops: false,
             single_texel: false,
+            #[cfg(not(target_arch = "wasm32"))]
+            timestamp_retry_blocked,
             _instance_use: in_use,
         })
     }

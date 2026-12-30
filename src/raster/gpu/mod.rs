@@ -204,7 +204,14 @@ mod native {
 
     impl CachedGpuRuntime {
         fn new() -> DesignResult<Self> {
-            let ctx = GpuContext::new_headless_blocking()?;
+            Self::from_context(GpuContext::new_headless_blocking()?)
+        }
+
+        fn new_with_timestamps() -> DesignResult<Self> {
+            Self::from_context(GpuContext::new_headless_with_timestamps_blocking()?)
+        }
+
+        fn from_context(ctx: GpuContext) -> DesignResult<Self> {
             Ok(Self {
                 images: GpuImageCache::new(&ctx),
                 pool: TexturePool::new(&ctx),
@@ -225,6 +232,7 @@ mod native {
     impl Drop for GpuPrewarm {
         fn drop(&mut self) {
             if let Some(thread) = self.0.take() {
+                let _wait = crate::perf::span(crate::perf::Stage::GpuInitWait);
                 // A panic only leaves the slot empty; the render that follows meets the same failure itself.
                 let _ = thread.join();
             }
@@ -328,26 +336,56 @@ mod native {
     ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
         // Before the runtime leaves its slot, because an unreadable asset says nothing against it.
         let keep_images = cached_images_are_valid(dl, assets)?;
-        let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut slot = {
+            let _wait = crate::perf::span(crate::perf::Stage::GpuInitWait);
+            slot.lock().unwrap_or_else(PoisonError::into_inner)
+        };
         let cached = slot.take();
         let healthy = cached.filter(|runtime| ensure_healthy(&runtime.ctx).is_ok());
-        let healthy = healthy.and_then(|runtime| {
-            if pass_timer::should_rebuild_for_timestamps(
-                crate::perf::is_active(),
-                runtime.ctx.device.features(),
-                runtime.ctx.adapter.features(),
-            ) {
-                let adapter = runtime.ctx.adapter_info.name.clone();
-                drop(runtime);
-                crate::perf::note(pass_timer::NOTE_RUNTIME_REBUILT, || {
-                    format!("rebuilt cached GPU runtime on `{adapter}` to enable TIMESTAMP_QUERY")
-                });
-                None
-            } else {
-                Some(runtime)
+        let mut runtime = match healthy {
+            Some(mut cached_rt) => {
+                if pass_timer::should_rebuild_for_timestamps(
+                    crate::perf::is_active(),
+                    cached_rt.ctx.device.features(),
+                    cached_rt.ctx.adapter.features(),
+                    cached_rt.ctx.timestamp_retry_blocked.is_some(),
+                ) {
+                    // Trim idle pool memory before keeping the cached runtime as fallback during replacement.
+                    cached_rt.pool.trim();
+                    match CachedGpuRuntime::new_with_timestamps() {
+                        Ok(replacement) => {
+                            let adapter = cached_rt.ctx.adapter_info.name.clone();
+                            drop(cached_rt);
+                            crate::perf::note(pass_timer::NOTE_RUNTIME_REBUILT, || {
+                                format!(
+                                    "rebuilt cached GPU runtime on `{adapter}` to enable TIMESTAMP_QUERY"
+                                )
+                            });
+                            replacement
+                        }
+                        Err(error) => {
+                            let reason = format!(
+                                "failed to rebuild cached GPU runtime on `{}` ({:?}) with TIMESTAMP_QUERY ({error}); keeping cached runtime without GPU pass timestamps",
+                                cached_rt.ctx.adapter_info.name, cached_rt.ctx.adapter_info.backend
+                            );
+                            cached_rt.ctx.timestamp_retry_blocked = Some(reason.clone());
+                            crate::perf::note(pass_timer::NOTE_TIMESTAMPS_UNAVAILABLE, || reason);
+                            cached_rt
+                        }
+                    }
+                } else {
+                    if crate::perf::is_active()
+                        && let Some(reason) = cached_rt.ctx.timestamp_retry_blocked.as_deref()
+                    {
+                        crate::perf::note(pass_timer::NOTE_TIMESTAMPS_UNAVAILABLE, || {
+                            reason.to_owned()
+                        });
+                    }
+                    cached_rt
+                }
             }
-        });
-        let mut runtime = healthy.map_or_else(CachedGpuRuntime::new, Ok)?;
+            None => CachedGpuRuntime::new()?,
+        };
         let pass_timer = pass_timer::install_for_frame(&runtime.ctx);
         crate::perf::count(
             crate::perf::Counter::PeakVramBytes,

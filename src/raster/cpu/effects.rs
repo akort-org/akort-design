@@ -255,6 +255,8 @@ impl CpuTinySkiaBackend<'_> {
         let Some(region) = cast.region(offset, pad, target.width(), target.height()) else {
             return Ok(());
         };
+        let _op = (spec.color.a > 0.0 && region.within_rows(rows).is_some())
+            .then(|| crate::perf::op(crate::perf::PaintOp::Shadow));
 
         let (mut shadow_mask, _sm_res) = self.alloc_region_mask(region)?;
         cast.rasterize_into(&mut shadow_mask, region, Some(offset), self.passes)?;
@@ -292,6 +294,8 @@ impl CpuTinySkiaBackend<'_> {
         let Some(region) = own.region((0.0, 0.0), 0, target.width(), target.height()) else {
             return Ok(());
         };
+        let _op = (spec.color.a > 0.0 && region.within_rows(rows).is_some())
+            .then(|| crate::perf::op(crate::perf::PaintOp::Shadow));
         let mut work = cast.bounds(offset).map_or(region, |b| {
             let hole = PixelRegion::uncut(b, (0.0, 0.0));
             inner_shadow_region(region, hole, i64::from(spread_px))

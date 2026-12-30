@@ -17,7 +17,7 @@ use crate::split_io::compute_baseline_digests;
 use super::{
     InvalidationReport, TokenInvalidationCtx, enqueue_node, enqueue_subtree, find_collection,
     is_auto_layout, is_non_default_mode, match_token_in_doc, node_references_invalidated_resource,
-    propagate_variable_aliases, strip_token_sigil, style_references_invalidated_token,
+    propagate_variable_aliases, reference_name, style_references_invalidated_token,
 };
 
 pub fn compute_invalidation_closure(
@@ -114,7 +114,7 @@ pub fn compute_invalidation_closure(
         for raw_key in ov.token_overrides.keys() {
             let matches = match_token_in_doc(doc, raw_key);
             if matches.is_empty() {
-                let stripped = strip_token_sigil(raw_key);
+                let stripped = reference_name(raw_key);
                 if !stripped.is_empty() {
                     invalidated_variables.insert(stripped.to_owned());
                     if stripped.contains('/') {
@@ -319,7 +319,10 @@ pub fn compute_invalidation_closure(
         }
     }
 
-    let is_clean_roundtrip = invalidated_nodes.is_empty()
+    // No import binds a page to a variable, so a page that has one needs its colour baked.
+    let binds_page = doc.pages.iter().any(|page| page.background_token.is_some());
+    let is_clean_roundtrip = !binds_page
+        && invalidated_nodes.is_empty()
         && removed_nodes.is_empty()
         && invalidated_collections.is_empty()
         && invalidated_variables.is_empty()

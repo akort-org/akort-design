@@ -1,6 +1,8 @@
 mod bindings;
+mod effects;
 mod ignored;
 mod overlay;
+mod page;
 mod report;
 mod unresolved;
 
@@ -22,19 +24,24 @@ pub use bindings::{
     resolve_node_value, resolve_shared_style, resolve_token_ref, resolve_tokens,
     resolve_view_bindings, resolve_view_bindings_with_diagnostics,
 };
+pub(crate) use effects::{effect_color_index, shadow_color_mut, shadow_token};
 pub(crate) use ignored::report_ignored_values;
 pub(crate) use overlay::{
-    build_override_map, collection_mode_ids, find_collection, lookup_effective_raw_value,
-    normalize_token_key, parse_token_ref_target, resolve_alias_target,
+    alias_target, build_override_map, collection_mode_ids, find_collection,
+    lookup_effective_raw_value, normalize_token_key, parse_token_ref_target, resolve_alias_target,
+    shown_ref, token_target,
 };
 pub use overlay::{merge_theme_overlays, merge_theme_overlays_for_doc, parse_token_override_value};
+pub(crate) use page::{page_background, token_color};
 pub use report::{
     VariableCollectionSummary, VariableDefsReport, default_max_matrix, enumerate_mode_matrices,
     get_variable_defs, get_variable_defs_mcp, get_variable_defs_mcp_with_limits,
     get_variable_defs_with_limits,
 };
 
-use self::overlay::{find_style, lookup_mode_value, value_matches_type, value_type_name};
+use self::overlay::{
+    fade_value, find_style, lookup_mode_value, value_matches_type, value_type_name,
+};
 use self::unresolved::UnresolvedRefs;
 
 pub const MAX_ALIAS_HOPS: usize = 64;
@@ -103,6 +110,15 @@ impl DiagSink<'_> {
             .as_deref_mut()
             .is_some_and(|refs| refs.record_style(doc, style_ref))
     }
+}
+
+/// What a reference stands for, under the name of its variable alone.
+struct ResolvedRef<V> {
+    canonical: String,
+    /// The value of the variable, which every map keyed by token name holds.
+    own: V,
+    /// `own` with the alpha of the reference on it.
+    value: V,
 }
 
 pub(super) struct ResolveCtx<'a> {
@@ -215,23 +231,30 @@ impl<'a> ResolveCtx<'a> {
                 collection: target_col,
                 name: target_name,
             } => {
-                let (resolved_col, resolved_name) =
-                    resolve_alias_target(self.doc, &target_col, &target_name).map_err(|err| {
-                        match err {
-                            DesignError::Validation(msg) => DesignError::Validation(format!(
-                                "{msg} referenced from `{}`",
-                                chain.join(" -> ")
-                            )),
-                            other => other,
-                        }
+                let target =
+                    alias_target(self.doc, &target_col, &target_name).map_err(|err| match err {
+                        DesignError::Validation(msg) => DesignError::Validation(format!(
+                            "{msg} referenced from `{}`",
+                            chain.join(" -> ")
+                        )),
+                        other => other,
                     })?;
-                self.resolve_variable_inner(
-                    &resolved_col,
-                    &resolved_name,
+                let value = self.resolve_variable_inner(
+                    &target.collection,
+                    &target.name,
                     active_modes,
                     chain,
                     diag,
-                )?
+                )?;
+                fade_value(value, target.alpha, || {
+                    let base = format!("{}.{}", target.collection, target.name);
+                    let shown = target.alpha.map(|alpha| alpha.authored(&base));
+                    format!(
+                        "{}` referenced from `{}",
+                        shown.unwrap_or(base),
+                        chain.join(" -> ")
+                    )
+                })?
             }
             mut concrete => {
                 concrete.normalize();
@@ -257,7 +280,8 @@ impl<'a> ResolveCtx<'a> {
         raw_ref: &str,
         active_modes: &BTreeMap<String, String>,
     ) -> DesignResult<(String, VariableValue)> {
-        self.resolve_token_ref_str_with_diag(raw_ref, active_modes, None)
+        let found = self.resolve_token_ref_str_with_diag(raw_ref, active_modes, None)?;
+        Ok((found.canonical, found.value))
     }
 
     fn resolve_token_ref_str_with_diag(
@@ -265,10 +289,21 @@ impl<'a> ResolveCtx<'a> {
         raw_ref: &str,
         active_modes: &BTreeMap<String, String>,
         diag: Option<&mut DiagSink<'_>>,
-    ) -> DesignResult<(String, VariableValue)> {
-        let (col_key, var_name) = parse_token_ref_target(self.doc, raw_ref)?;
-        let value = self.resolve_variable_with_diag(&col_key, &var_name, active_modes, diag)?;
-        Ok((format!("{col_key}.{var_name}"), value))
+    ) -> DesignResult<ResolvedRef<VariableValue>> {
+        let target = token_target(self.doc, raw_ref)?;
+        let own =
+            self.resolve_variable_with_diag(&target.collection, &target.name, active_modes, diag)?;
+        let canonical = format!("{}.{}", target.collection, target.name);
+        let value = fade_value(own.clone(), target.alpha, || {
+            target
+                .alpha
+                .map_or_else(String::new, |alpha| alpha.authored(&canonical))
+        })?;
+        Ok(ResolvedRef {
+            canonical,
+            own,
+            value,
+        })
     }
 
     /// `None` when `diag` lets the dangling `raw_ref` keep the value stored beside it.
@@ -277,7 +312,7 @@ impl<'a> ResolveCtx<'a> {
         raw_ref: &str,
         active_modes: &BTreeMap<String, String>,
         mut diag: Option<&mut DiagSink<'_>>,
-    ) -> DesignResult<Option<(String, VariableValue)>> {
+    ) -> DesignResult<Option<ResolvedRef<VariableValue>>> {
         if let Some(sink) = diag.as_deref_mut()
             && sink.keeps_stored_token(self.doc, raw_ref)
         {
@@ -293,15 +328,19 @@ impl<'a> ResolveCtx<'a> {
         raw_ref: &str,
         active_modes: &BTreeMap<String, String>,
         diag: Option<&mut DiagSink<'_>>,
-    ) -> DesignResult<Option<(String, ColorRgba)>> {
-        let Some((canonical, val)) = self.resolve_token_or_stored(raw_ref, active_modes, diag)?
-        else {
+    ) -> DesignResult<Option<ResolvedRef<ColorRgba>>> {
+        let Some(found) = self.resolve_token_or_stored(raw_ref, active_modes, diag)? else {
             return Ok(None);
         };
-        match val {
-            VariableValue::Color(c) => Ok(Some((canonical, c))),
-            other => Err(DesignError::Validation(format!(
-                "token `{canonical}` must resolve to Color, got {}",
+        match (found.own, found.value) {
+            (VariableValue::Color(own), VariableValue::Color(value)) => Ok(Some(ResolvedRef {
+                canonical: found.canonical,
+                own,
+                value,
+            })),
+            (_, other) => Err(DesignError::Validation(format!(
+                "token `{}` must resolve to Color, got {}",
+                found.canonical,
                 value_type_name(&other)
             ))),
         }
@@ -332,14 +371,17 @@ impl<'a> ResolveCtx<'a> {
                 active_modes,
                 used_tokens,
                 &mut style_tokens,
-                diag,
+                diag.as_deref_mut(),
             )?),
             None => None,
         };
-        let mut effects = style.effects.clone();
-        for effect in &mut effects {
-            effect.normalize();
-        }
+        let effects = self.resolve_effects(
+            &style.effects,
+            active_modes,
+            used_tokens,
+            &mut style_tokens,
+            diag,
+        )?;
         let name = if style.name.is_empty() {
             style_key.to_owned()
         } else {
@@ -390,12 +432,10 @@ impl<'a> ResolveCtx<'a> {
         match &mut out.kind {
             PaintKind::Solid { color, token_ref } => {
                 if let Some(ref_str) = token_ref.as_deref() {
-                    if let Some((canonical, resolved_color)) =
-                        self.resolve_color_ref(ref_str, active_modes, diag)?
-                    {
-                        *color = resolved_color;
-                        used_tokens.insert(canonical.clone());
-                        style_tokens.insert(canonical, VariableValue::Color(resolved_color));
+                    if let Some(found) = self.resolve_color_ref(ref_str, active_modes, diag)? {
+                        *color = found.value;
+                        used_tokens.insert(found.canonical.clone());
+                        style_tokens.insert(found.canonical, VariableValue::Color(found.own));
                     } else {
                         *token_ref = None;
                     }
@@ -407,12 +447,12 @@ impl<'a> ResolveCtx<'a> {
             | PaintKind::GradientDiamond { stops, .. } => {
                 for stop in stops {
                     if let Some(ref_str) = stop.token_ref.as_deref() {
-                        if let Some((canonical, resolved_color)) =
+                        if let Some(found) =
                             self.resolve_color_ref(ref_str, active_modes, diag.as_deref_mut())?
                         {
-                            stop.color = resolved_color;
-                            used_tokens.insert(canonical.clone());
-                            style_tokens.insert(canonical, VariableValue::Color(resolved_color));
+                            stop.color = found.value;
+                            used_tokens.insert(found.canonical.clone());
+                            style_tokens.insert(found.canonical, VariableValue::Color(found.own));
                         } else {
                             stop.token_ref = None;
                         }
@@ -435,12 +475,11 @@ impl<'a> ResolveCtx<'a> {
     ) -> DesignResult<TextStyle> {
         let mut out = ts.clone();
         if let Some(ref_str) = &out.color_token
-            && let Some((canonical, resolved_color)) =
-                self.resolve_color_ref(ref_str, active_modes, diag)?
+            && let Some(found) = self.resolve_color_ref(ref_str, active_modes, diag)?
         {
-            out.color = Some(resolved_color);
-            used_tokens.insert(canonical.clone());
-            style_tokens.insert(canonical, VariableValue::Color(resolved_color));
+            out.color = Some(found.value);
+            used_tokens.insert(found.canonical.clone());
+            style_tokens.insert(found.canonical, VariableValue::Color(found.own));
         }
         out.normalize();
         Ok(out)
@@ -494,11 +533,11 @@ impl<'a> ResolveCtx<'a> {
         let mut style_snapshots = BTreeMap::new();
 
         for (field, token_ref) in &node.variable_bindings.fields {
-            if let Some((canonical, val)) =
+            if let Some(found) =
                 self.resolve_token_or_stored(token_ref, node_modes, diag.as_deref_mut())?
             {
-                used_tokens.insert(canonical);
-                props.insert(field.clone(), val);
+                used_tokens.insert(found.canonical);
+                props.insert(field.clone(), found.value);
             }
         }
 
@@ -524,25 +563,33 @@ impl<'a> ResolveCtx<'a> {
             )?;
         }
 
+        self.collect_effect_values(
+            &node.effects,
+            node_modes,
+            &mut props,
+            used_tokens,
+            diag.as_deref_mut(),
+        )?;
+
         if let Some(text) = &node.text {
             if let Some(ref_str) = &text.default_style.color_token
-                && let Some((canonical, color)) =
+                && let Some(found) =
                     self.resolve_color_ref(ref_str, node_modes, diag.as_deref_mut())?
             {
-                used_tokens.insert(canonical);
+                used_tokens.insert(found.canonical);
                 props
                     .entry("text.color".to_owned())
-                    .or_insert(VariableValue::Color(color));
+                    .or_insert(VariableValue::Color(found.value));
             }
             for (i, run) in text.runs.iter().enumerate() {
                 if let Some(ref_str) = &run.style.color_token
-                    && let Some((canonical, color)) =
+                    && let Some(found) =
                         self.resolve_color_ref(ref_str, node_modes, diag.as_deref_mut())?
                 {
-                    used_tokens.insert(canonical);
+                    used_tokens.insert(found.canonical);
                     props
                         .entry(format!("text.runs[{i}].color"))
-                        .or_insert(VariableValue::Color(color));
+                        .or_insert(VariableValue::Color(found.value));
                 }
             }
         }
@@ -603,13 +650,11 @@ impl<'a> ResolveCtx<'a> {
                 token_ref: Some(ref_str),
                 ..
             } => {
-                if let Some((canonical, color)) =
-                    self.resolve_color_ref(ref_str, node_modes, diag)?
-                {
-                    used_tokens.insert(canonical);
+                if let Some(found) = self.resolve_color_ref(ref_str, node_modes, diag)? {
+                    used_tokens.insert(found.canonical);
                     props
                         .entry(format!("{prefix}.color"))
-                        .or_insert(VariableValue::Color(color));
+                        .or_insert(VariableValue::Color(found.value));
                 }
             }
             PaintKind::GradientLinear { stops, .. }
@@ -618,13 +663,13 @@ impl<'a> ResolveCtx<'a> {
             | PaintKind::GradientDiamond { stops, .. } => {
                 for (j, stop) in stops.iter().enumerate() {
                     if let Some(ref_str) = &stop.token_ref
-                        && let Some((canonical, color)) =
+                        && let Some(found) =
                             self.resolve_color_ref(ref_str, node_modes, diag.as_deref_mut())?
                     {
-                        used_tokens.insert(canonical);
+                        used_tokens.insert(found.canonical);
                         props
                             .entry(format!("{prefix}.stops[{j}].color"))
-                            .or_insert(VariableValue::Color(color));
+                            .or_insert(VariableValue::Color(found.value));
                     }
                 }
             }

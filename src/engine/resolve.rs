@@ -4,7 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, ExpandedInstance, IgnoredInput, NodeId, OccurrenceId,
-    RenderFacts, ResolvedBindings, ResolvedView, ThemeOverlay, ViewportSpec,
+    PageMeta, RenderFacts, ResolvedBindings, ResolvedView, ThemeOverlay, ViewportSpec,
+    absent_token, split_ref,
 };
 use crate::layout::stored::{StoredLayoutInput, resolve_stored};
 use crate::layout::taffy_adapter::{compute_layout_of_roots, compute_world_transforms_of_roots};
@@ -13,7 +14,9 @@ use crate::scene::tree::{OverrideUses, expand_page_roots};
 use crate::scene::validate_tree_with_limits;
 use crate::split_io::node_uses_tokens_or_styles;
 use crate::text_icons::CosmicTextShaper;
-use crate::variables::resolve::{report_ignored_values, resolve_view_bindings_with_diagnostics};
+use crate::variables::resolve::{
+    page_background, report_ignored_values, resolve_view_bindings_with_diagnostics,
+};
 
 use super::cache::stale_stored_text_nodes;
 use crate::ir::extend_diagnostics_dedup;
@@ -74,6 +77,11 @@ pub(crate) fn resolve_scoped_view(
 
     let (tokens, mut bindings, binding_diags) =
         resolve_view_bindings_with_diagnostics(doc, &instances, overlay)?;
+    let shown_pages = doc.pages.iter();
+    for page in shown_pages.filter(|page| pages.iter().any(|(id, _)| **id == page.id)) {
+        page_background(doc, &tokens, page)?;
+        diagnostics.extend(absent_background(doc, page));
+    }
     extend_diagnostics_dedup(&mut diagnostics, binding_diags);
     let shown = scope.is_some().then_some(&instances);
     extend_diagnostics_dedup(&mut diagnostics, ignored_input(doc, shown, uses, &limits));
@@ -134,6 +142,19 @@ pub(crate) fn resolve_scoped_view(
 
     resolved.normalize();
     Ok(resolved)
+}
+
+/// Says that `page` shows its stored background, because the file lacks the variable behind it.
+fn absent_background(doc: &AkDesignDocument, page: &PageMeta) -> Option<CapabilityDiagnostic> {
+    let (base, _) = split_ref(page.background_token.as_deref()?).ok()?;
+    let id = absent_token(doc, base)?;
+    Some(CapabilityDiagnostic {
+        code: "UnresolvedVariableBinding".to_owned(),
+        node_id: Some(page.id.as_str().to_owned()),
+        message: format!(
+            "the variable `{id}` is missing from the document, so the page keeps its stored background"
+        ),
+    })
 }
 
 /// What `doc` states and no renderer applies, for the layers in `shown` or for all of them.

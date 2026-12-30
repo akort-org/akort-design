@@ -331,7 +331,7 @@ pub fn link_project_with_limits(
         &packed_modules,
         &nodes,
         &mut node_to_file,
-    );
+    )?;
     let child_order = &graph.manifest.manifest.child_order;
     places::place_nested_components(child_order, &mut nodes, &mut pages);
 

@@ -9,11 +9,12 @@ use std::ops::Range;
 use crate::edit::{EditOp, FillValue};
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, ColorRgba, EffectKind, NodeId, NodeKind, NodeRecord, OccurrenceId,
+    AkDesignDocument, ColorRgba, Effect, EffectKind, NodeId, NodeKind, NodeRecord, OccurrenceId,
     ProgressiveBlur, ResolvedView, Transform2D,
 };
 use crate::layout::{ResolvedOccurrence, resolve_occurrence};
 use crate::raster::shadow_box::{Extent, path_box};
+use crate::variables::resolve::shadow_token;
 
 use super::record_scene::blurred_rect_outline;
 use super::{ClipKind, DisplayList, PaintCmd, ProvenanceId, ResolvedPaint};
@@ -478,6 +479,10 @@ fn has_instance_ancestor_in_doc(doc: &AkDesignDocument, start_id: &NodeId) -> bo
 }
 
 pub(super) fn check_visible_plain_node(node: &NodeRecord) -> Result<(), RebuildReason> {
+    let is_bound = |effect: &Effect| effect.visible && shadow_token(effect).is_some();
+    if node.effects.iter().any(is_bound) {
+        return Err(RebuildReason::BoundToToken);
+    }
     if !node.visible
         || !node.opacity.is_finite()
         || node.opacity <= 0.0

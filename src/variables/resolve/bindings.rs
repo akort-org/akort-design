@@ -15,7 +15,9 @@ use crate::scene::tree::{
 
 use super::overlay::{apply_mode_map, find_style, resolve_mode_id};
 use super::unresolved::UnresolvedRefs;
-use super::{DiagSink, ResolveCtx, ResolvedSharedStyle, paint_opacity_ignored_diagnostic};
+use super::{
+    DiagSink, ResolveCtx, ResolvedSharedStyle, page_background, paint_opacity_ignored_diagnostic,
+};
 
 #[cfg(test)]
 mod override_tests;
@@ -494,6 +496,9 @@ pub fn resolve_document_bindings_with_limits(
         values,
     };
     resolved_tokens.normalize();
+    for page in &doc.pages {
+        page_background(doc, &resolved_tokens, page)?;
+    }
     let mut resolved_bindings = ResolvedBindings {
         node_values,
         resolved_styles,

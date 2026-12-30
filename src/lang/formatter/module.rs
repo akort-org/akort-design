@@ -21,17 +21,18 @@ pub(super) struct FormatCtx<'a> {
     pub(super) doc: &'a AkDesignDocument,
     pub(super) slots: &'a BTreeMap<NodeId, Vec<SlotDecl>>,
     pub(super) slot_fills: &'a BTreeMap<NodeId, Vec<SlotFill>>,
+    /// Nodes whose slot children keep the form they have in the source.
+    pub(super) as_written: &'a BTreeSet<NodeId>,
 }
 
 pub(super) fn format_inner(
-    doc: &AkDesignDocument,
+    ctx: &FormatCtx<'_>,
     preservation_ref: Option<&str>,
     uses: &[UseDecl],
-    slots: &BTreeMap<NodeId, Vec<SlotDecl>>,
-    slot_fills: &BTreeMap<NodeId, Vec<SlotFill>>,
     spans: &BTreeMap<NodeId, SourceSpan>,
     kind: ModuleKind,
 ) -> String {
+    let doc = ctx.doc;
     let mut out = String::new();
     let mut sorted_uses: Vec<&UseDecl> = uses.iter().collect();
     sorted_uses.sort_by(|a, b| {
@@ -109,12 +110,6 @@ pub(super) fn format_inner(
         had_section = true;
     }
 
-    let ctx = FormatCtx {
-        doc,
-        slots,
-        slot_fills,
-    };
-
     if !doc.pages.is_empty() {
         let (internal_pages, visible_pages): (Vec<&PageMeta>, Vec<&PageMeta>) = doc
             .pages
@@ -135,7 +130,7 @@ pub(super) fn format_inner(
                 if idx > 0 {
                     out.push('\n');
                 }
-                format_page(&mut out, &ctx, page, base_indent);
+                format_page(&mut out, ctx, page, base_indent);
             }
             if unwrap_last {
                 if !leading_pages.is_empty() {
@@ -143,7 +138,7 @@ pub(super) fn format_inner(
                 }
                 for root_id in &last_page.root_children {
                     if let Some(node) = doc.nodes.get(root_id) {
-                        format_node(&mut out, &ctx, node, base_indent, None);
+                        format_node(&mut out, ctx, node, base_indent, None);
                     }
                 }
             }
@@ -157,7 +152,7 @@ pub(super) fn format_inner(
             push_indent(&mut out, base_indent);
             out.push_str("internal-components {\n");
             for node in internal_roots {
-                format_node(&mut out, &ctx, node, base_indent + 1, None);
+                format_node(&mut out, ctx, node, base_indent + 1, None);
             }
             push_indent(&mut out, base_indent);
             out.push_str("}\n");
@@ -171,7 +166,7 @@ pub(super) fn format_inner(
                 out.push('\n');
             }
             for node in roots {
-                format_node(&mut out, &ctx, node, base_indent, None);
+                format_node(&mut out, ctx, node, base_indent, None);
             }
         }
     }

@@ -1,6 +1,6 @@
 //! The statements of one text, with the children of each and a way to find them by what they are.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::lang::parser::syntax::{StatementKind, StatementSyntax};
 
@@ -81,9 +81,9 @@ impl StatementTree {
     /// For each statement of `self` the same one in `printed`, unless the printer left it out.
     pub(super) fn find_in(&self, printed: &Self) -> Vec<Option<usize>> {
         let by_key = printed.by_key();
-        let mut seen: BTreeMap<Key, usize> = BTreeMap::new();
+        let mut taken: BTreeSet<usize> = BTreeSet::new();
         let mut found: Vec<Option<usize>> = Vec::with_capacity(self.statements.len());
-        for statement in &self.statements {
+        for (idx, statement) in self.statements.iter().enumerate() {
             let kind = statement.kind;
             let parent = statement.parent.and_then(|idx| found[idx]);
             let scope = match kind {
@@ -97,21 +97,91 @@ impl StatementTree {
             };
             let key = (scope, kind, statement.name.clone());
             let candidates = by_key.get(&key).map_or(&[][..], Vec::as_slice);
-            let same_mode = candidates
-                .iter()
-                .find(|&&idx| printed.statements[idx].mode == statement.mode)
-                .filter(|_| kind == StatementKind::Collection);
-            let nth = seen.entry(key).or_default();
-            // Blocks that the printer joined share the last one.
-            let by_place = candidates.get(*nth).or(candidates.last());
-            *nth += 1;
-            let own = same_mode.or(by_place).copied();
+            let own = match kind {
+                StatementKind::Slot => {
+                    let own = self.slot_in(idx, printed, &by_key, candidates, &taken);
+                    taken.extend(own);
+                    own
+                }
+                StatementKind::Collection => candidates
+                    .iter()
+                    .find(|&&idx| printed.statements[idx].mode == statement.mode)
+                    .or(candidates.last())
+                    .copied(),
+                _ => candidates.last().copied(),
+            };
             found.push(own.or_else(|| match kind {
                 StatementKind::Token => printed.token_elsewhere(parent, &statement.name),
                 _ => None,
             }));
         }
         found
+    }
+
+    /// The block that holds the same child, or for an empty slot the next empty one of its name.
+    fn slot_in(
+        &self,
+        slot: usize,
+        printed: &Self,
+        by_key: &BTreeMap<Key, Vec<usize>>,
+        candidates: &[usize],
+        taken: &BTreeSet<usize>,
+    ) -> Option<usize> {
+        if let Some(&child) = self.children[slot].first() {
+            let child = &self.statements[child];
+            let own = by_key.get(&(Scope::File, child.kind, child.name.clone()))?;
+            let parent = printed.statements[*own.first()?].parent?;
+            return (printed.statements[parent].kind == StatementKind::Slot).then_some(parent);
+        }
+        let free = |idx: &&usize| !taken.contains(*idx);
+        let is_empty = |idx: &&usize| printed.children[**idx].is_empty();
+        candidates
+            .iter()
+            .find(|idx| free(idx) && is_empty(idx))
+            .or_else(|| candidates.iter().find(free))
+            .or(candidates.last())
+            .copied()
+    }
+
+    /// Which statements a later one of the same name replaces, with all that is in them.
+    pub(super) fn replaced(&self) -> Vec<bool> {
+        let mut replaced = vec![false; self.statements.len()];
+        let mut last: BTreeMap<(Option<usize>, StatementKind, &str), usize> = BTreeMap::new();
+        let mut tokens: BTreeMap<(&str, &str), Vec<usize>> = BTreeMap::new();
+        for (idx, own) in self.statements.iter().enumerate() {
+            let (parent, kind, name) = match own.kind {
+                StatementKind::Style | StatementKind::TextStyle => {
+                    (None, StatementKind::Style, own.name.as_str())
+                }
+                StatementKind::CodeConnect => (None, own.kind, own.name.as_str()),
+                StatementKind::Preservation => (None, own.kind, ""),
+                StatementKind::Directive => (own.parent, own.kind, own.name.as_str()),
+                StatementKind::Token => {
+                    let mode = |idx: usize| {
+                        let block = self.statements[idx].parent;
+                        block.and_then(|idx| self.statements[idx].mode.as_deref())
+                    };
+                    let block = own.parent.map_or("", |idx| &self.statements[idx].name);
+                    let known = tokens.entry((block, &own.name)).or_default();
+                    // A `tokens` line says all of a token, a `theme-override` line only one mode.
+                    known.retain(|&other| {
+                        let stays = mode(idx).is_some() && mode(other) != mode(idx);
+                        replaced[other] |= !stays;
+                        stays
+                    });
+                    known.push(idx);
+                    continue;
+                }
+                _ => continue,
+            };
+            if let Some(other) = last.insert((parent, kind, name), idx) {
+                replaced[other] = true;
+            }
+        }
+        for (idx, own) in self.statements.iter().enumerate() {
+            replaced[idx] |= own.parent.is_some_and(|parent| replaced[parent]);
+        }
+        replaced
     }
 
     /// A theme is printed as one block per mode, and a token can stand in another one of them.

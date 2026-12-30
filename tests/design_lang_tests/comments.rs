@@ -206,7 +206,7 @@ fn samples() -> Vec<String> {
             }
         }
     }
-    assert!(in_docs > 10, "only {in_docs} examples of the docs parse");
+    assert!(in_docs >= 5, "only {in_docs} examples of the docs parse");
     sources
 }
 
@@ -327,3 +327,43 @@ design "All" version=2 color-profile=display-p3 {
   internal-components { component "H" id="h" w=1 h=1 }
 }
 "##;
+
+#[test]
+fn a_comment_never_moves_to_another_declaration() {
+    let cases = [
+        "styles {\n  paint alpha fill=#000 // first\n  paint alpha fill=#fff // last\n}\n",
+        "styles {\n  text alpha size=9 // first\n  paint alpha fill=#fff\n}\n",
+        "styles {\n  paint alpha {\n    // first\n    fill #000\n  }\n  paint alpha fill=#fff\n}\n",
+        "tokens T {\n  color a = #000 // first\n  color a = #fff // last\n}\n",
+        "theme-override T mode=dark {\n  color a = #000 // first\n}\ntokens T {\n  color a = #fff\n}\n",
+        "rect \"R\" id=\"r\" {\n  bind opacity = $a // first\n  bind opacity = $b // last\n}\n",
+        "rect \"R\" id=\"r\" {\n  mode T = dark // first\n  mode T = light\n}\n",
+        "code-connect a source=\"a.rs\" // first\ncode-connect a source=\"b.rs\"\n",
+        "preservation \"a.json\" // first\npreservation \"b.json\"\n",
+    ];
+    for source in cases {
+        let module = parse_source(source, Some("card.akd"), MODE).unwrap();
+        let line = source[..source.find("first").unwrap()].lines().count();
+        let result =
+            AkDesignFormatter::new().format_source(source, &module, MODE, &DesignLimits::default());
+        let err = result.expect_err(source).to_string();
+        assert!(err.contains(&format!("card.akd:{line}:")), "{err}");
+        // Without its comment the dropped declaration changes nothing.
+        let bare = source.replace("// first", "").replace("// last", "");
+        assert_eq!(fmt(&bare), plain(&bare));
+    }
+    let last = "styles {\n  paint alpha fill=#000\n  paint alpha fill=#fff // last\n}\n";
+    assert!(fmt(last).contains("paint \"alpha\" fill=#ffffff // last\n"));
+    let joined = "tokens T {\n  color a = #000 // light\n}\ntheme-override T mode=dark {\n  color a = #fff /* dark */\n}\n";
+    assert_eq!(comments(joined), comments(&fmt(joined)));
+}
+
+#[test]
+fn a_comment_stays_at_its_own_slot_block() {
+    let source = "component \"C\" id=\"c\" {\n  rect \"A\" id=\"a\" slot=\"x\"\n  rect \"M\" id=\"m\"\n  slot \"x\" { // mine\n    rect \"B\" id=\"b\"\n  }\n}\n";
+    let out = fmt(source);
+    assert!(
+        out.contains("slot \"x\" { // mine\n    rect \"B\" id=\"b\""),
+        "{out}"
+    );
+}

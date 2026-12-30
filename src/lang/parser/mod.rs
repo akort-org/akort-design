@@ -541,6 +541,7 @@ impl<'a> Parser<'a> {
         self.open_statement(StatementKind::Preservation);
         self.advance();
         let path = self.expect_string("preservation file path")?;
+        self.name_statement(&path);
         self.close_statement();
         self.preservation_ref = Some(path);
         Ok(())

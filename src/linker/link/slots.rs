@@ -335,17 +335,34 @@ fn append_empty_slot_anchors(
     node_id: &NodeId,
     decls: &[SlotDecl],
 ) {
-    let parent_children = nodes
-        .get(node_id)
-        .map(|n| n.children.clone())
-        .unwrap_or_default();
-    let valid_order_key = |nodes: &BTreeMap<NodeId, NodeRecord>, id: &NodeId| -> Option<String> {
+    let Some(node) = nodes.get(node_id) else {
+        return;
+    };
+    let anchors = empty_slot_anchors(nodes, node, decls);
+    if let Some(node) = nodes.get_mut(node_id) {
+        node.instance_overrides.extend(
+            anchors
+                .iter()
+                .map(|(slot_name, order_key)| slot_anchor_override(slot_name, order_key)),
+        );
+    }
+}
+
+/// The empty slots of `node` that it has no anchor for, each with the order key of its place.
+pub(crate) fn empty_slot_anchors(
+    nodes: &BTreeMap<NodeId, NodeRecord>,
+    node: &NodeRecord,
+    decls: &[SlotDecl],
+) -> Vec<(String, String)> {
+    let siblings = &node.children;
+    let valid_order_key = |id: &NodeId| -> Option<String> {
         nodes
             .get(id)
             .map(|n| n.order_key.as_str())
             .filter(|k| is_valid_order_key(k))
             .map(ToOwned::to_owned)
     };
+    let mut anchors: Vec<(String, String)> = Vec::new();
     let mut last_anchor_key: Option<String> = None;
     for (decl_idx, decl) in decls.iter().enumerate() {
         if !decl.default_children.is_empty() {
@@ -357,17 +374,20 @@ fn append_empty_slot_anchors(
         }
 
         let target_path = format!("{SLOT_ANCHOR_OVERRIDE_PREFIX}{}", decl.name);
-        if let Some(parent_node) = nodes.get(node_id)
-            && let Some(existing_ov) = parent_node
-                .instance_overrides
-                .iter()
-                .find(|ov| ov.target_path == target_path)
+        if let Some(existing_ov) = node
+            .instance_overrides
+            .iter()
+            .find(|ov| ov.target_path == target_path)
         {
             if let OverrideValue::Property(PropertyValue::String(existing_key)) = &existing_ov.value
                 && is_valid_order_key(existing_key)
             {
                 last_anchor_key = Some(existing_key.clone());
             }
+            continue;
+        }
+        if let Some((_, own)) = anchors.iter().find(|(name, _)| *name == decl.name) {
+            last_anchor_key = Some(own.clone());
             continue;
         }
 
@@ -381,33 +401,29 @@ fn append_empty_slot_anchors(
 
         let lower_key: Option<String> = if let Some(prev_anchor) = &last_anchor_key {
             Some(prev_anchor.clone())
-        } else if let Some(prev_key) = prev_default_child.and_then(|id| valid_order_key(nodes, id))
-        {
+        } else if let Some(prev_key) = prev_default_child.and_then(valid_order_key) {
             Some(prev_key)
         } else if let Some(next_id) = next_default_child {
-            parent_children
+            siblings
                 .iter()
                 .position(|cid| cid == next_id)
                 .filter(|&pos| pos > 0)
-                .and_then(|pos| valid_order_key(nodes, &parent_children[pos - 1]))
+                .and_then(|pos| valid_order_key(&siblings[pos - 1]))
         } else if prev_default_child.is_none() {
-            parent_children
-                .iter()
-                .rev()
-                .find_map(|cid| valid_order_key(nodes, cid))
+            siblings.iter().rev().find_map(valid_order_key)
         } else {
             None
         };
 
         let mut upper_key: Option<String> =
-            if let Some(next_key) = next_default_child.and_then(|id| valid_order_key(nodes, id)) {
+            if let Some(next_key) = next_default_child.and_then(valid_order_key) {
                 Some(next_key)
             } else if let Some(prev_id) = prev_default_child {
-                parent_children
+                siblings
                     .iter()
                     .position(|cid| cid == prev_id)
-                    .and_then(|pos| parent_children.get(pos + 1))
-                    .and_then(|next_sib| valid_order_key(nodes, next_sib))
+                    .and_then(|pos| siblings.get(pos + 1))
+                    .and_then(valid_order_key)
             } else {
                 None
             };
@@ -421,18 +437,9 @@ fn append_empty_slot_anchors(
         let anchor_key = order_key_between(lower_key.as_deref(), upper_key.as_deref())
             .unwrap_or_else(|_| order_key_first());
         last_anchor_key = Some(anchor_key.clone());
-
-        if let Some(parent_node) = nodes.get_mut(node_id)
-            && !parent_node
-                .instance_overrides
-                .iter()
-                .any(|ov| ov.target_path == target_path)
-        {
-            parent_node
-                .instance_overrides
-                .push(slot_anchor_override(&decl.name, &anchor_key));
-        }
+        anchors.push((decl.name.clone(), anchor_key));
     }
+    anchors
 }
 
 fn collect_component_slots(

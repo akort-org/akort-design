@@ -5,6 +5,8 @@ mod export_presets;
 mod guides;
 mod module;
 mod nodes;
+mod paint_order;
+mod slots;
 mod stroke_looks;
 mod tokens_styles;
 
@@ -20,6 +22,8 @@ use crate::ir::{
 };
 use crate::traits::DesignFormatter;
 
+pub(crate) use comments::{Formatted, format_checked};
+use module::FormatCtx;
 pub(crate) use module::is_synthetic_default_page_id;
 
 pub(crate) const MISSING_ID_PREFIX: &str = "__missing_";
@@ -39,35 +43,35 @@ impl AkDesignFormatter {
 
 impl DesignFormatter for AkDesignFormatter {
     fn format(&self, doc: &AkDesignDocument) -> String {
-        let empty_slots = BTreeMap::new();
-        let empty_fills = BTreeMap::new();
-        let empty_spans = BTreeMap::new();
-        module::format_inner(
+        let ctx = FormatCtx {
             doc,
-            None,
-            &[],
-            &empty_slots,
-            &empty_fills,
-            &empty_spans,
-            ModuleKind::SingleFile,
-        )
+            slots: &BTreeMap::new(),
+            slot_fills: &BTreeMap::new(),
+            as_written: &BTreeSet::new(),
+        };
+        module::format_inner(&ctx, None, &[], &BTreeMap::new(), ModuleKind::SingleFile)
     }
 
     fn format_module(&self, module: &ParsedModule) -> DesignResult<String> {
-        Ok(module::format_inner(
-            &module.document,
-            module.preservation_ref.as_deref(),
-            &module.uses,
-            &module.slots,
-            &module.slot_fills,
-            &module.spans,
-            module.kind,
-        ))
+        Ok(print_module(module, &BTreeSet::new()))
     }
 
     fn assign_missing_ids(&self, doc: &mut AkDesignDocument) {
         let _ = assign_missing_ids_with_map(doc);
     }
+}
+
+/// Prints `module`; the nodes `as_written` keep their slot children in the form of the source.
+fn print_module(module: &ParsedModule, as_written: &BTreeSet<NodeId>) -> String {
+    let ctx = FormatCtx {
+        doc: &module.document,
+        slots: &module.slots,
+        slot_fills: &module.slot_fills,
+        as_written,
+    };
+    let preservation_ref = module.preservation_ref.as_deref();
+    let (uses, spans) = (&module.uses, &module.spans);
+    module::format_inner(&ctx, preservation_ref, uses, spans, module.kind)
 }
 
 pub(crate) fn assign_missing_ids_with_map(doc: &mut AkDesignDocument) -> BTreeMap<NodeId, NodeId> {

@@ -21,6 +21,7 @@ use crate::linker::graph::ProjectGraph;
 use crate::raster::vector_outline::round_authored_vector;
 
 pub(crate) use refs::strip_collection_prefix;
+pub(crate) use slots::empty_slot_anchors;
 
 const BUILD_CACHE_DOMAIN: &[u8] = b"akort-design:build-cache:v1\0";
 

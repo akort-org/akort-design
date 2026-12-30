@@ -35,7 +35,7 @@ use crate::variables::{
 use super::filter::{
     collect_overlap_scope_occurrence_ids, lint_scope, resolve_split_project_node_id,
 };
-use super::format::format_loaded_module;
+use super::format::format_modules;
 use super::load::{is_fig_path, parse_mode_for_validation};
 use super::{
     CheckReport, CommitReport, CompileFigOptions, CompiledFigBytes, DesignEngine, FormatReport,
@@ -455,7 +455,7 @@ impl DesignEngine {
                 self.collect_workspace_digests_with_limits(&peeked.effective_limits)?;
             Self::verify_manifest_digest_against_peeked(&existing_digests, &peeked)?;
             let parser = AkDesignParser::new();
-            let graph = load_project_graph_with_limits(
+            let mut graph = load_project_graph_with_limits(
                 &fs,
                 &parser,
                 file,
@@ -466,21 +466,14 @@ impl DesignEngine {
             )?;
             Self::verify_graph_digests_with_peeked(&graph, &existing_digests, &peeked)?;
 
-            let formatter = AkDesignFormatter::new();
-            let mut formatted_files = BTreeMap::new();
-            for (rel_path, mut loaded) in graph.modules {
-                if assign_ids {
+            if assign_ids {
+                let formatter = AkDesignFormatter::new();
+                for loaded in graph.modules.values_mut() {
                     formatter.assign_missing_ids(&mut loaded.parsed.document);
                 }
-                let formatted = format_loaded_module(
-                    &fs,
-                    &loaded.parsed,
-                    &loaded.sha256,
-                    parse_mode,
-                    &peeked.effective_limits,
-                )?;
-                formatted_files.insert(rel_path, formatted);
             }
+            let formatted_files =
+                format_modules(&fs, &graph, parse_mode, &peeked.effective_limits)?;
 
             let plan = if write {
                 let mut writes = Vec::with_capacity(formatted_files.len());
@@ -639,18 +632,20 @@ impl DesignEngine {
                     apply_fix_plan_to_modules(&mut modules, Some(&linked.source_index), &plan)
                 };
                 if applied > 0 {
-                    let mut writes = Vec::with_capacity(modules.len());
-                    for (rel_path, module) in &modules {
-                        let loaded = linked.graph.modules.get(rel_path).ok_or_else(|| {
-                            DesignError::Internal(format!("module `{rel_path}` was not loaded"))
-                        })?;
-                        let formatted = format_loaded_module(
-                            &fs,
-                            module,
-                            &loaded.sha256,
-                            ParseMode::LosslessImport,
-                            &peeked.effective_limits,
-                        )?;
+                    let mut fixed = linked.graph.clone();
+                    for (rel_path, module) in modules {
+                        if let Some(loaded) = fixed.modules.get_mut(&rel_path) {
+                            loaded.parsed = module;
+                        }
+                    }
+                    let texts = format_modules(
+                        &fs,
+                        &fixed,
+                        ParseMode::LosslessImport,
+                        &peeked.effective_limits,
+                    )?;
+                    let mut writes = Vec::with_capacity(texts.len());
+                    for (rel_path, formatted) in &texts {
                         let digest = existing_digests.get(rel_path).ok_or_else(|| {
                             DesignError::Merge(format!(
                                 "file `{rel_path}` missing verified snapshot digest"
@@ -658,7 +653,7 @@ impl DesignEngine {
                         })?;
                         writes.push(PlannedFileWrite {
                             rel_path: rel_path.clone(),
-                            contents: formatted.into_bytes(),
+                            contents: formatted.as_bytes().to_vec(),
                             precondition: FilePrecondition::from_digest(digest),
                             stream_source: None,
                         });

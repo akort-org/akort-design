@@ -343,7 +343,7 @@ design "Mixed Slot Before" version=1 {
     assert_eq!(
         mixed_before_fmt.matches("slot \"body\" {").count(),
         1,
-        "mixed loose-then-explicit slot must emit one block:\n{mixed_before_fmt}"
+        "a loose child in front of a block stays loose, since it is drawn above it:\n{mixed_before_fmt}"
     );
     let mixed_before_reparsed = parser
         .parse(&mixed_before_fmt, ParseMode::Strict)
@@ -351,10 +351,8 @@ design "Mixed Slot Before" version=1 {
     let before_fills = &mixed_before_reparsed.slot_fills[&NodeId::new("screen.card")];
     assert_eq!(before_fills.len(), 1);
     assert_eq!(before_fills[0].slot_name, "body");
-    assert_eq!(
-        before_fills[0].children,
-        vec![NodeId::new("inst.loose"), NodeId::new("inst.exp")]
-    );
+    assert_eq!(before_fills[0].children, vec![NodeId::new("inst.exp")]);
+    assert_eq!(mixed_before_reparsed.document, mixed_before.document);
     assert_eq!(
         formatter.format_module(&mixed_before_reparsed).unwrap(),
         mixed_before_fmt
@@ -433,7 +431,7 @@ design "Mismatched Explicit Fill Child" version=1 {
     assert_eq!(
         mismatched_inst.matches("slot \"body\" {").count(),
         1,
-        "deferred loose child must merge into explicit fill even when explicit child has different slot_name:\n{mismatched_inst}"
+        "a loose child in front of a block stays loose, whatever slot the child in the block names:\n{mismatched_inst}"
     );
     assert!(mismatched_inst.contains("id=\"inst.loose\""));
     assert!(mismatched_inst.contains("id=\"inst.other\""));
@@ -447,10 +445,7 @@ design "Mismatched Explicit Fill Child" version=1 {
     let mm_fills = &mismatched_reparsed.slot_fills[&NodeId::new("screen.card")];
     assert_eq!(mm_fills.len(), 1);
     assert_eq!(mm_fills[0].slot_name, "body");
-    assert_eq!(
-        mm_fills[0].children,
-        vec![NodeId::new("inst.loose"), NodeId::new("inst.other")]
-    );
+    assert_eq!(mm_fills[0].children, vec![NodeId::new("inst.other")]);
     assert_eq!(
         mismatched_reparsed.document.nodes[&NodeId::new("inst.other")]
             .slot_name

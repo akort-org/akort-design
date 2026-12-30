@@ -52,13 +52,28 @@ enum Place {
     Behind(usize),
 }
 
+impl Place {
+    fn statement(self) -> Option<usize> {
+        match self {
+            Self::FileStart | Self::Inside(None) => None,
+            Self::Above(own)
+            | Self::Header(own)
+            | Self::Opening(own)
+            | Self::Behind(own)
+            | Self::Inside(Some(own)) => Some(own),
+        }
+    }
+}
+
+/// Fails with the place of a comment whose own statement is not in the printed text any more.
 pub(super) fn place_comments<'a>(
     source: &'a str,
     spans: &[Range<usize>],
     from: &StatementTree,
     to: &StatementTree,
-) -> Placed<'a> {
+) -> Result<Placed<'a>, usize> {
     let found = from.find_in(to);
+    let replaced = from.replaced();
     let mut placed = Placed {
         file_start: Vec::new(),
         file_end: Vec::new(),
@@ -76,12 +91,18 @@ pub(super) fn place_comments<'a>(
         } else {
             place_of(source, span, from)
         };
+        if let Some(own) = place.statement()
+            && (replaced[own]
+                || from.statements[own].kind == StatementKind::Preservation && found[own].is_none())
+        {
+            return Err(span.start);
+        }
         placed.add(place, comment, from, &found);
     }
     for (idx, own) in placed.statements.iter_mut().enumerate() {
         own.settle(to, idx);
     }
-    placed
+    Ok(placed)
 }
 
 /// Whether an empty line stands between `end` and the next word or comment.
@@ -165,14 +186,11 @@ impl<'a> Placed<'a> {
             is_apart: false,
             ..comment
         };
-        let own = match place {
-            Place::FileStart => return self.file_start.push(comment),
-            Place::Inside(None) => return self.file_end.push(comment),
-            Place::Above(own)
-            | Place::Header(own)
-            | Place::Opening(own)
-            | Place::Behind(own)
-            | Place::Inside(Some(own)) => own,
+        let Some(own) = place.statement() else {
+            return match place {
+                Place::FileStart => self.file_start.push(comment),
+                _ => self.file_end.push(comment),
+            };
         };
         let Some(to) = found[own] else {
             return self.add_near(own, joined, from, found);

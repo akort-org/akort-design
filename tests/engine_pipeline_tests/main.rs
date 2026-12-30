@@ -5,6 +5,7 @@ mod authored_roundtrip;
 mod cache_render;
 mod common;
 mod fmt_comments;
+mod fmt_paint_order;
 mod font_emoji_options;
 mod line_height;
 mod render_scope;

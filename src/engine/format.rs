@@ -1,30 +1,146 @@
 //! Turns the loaded modules of a project back into source text.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
-use crate::ir::{ParseMode, ParsedModule};
-use crate::lang::AkDesignFormatter;
+use crate::ir::{AkDesignDocument, NodeId, NodeKind, OccurrenceId, ParseMode, ParsedModule};
+use crate::lang::formatter::{Formatted, format_checked};
 use crate::limits::DesignLimits;
-use crate::linker::sha256_hex;
+use crate::linker::{LoadedModule, ProjectGraph, link_project_with_limits, sha256_hex};
+use crate::scene::expand_subtree_with_limits;
 
-/// Formats `module`, which was loaded from its file under `mode`, with the comments of that file.
+/// Formats all modules of `graph`, which were loaded from their files under `mode`, with their comments.
 ///
 /// # Errors
-/// Returns [`DesignError::Merge`] if the file no longer has the digest `sha256`, and what
-/// [`AkDesignFormatter::format_source`] returns.
-pub(super) fn format_loaded_module(
+/// Returns [`DesignError::Merge`] if a file no longer has the digest it was loaded with, what
+/// [`crate::lang::AkDesignFormatter::format_source`] returns, and [`DesignError::Validation`] if
+/// something would be drawn in another order.
+pub(super) fn format_modules(
     fs: &dyn WorkspaceFs,
-    module: &ParsedModule,
-    sha256: &str,
+    graph: &ProjectGraph,
     mode: ParseMode,
     limits: &DesignLimits,
-) -> DesignResult<String> {
-    let rel_path = &module.rel_path;
+) -> DesignResult<BTreeMap<String, String>> {
+    let mut texts = BTreeMap::new();
+    let mut printed = graph.clone();
+    let mut regrouped: BTreeMap<&str, BTreeSet<NodeId>> = BTreeMap::new();
+    for (rel_path, loaded) in &graph.modules {
+        let own = format_loaded(fs, loaded, mode, limits, &BTreeSet::new())?;
+        let changed = regrouped_instances(&loaded.parsed, &own.module);
+        if !changed.is_empty() {
+            regrouped.insert(rel_path, changed);
+        }
+        texts.insert(rel_path.clone(), own.text);
+        state_printed(&mut printed, rel_path, own.module);
+    }
+    for (rel_path, changed) in regrouped {
+        let moved = drawn_otherwise(graph, &printed, rel_path, &changed, limits)?;
+        let Some(first) = moved.first() else {
+            continue;
+        };
+        let loaded = &graph.modules[rel_path];
+        let own = format_loaded(fs, loaded, mode, limits, &moved)?;
+        if !regrouped_instances(&loaded.parsed, &own.module).is_disjoint(&moved) {
+            let line = loaded.parsed.spans.get(first).map_or(1, |span| span.line);
+            return Err(DesignError::Validation(format!(
+                "{rel_path}:{line}: cannot format this file, the children of `{first}` would be drawn in another order; nothing was written"
+            )));
+        }
+        texts.insert(rel_path.to_owned(), own.text);
+    }
+    Ok(texts)
+}
+
+fn format_loaded(
+    fs: &dyn WorkspaceFs,
+    loaded: &LoadedModule,
+    mode: ParseMode,
+    limits: &DesignLimits,
+    as_written: &BTreeSet<NodeId>,
+) -> DesignResult<Formatted> {
+    let rel_path = &loaded.rel_path;
     let source = fs.read_to_string(rel_path, limits.max_source_bytes)?;
-    if sha256_hex(source.as_bytes()) != sha256 {
+    if sha256_hex(source.as_bytes()) != loaded.sha256 {
         return Err(DesignError::Merge(format!(
             "file `{rel_path}` changed while it was being formatted"
         )));
     }
-    AkDesignFormatter::new().format_source(&source, module, mode, limits)
+    format_checked(&source, &loaded.parsed, mode, limits, as_written)
+}
+
+fn state_printed(graph: &mut ProjectGraph, rel_path: &str, module: ParsedModule) {
+    if let Some(loaded) = graph.modules.get_mut(rel_path) {
+        loaded.parsed.document = module.document;
+        loaded.parsed.slots = module.slots;
+        loaded.parsed.slot_fills = module.slot_fills;
+    }
+}
+
+/// The instances whose slot children stand in other blocks or in another order than before.
+fn regrouped_instances(old: &ParsedModule, new: &ParsedModule) -> BTreeSet<NodeId> {
+    let is_same = |id: &NodeId| {
+        old.slot_fills.get(id) == new.slot_fills.get(id)
+            && old.document.nodes.get(id).map(|node| &node.children)
+                == new.document.nodes.get(id).map(|node| &node.children)
+    };
+    let nodes = old.document.nodes.values();
+    nodes
+        .filter(|node| node.kind == NodeKind::Instance && !is_same(&node.id))
+        .map(|node| node.id.clone())
+        .collect()
+}
+
+/// Which of the instances `changed` in `rel_path` the linked project draws in another order.
+fn drawn_otherwise(
+    old: &ProjectGraph,
+    new: &ProjectGraph,
+    rel_path: &str,
+    changed: &BTreeSet<NodeId>,
+    limits: &DesignLimits,
+) -> DesignResult<BTreeSet<NodeId>> {
+    let link = |graph: &ProjectGraph| {
+        let mut graph = graph.clone();
+        rel_path.clone_into(&mut graph.entrypoint);
+        link_project_with_limits(graph, limits).map(|linked| linked.document)
+    };
+    // What does not link is not drawn, so it has no order that could change.
+    let Ok(old) = link(old) else {
+        return Ok(BTreeSet::new());
+    };
+    let new = link(new)?;
+    let mut moved = BTreeSet::new();
+    for id in changed {
+        let Ok(before) = drawn_order(&old, id, changed, limits) else {
+            continue;
+        };
+        if before != drawn_order(&new, id, changed, limits)? {
+            moved.insert(id.clone());
+        }
+    }
+    Ok(moved)
+}
+
+/// What the instance `id` draws from below to above, without what the other ones in `changed` draw.
+fn drawn_order(
+    doc: &AkDesignDocument,
+    id: &NodeId,
+    changed: &BTreeSet<NodeId>,
+    limits: &DesignLimits,
+) -> DesignResult<Vec<NodeId>> {
+    let drawn = expand_subtree_with_limits(doc, id, limits)?;
+    let mut order = Vec::new();
+    let mut open: Vec<&OccurrenceId> = drawn
+        .values()
+        .filter(|own| own.parent.is_none())
+        .map(|own| &own.occurrence_id)
+        .collect();
+    while let Some(own) = open.pop().and_then(|own| drawn.get(own)) {
+        let source = &own.source_node_id;
+        order.push(source.clone());
+        if source == id || !changed.contains(source) {
+            open.extend(own.children.iter().rev());
+        }
+    }
+    Ok(order)
 }

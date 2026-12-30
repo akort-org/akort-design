@@ -23,9 +23,9 @@ fn parse_variant_pairs(name: &str) -> BTreeMap<String, String> {
 }
 
 const EMPTY_SLOT_OVERRIDE_PREFIX: &str = "__akort_empty_slot__:";
-pub(super) const PROP_TARGET_PREFIX: &str = "@prop:";
+pub(crate) const PROP_TARGET_PREFIX: &str = "@prop:";
 
-pub(super) fn split_prop_override_target(target_path: &str) -> Option<(Option<&str>, &str)> {
+pub(crate) fn split_prop_override_target(target_path: &str) -> Option<(Option<&str>, &str)> {
     if let Some(def_id) = target_path.strip_prefix(PROP_TARGET_PREFIX) {
         return Some((None, def_id));
     }
@@ -155,7 +155,7 @@ pub(super) fn select_component_variant<'a>(
     Some(variants[0])
 }
 
-pub(super) fn scope_overrides_for_child(
+pub(crate) fn scope_overrides_for_child(
     child: &NodeRecord,
     outer_overrides: &[InstanceOverride],
 ) -> Vec<InstanceOverride> {
@@ -233,7 +233,7 @@ fn resolve_instance_target_node<'a>(
     }
 }
 
-pub(super) fn resolve_instance_target_component<'a>(
+pub(crate) fn resolve_instance_target_component<'a>(
     doc: &'a AkDesignDocument,
     inst: &NodeRecord,
     outer_overrides: &[InstanceOverride],
@@ -519,7 +519,7 @@ fn node_matches_override_segment(node: &NodeRecord, seg: &str) -> bool {
         || (!node.name.is_empty() && node.name == seg)
 }
 
-pub(super) fn is_valid_component_property_target(
+pub(crate) fn is_valid_component_property_target(
     doc: &AkDesignDocument,
     comp: &NodeRecord,
     prop_name: &str,
@@ -549,7 +549,7 @@ pub(super) fn is_valid_component_property_target(
 }
 
 /// The instance's own component when `target_path` names it by id or source id; descendants are not searched.
-pub(super) fn component_named_by_target<'a>(
+pub(crate) fn component_named_by_target<'a>(
     comp_node: &'a NodeRecord,
     selected_comp: &'a NodeRecord,
     target_path: &str,

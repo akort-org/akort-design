@@ -4,10 +4,11 @@ use serde::Serialize;
 
 use super::DocIndex;
 use crate::ir::{
-    AkDesignDocument, DiffChange, DiffKind, DiffValue, NodeRecord, NodeSummary, PageMeta,
+    AkDesignDocument, CodeConnectEntry, DiffChange, DiffKind, DiffValue, NodeRecord, PageMeta,
     PageSummary, VariableCollection, authored_ref,
 };
 use crate::vcs::MergeEntityKey;
+use crate::vcs::scoped::{display_node_summary, display_scoped_id};
 use crate::vcs::token_refs::show_refs;
 
 #[derive(Serialize)]
@@ -56,7 +57,7 @@ fn page_summary(page: &PageMeta, idx: &DocIndex<'_>) -> DiffValue {
         .map(|id| idx.resolve_node_ref(id).to_string())
         .collect();
     let mut summary = PageSummary {
-        id: page.id.as_str().to_owned(),
+        id: display_scoped_id(page.id.as_str()).into_owned(),
         name: page.name.clone(),
         background: page
             .background
@@ -84,7 +85,7 @@ pub(super) fn diff_page_entry(
     head_idx: &DocIndex<'_>,
     changes: &mut Vec<DiffChange>,
 ) {
-    let target = format!("page:{page_id}");
+    let target = format!("page:{}", display_scoped_id(page_id));
     match (base_page, head_page) {
         (None, Some(hp)) => push_change(
             changes,
@@ -185,13 +186,13 @@ pub(super) fn diff_pages(
         .doc
         .pages
         .iter()
-        .map(|p| p.id.as_str().to_owned())
+        .map(|p| display_scoped_id(p.id.as_str()).into_owned())
         .collect();
     let head_page_order: Vec<String> = head_idx
         .doc
         .pages
         .iter()
-        .map(|p| p.id.as_str().to_owned())
+        .map(|p| display_scoped_id(p.id.as_str()).into_owned())
         .collect();
     if common_subsequence_reordered(&base_page_order, &head_page_order) {
         push_change(
@@ -729,6 +730,12 @@ pub(super) fn diff_tokens_and_styles(
     }
 }
 
+fn display_code_connect(entry: &CodeConnectEntry) -> CodeConnectEntry {
+    let mut shown = entry.clone();
+    shown.node_id = display_scoped_id(&entry.node_id).into_owned();
+    shown
+}
+
 pub(super) fn diff_code_connect(
     base: &AkDesignDocument,
     head: &AkDesignDocument,
@@ -740,7 +747,7 @@ pub(super) fn diff_code_connect(
         .chain(head.code_connect.keys())
         .collect();
     for key in keys {
-        let target = format!("code_connect:{key}");
+        let target = format!("code_connect:{}", display_scoped_id(key));
         match (base.code_connect.get(key), head.code_connect.get(key)) {
             (None, Some(he)) => push_change(
                 changes,
@@ -749,7 +756,7 @@ pub(super) fn diff_code_connect(
                     node_id: target,
                     property: Some("entry".to_owned()),
                     before: None,
-                    after: Some(DiffValue::from_serializable(he)),
+                    after: Some(DiffValue::from_serializable(&display_code_connect(he))),
                 },
             ),
             (Some(be), None) => push_change(
@@ -758,7 +765,7 @@ pub(super) fn diff_code_connect(
                     kind: DiffKind::CodeConnectChanged,
                     node_id: target,
                     property: Some("entry".to_owned()),
-                    before: Some(DiffValue::from_serializable(be)),
+                    before: Some(DiffValue::from_serializable(&display_code_connect(be))),
                     after: None,
                 },
             ),
@@ -768,8 +775,8 @@ pub(super) fn diff_code_connect(
                     kind: DiffKind::CodeConnectChanged,
                     node_id: target,
                     property: Some("entry".to_owned()),
-                    before: Some(DiffValue::from_serializable(be)),
-                    after: Some(DiffValue::from_serializable(he)),
+                    before: Some(DiffValue::from_serializable(&display_code_connect(be))),
+                    after: Some(DiffValue::from_serializable(&display_code_connect(he))),
                 },
             ),
             _ => {}
@@ -793,7 +800,7 @@ pub(super) fn diff_node_entry(
                 node_id: key.to_string(),
                 property: None,
                 before: None,
-                after: Some(DiffValue::from(NodeSummary::from_node(hn))),
+                after: Some(DiffValue::from(display_node_summary(hn))),
             },
         ),
         (Some(bn), None) => push_change(
@@ -802,7 +809,7 @@ pub(super) fn diff_node_entry(
                 kind: DiffKind::Removed,
                 node_id: key.to_string(),
                 property: None,
-                before: Some(DiffValue::from(NodeSummary::from_node(bn))),
+                before: Some(DiffValue::from(display_node_summary(bn))),
                 after: None,
             },
         ),

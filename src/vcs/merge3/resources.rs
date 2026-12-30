@@ -5,6 +5,7 @@ use crate::ir::{
     VariableDef, VariableMode, VariableType,
 };
 use crate::vcs::MergeEntityKey;
+use crate::vcs::scoped::{display_scoped_id, remap_shared_style};
 use crate::vcs::token_refs::ref_base;
 
 use super::conflict_values::{MergeState, opt_diff_value};
@@ -379,21 +380,33 @@ pub(super) fn merge_collections(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn merge_styles(
     base: &BTreeMap<String, SharedStyle>,
     ours: &BTreeMap<String, SharedStyle>,
     theirs: &BTreeMap<String, SharedStyle>,
+    base_remap: &BTreeMap<NodeId, NodeId>,
+    ours_remap: &BTreeMap<NodeId, NodeId>,
+    theirs_remap: &BTreeMap<NodeId, NodeId>,
     state: &mut MergeState,
 ) -> BTreeMap<String, SharedStyle> {
-    let names: BTreeSet<&String> = base
+    let remap_map = |src: &BTreeMap<String, SharedStyle>, remap: &BTreeMap<NodeId, NodeId>| {
+        src.iter()
+            .map(|(k, v)| (k.clone(), remap_shared_style(v, remap)))
+            .collect::<BTreeMap<_, _>>()
+    };
+    let base_s = remap_map(base, base_remap);
+    let ours_s = remap_map(ours, ours_remap);
+    let theirs_s = remap_map(theirs, theirs_remap);
+    let names: BTreeSet<&String> = base_s
         .keys()
-        .chain(ours.keys())
-        .chain(theirs.keys())
+        .chain(ours_s.keys())
+        .chain(theirs_s.keys())
         .collect();
     let mut out = BTreeMap::new();
     for name in names {
         let target = format!("style:{name}");
-        match (base.get(name), ours.get(name), theirs.get(name)) {
+        match (base_s.get(name), ours_s.get(name), theirs_s.get(name)) {
             (None, Some(o), None) => {
                 state.auto_merged_count += 1;
                 out.insert(name.clone(), o.clone());
@@ -512,7 +525,7 @@ pub(super) fn merge_code_connect(
         .collect();
     let mut out = BTreeMap::new();
     for key in keys {
-        let target = format!("code_connect:{key}");
+        let target = format!("code_connect:{}", display_scoped_id(key));
         match (base_cc.get(key), ours_cc.get(key), theirs_cc.get(key)) {
             (None, Some(o), None) => {
                 state.auto_merged_count += 1;

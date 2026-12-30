@@ -3,9 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     AkDesignDocument, InstanceOverride, LinkOverride, LinkTarget, NodeId, NodeKind, NodeRecord,
-    OverrideValue, TextData, VariableBindings, normalize_f32,
+    OverrideValue, TextData, VariableBindings, normalize_f32, split_scoped_id,
 };
 use crate::vcs::MergeEntityKey;
+use crate::vcs::scoped::{remap_component_props, remap_visual_slot_content};
 
 use super::conflict_values::{MergeState, opt_diff_value, parent_ref_diff_value};
 use super::index::{EntityOrigin, MergeDocIndex, MergedNodeEntry};
@@ -245,6 +246,9 @@ fn remap_override_value(value: &OverrideValue, remap: &BTreeMap<NodeId, NodeId>)
             {
                 id.clone_from(mapped);
             }
+            if let Some(visual) = &mut layer.visual {
+                remap_visual_slot_content(visual, remap);
+            }
             OverrideValue::Layer(layer)
         }
     }
@@ -264,7 +268,11 @@ fn remap_target_path_in_component(
     if segments.len() == 1 {
         return match find_segment_in_subtree(doc, selected_comp, target_path, inst_overrides) {
             SegmentMatch::ById(id) => remap_id_str(id.as_str(), remap),
-            SegmentMatch::ByAlias | SegmentMatch::Missing => target_path.to_owned(),
+            SegmentMatch::ByAlias => remap
+                .get(&NodeId::new(target_path))
+                .filter(|mapped| split_scoped_id(mapped.as_str()).is_some())
+                .map_or_else(|| target_path.to_owned(), |id| id.as_str().to_owned()),
+            SegmentMatch::Missing => target_path.to_owned(),
         };
     }
 
@@ -309,9 +317,10 @@ fn remap_target_path_in_component(
             break;
         }
 
-        let out_seg = if !matched_non_id && matched_by_id {
+        let out_seg = if matched_by_id {
             remap
                 .get(&NodeId::new(*seg))
+                .filter(|mapped| !matched_non_id || split_scoped_id(mapped.as_str()).is_some())
                 .map_or_else(|| (*seg).to_owned(), |id| id.as_str().to_owned())
         } else {
             (*seg).to_owned()
@@ -491,6 +500,7 @@ pub(super) fn clone_node_for_output(
             .unwrap_or_else(|| cid.clone())
     });
     rec.instance_overrides = remap_instance_overrides_for_instance(src_idx.doc, node, src_remap);
+    rec.component_props = remap_component_props(&node.component_props, src_remap);
     rec.text = text_with_links(node, src_remap);
     rec.fills = renamed_paints(&node.fills, in_map(src_remap));
     rec.strokes = renamed_strokes(&node.strokes, in_map(src_remap));
@@ -909,9 +919,9 @@ pub(super) fn merge_three_nodes(
         component_props: state.merge_btree_map(
             key,
             "component_props",
-            &b.component_props,
-            &o.component_props,
-            &t.component_props,
+            &remap_component_props(&b.component_props, base_remap),
+            &remap_component_props(&o.component_props, ours_remap),
+            &remap_component_props(&t.component_props, theirs_remap),
         ),
         component_prop_refs: state.merge_btree_map(
             key,

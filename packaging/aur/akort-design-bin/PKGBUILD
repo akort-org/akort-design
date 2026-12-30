@@ -2,7 +2,7 @@
 
 pkgname=akort-design-bin
 _pkgname=akort-design
-pkgver=1.4.0
+pkgver=1.5.0
 pkgrel=1
 pkgdesc="Pure-Rust headless UI design engine, .fig codec, linter, and MCP server"
 arch=('x86_64' 'aarch64')

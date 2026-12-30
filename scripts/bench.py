@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
@@ -17,17 +18,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 REPO_ROOT = Path(__file__).resolve().parent.parent
 BUNDLED_FIXTURE = Path("tests/fixtures/minimal.akdesign")
-OPTIONAL_FIXTURES = (
-    Path("tests/fixtures/kitchen_sink.fig"),
-    Path("tests/fixtures/openpencil_golden.fig"),
-)
-DEFAULT_BIN_CANDIDATES = (
-    Path("target/release/akort-design"),
-    Path("target/profiling/akort-design"),
-)
+OPTIONAL_FIXTURES = (Path("tests/fixtures/kitchen_sink.fig"), Path("tests/fixtures/openpencil_golden.fig"))
+DEFAULT_BIN_CANDIDATES = (Path("target/release/akort-design"), Path("target/profiling/akort-design"))
 MEASUREMENT_ORDER = ("gpu_cold", "gpu_warm", "cpu_cold", "cpu_warm")
 
 
@@ -42,10 +37,17 @@ class CaseSpec:
     fixture_label: str
 
 
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def nearest_rank_p95(values: list[float]) -> float:
     ordered = sorted(values)
-    idx = max(0, min(len(ordered) - 1, math.ceil(0.95 * len(ordered)) - 1))
-    return ordered[idx]
+    return ordered[max(0, min(len(ordered) - 1, math.ceil(0.95 * len(ordered)) - 1))]
 
 
 def summarize_wall(values: list[float]) -> dict[str, float]:
@@ -66,15 +68,11 @@ def summarize_stages(samples: list[dict[str, Any]]) -> dict[str, dict[str, float
             name = entry["stage"]
             if name not in totals:
                 order.append(name)
-                totals[name] = []
-                selfs[name] = []
+                totals[name], selfs[name] = [], []
             totals[name].append(entry["total_ms"])
             selfs[name].append(entry["self_ms"])
     return {
-        name: {
-            "median_total_ms": round(statistics.median(totals[name]), 3),
-            "median_self_ms": round(statistics.median(selfs[name]), 3),
-        }
+        name: {"median_total_ms": round(statistics.median(totals[name]), 3), "median_self_ms": round(statistics.median(selfs[name]), 3)}
         for name in order
     }
 
@@ -131,15 +129,13 @@ def unique_name(base: str, used: set[str]) -> str:
     idx = 2
     while f"{base}-{idx}" in used:
         idx += 1
-    name = f"{base}-{idx}"
-    used.add(name)
-    return name
+    used.add(f"{base}-{idx}")
+    return f"{base}-{idx}"
 
 
 def discover_cases(extra_figs: list[str], case_filters: list[str]) -> list[CaseSpec]:
     cases: list[CaseSpec] = []
     used: set[str] = set()
-
     bundled = REPO_ROOT / BUNDLED_FIXTURE
     if not bundled.is_file():
         raise BenchError(f"bundled fixture missing: {BUNDLED_FIXTURE.as_posix()}")
@@ -163,8 +159,7 @@ def discover_cases(extra_figs: list[str], case_filters: list[str]) -> list[CaseS
         lowered = [f.lower() for f in case_filters]
         filtered = [c for c in cases if any(f in c.name.lower() for f in lowered)]
         if not filtered:
-            avail = ", ".join(c.name for c in cases)
-            raise BenchError(f"--case {case_filters} matched no cases (available: {avail})")
+            raise BenchError(f"--case {case_filters} matched no cases (available: {', '.join(c.name for c in cases)})")
         return filtered
     return cases
 
@@ -176,7 +171,21 @@ def _require_number(obj: dict[str, Any], key: str, ctx: str) -> float:
     return float(val)
 
 
-def parse_render_output(stdout: str, wall_ms: float, label: str) -> dict[str, Any]:
+def extract_fallback_reason(diagnostics: list[Any], backend_used: str) -> str:
+    for item in diagnostics:
+        if isinstance(item, dict) and str(item.get("code", "")).lower() == "gpufallbacktocpu":
+            msg = str(item.get("message", "")).strip()
+            if msg:
+                return msg
+    for item in diagnostics:
+        if isinstance(item, dict) and "gpu" in str(item.get("code", "")).lower():
+            msg = str(item.get("message", "")).strip()
+            if msg:
+                return msg
+    return f"backend_used={backend_used} (no GpuFallbackToCpu diagnostic)"
+
+
+def parse_render_output(stdout: str, wall_ms: float, label: str) -> tuple[dict[str, Any], list[Any]]:
     try:
         payload = json.loads(stdout)
     except json.JSONDecodeError as exc:
@@ -190,31 +199,28 @@ def parse_render_output(stdout: str, wall_ms: float, label: str) -> dict[str, An
     profile = payload.get("profile")
     if not isinstance(profile, dict):
         raise BenchError(f"{label}: missing `profile` object in render JSON")
-
     raw_stages = profile.get("stages")
     if not isinstance(raw_stages, list):
         raise BenchError(f"{label}: missing `profile.stages` list in render JSON")
+
     stages: list[dict[str, Any]] = []
     for idx, item in enumerate(raw_stages):
         if not isinstance(item, dict) or not isinstance(item.get("stage"), str):
             raise BenchError(f"{label}: malformed stage entry at index {idx}")
-        stages.append(
-            {
-                "stage": item["stage"],
-                "total_ms": round(_require_number(item, "total_ms", f"{label}.stages[{idx}]"), 3),
-                "self_ms": round(_require_number(item, "self_ms", f"{label}.stages[{idx}]"), 3),
-            }
-        )
+        stages.append({
+            "stage": item["stage"],
+            "total_ms": round(_require_number(item, "total_ms", f"{label}.stages[{idx}]"), 3),
+            "self_ms": round(_require_number(item, "self_ms", f"{label}.stages[{idx}]"), 3),
+        })
 
-    cache_raw = profile.get("cache")
-    list_cache_raw = payload.get("list_cache")
-    prof_wall = profile.get("wall_ms")
+    cache_raw, list_cache_raw, prof_wall = profile.get("cache"), payload.get("list_cache"), profile.get("wall_ms")
     profile_wall_ms = (
         round(float(prof_wall), 3)
         if not isinstance(prof_wall, bool) and isinstance(prof_wall, (int, float)) and math.isfinite(prof_wall)
         else None
     )
-    return {
+    diagnostics = payload.get("diagnostics") if isinstance(payload.get("diagnostics"), list) else []
+    sample = {
         "wall_ms": round(wall_ms, 3),
         "profile_wall_ms": profile_wall_ms,
         "backend_used": backend_raw.strip().lower(),
@@ -226,10 +232,13 @@ def parse_render_output(stdout: str, wall_ms: float, label: str) -> dict[str, An
         "counters": profile.get("counters") if isinstance(profile.get("counters"), dict) else {},
         "notes": profile.get("notes") if isinstance(profile.get("notes"), list) else [],
     }
+    return sample, diagnostics
 
 
-def run_once(binary: Path, fixture_copy: Path, out_png: Path, backend: str, timeout: float, label: str) -> dict[str, Any]:
-    cmd = [str(binary), "render", str(fixture_copy), "--backend", backend, "--profile", "--json", "--out", str(out_png)]
+def run_once(binary: Path, fixture_copy: Path, out_png: Path, backend: str, timeout: float, label: str) -> tuple[dict[str, Any], list[Any]]:
+    # GPU measurements pass --backend auto so CPU-only builds classify via backend_used instead of aborting.
+    cli_backend = "auto" if backend == "gpu" else backend
+    cmd = [str(binary), "render", str(fixture_copy), "--backend", cli_backend, "--profile", "--json", "--out", str(out_png)]
     start = time.perf_counter()
     try:
         proc = subprocess.run(cmd, cwd=str(fixture_copy.parent), capture_output=True, text=True, timeout=timeout, check=False)
@@ -240,8 +249,7 @@ def run_once(binary: Path, fixture_copy: Path, out_png: Path, backend: str, time
         raise BenchError(f"{label}: failed to start process: {exc}") from exc
     wall_ms = (time.perf_counter() - start) * 1000.0
     if proc.returncode != 0:
-        detail = proc.stderr.strip() or proc.stdout.strip()
-        raise BenchError(f"{label}: exited with code {proc.returncode}\nstderr: {detail}")
+        raise BenchError(f"{label}: exited with code {proc.returncode}\nstderr: {proc.stderr.strip() or proc.stdout.strip()}")
     return parse_render_output(proc.stdout, wall_ms, label)
 
 
@@ -251,15 +259,18 @@ def clear_cache_dir(work_dir: Path) -> None:
         shutil.rmtree(cache_dir)
 
 
-def check_cache_state(sample: dict[str, Any], expected: str, label: str, mismatches: list[dict[str, Any]]) -> None:
+def check_cache_state(sample: dict[str, Any], expected: str, label: str, mismatches: list[dict[str, Any]], excluded: bool) -> bool:
     actual = sample["cache"]
     if actual != expected:
+        suffix = " (excluded from stats)" if excluded else ""
         print(
             f"ERROR [cache mismatch] {label}: expected profile.cache={expected!r}, "
-            f"got {actual!r} (list_cache={sample['list_cache']!r})",
+            f"got {actual!r} (list_cache={sample['list_cache']!r}){suffix}",
             file=sys.stderr,
         )
         mismatches.append({"label": label, "expected": expected, "actual": actual, "list_cache": sample["list_cache"]})
+        return False
+    return True
 
 
 def measure_mode(
@@ -277,56 +288,69 @@ def measure_mode(
     mismatches: list[dict[str, Any]] = []
     samples: list[dict[str, Any]] = []
     fallback_samples: list[dict[str, Any]] = []
+    excluded_samples: list[dict[str, Any]] = []
+    fallback_reasons: list[str] = []
     mode_tag = f"{case.name}/{backend}/{cache_mode}"
 
-    def check_unmeasured(sample: dict[str, Any], expected_cache: str, tag: str) -> None:
+    def record_fallback(sample: dict[str, Any], diagnostics: list[Any], tag: str, note: str) -> None:
+        reason = extract_fallback_reason(diagnostics, sample["backend_used"])
+        if reason not in fallback_reasons:
+            fallback_reasons.append(reason)
+        print(f"WARNING [gpu fallback] {tag}: {reason}{note}", file=sys.stderr)
+
+    def check_unmeasured(sample: dict[str, Any], diagnostics: list[Any], expected_cache: str, tag: str) -> None:
         if backend == "gpu" and sample["backend_used"] != "gpu":
-            print(f"WARNING [gpu fallback] {tag}: backend_used={sample['backend_used']!r}", file=sys.stderr)
+            record_fallback(sample, diagnostics, tag, "")
         else:
-            check_cache_state(sample, expected_cache, tag, mismatches)
+            check_cache_state(sample, expected_cache, tag, mismatches, excluded=False)
 
     if cache_mode == "cold":
         for idx in range(1, warmup + 1):
             clear_cache_dir(work_dir)
             tag = f"{mode_tag}/warmup#{idx}"
-            check_unmeasured(run_once(binary, fixture_copy, out_png, backend, timeout, tag), "miss", tag)
+            s, d = run_once(binary, fixture_copy, out_png, backend, timeout, tag)
+            check_unmeasured(s, d, "miss", tag)
     else:
         # Warm cache always requires one unmeasured fill run even when --warmup is 0.
         clear_cache_dir(work_dir)
         fill_tag = f"{mode_tag}/fill"
-        check_unmeasured(run_once(binary, fixture_copy, out_png, backend, timeout, fill_tag), "miss", fill_tag)
+        s, d = run_once(binary, fixture_copy, out_png, backend, timeout, fill_tag)
+        check_unmeasured(s, d, "miss", fill_tag)
         for idx in range(1, max(0, warmup - 1) + 1):
             tag = f"{mode_tag}/warmup#{idx}"
-            check_unmeasured(run_once(binary, fixture_copy, out_png, backend, timeout, tag), "hit", tag)
+            s, d = run_once(binary, fixture_copy, out_png, backend, timeout, tag)
+            check_unmeasured(s, d, "hit", tag)
 
     expected_cache = "miss" if cache_mode == "cold" else "hit"
     for idx in range(1, runs + 1):
         if cache_mode == "cold":
             clear_cache_dir(work_dir)
         run_label = f"{mode_tag}/run#{idx}"
-        sample = run_once(binary, fixture_copy, out_png, backend, timeout, run_label)
+        sample, diagnostics = run_once(binary, fixture_copy, out_png, backend, timeout, run_label)
         if backend == "gpu" and sample["backend_used"] != "gpu":
-            print(
-                f"WARNING [gpu fallback] {run_label}: requested gpu, got {sample['backend_used']!r} "
-                f"(excluded from GPU numbers)",
-                file=sys.stderr,
-            )
+            record_fallback(sample, diagnostics, run_label, " (excluded from GPU numbers)")
             fallback_samples.append(sample)
             continue
-        check_cache_state(sample, expected_cache, run_label, mismatches)
+        if not check_cache_state(sample, expected_cache, run_label, mismatches, excluded=True):
+            excluded_samples.append(sample)
+            continue
         samples.append(sample)
 
+    status = "ok" if samples else ("invalid" if excluded_samples else "fallback")
     return {
         "backend": backend,
         "cache_mode": cache_mode,
-        "status": "ok" if samples else "fallback",
+        "status": status,
         "fallback": bool(fallback_samples),
         "fallback_backends": sorted({s["backend_used"] for s in fallback_samples}),
+        "fallback_reasons": fallback_reasons,
         "cache_mismatches": mismatches,
+        "excluded_cache_count": len(excluded_samples),
         "wall_ms": summarize_wall([s["wall_ms"] for s in samples]) if samples else None,
         "stages_ms": summarize_stages(samples) if samples else {},
         "samples": samples,
         "fallback_samples": fallback_samples,
+        "excluded_samples": excluded_samples,
     }
 
 
@@ -344,8 +368,7 @@ def format_table(headers: list[str], rows: list[list[str]], right_align: set[int
     def fmt_row(cells: list[str]) -> str:
         return "  ".join(cell.rjust(widths[i]) if i in right_align else cell.ljust(widths[i]) for i, cell in enumerate(cells))
 
-    sep = "  ".join("-" * w for w in widths)
-    return "\n".join([fmt_row(headers), sep, *(fmt_row(r) for r in rows)])
+    return "\n".join([fmt_row(headers), "  ".join("-" * w for w in widths), *(fmt_row(r) for r in rows)])
 
 
 def print_run_report(report: dict[str, Any]) -> None:
@@ -357,8 +380,11 @@ def print_run_report(report: dict[str, Any]) -> None:
         for key in ordered_keys(case_data["measurements"].keys()):
             m = case_data["measurements"][key]
             mode_label = f"{m['backend']}/{m['cache_mode']}"
-            cache_note = f"MISMATCH({len(m['cache_mismatches'])})" if m["cache_mismatches"] else "ok"
-            if m["wall_ms"] is None:
+            excl = m.get("excluded_cache_count", 0)
+            cache_note = f"EXCLUDED({excl})" if excl else (f"MISMATCH({len(m['cache_mismatches'])})" if m["cache_mismatches"] else "ok")
+            if m["status"] == "invalid":
+                rows.append([mode_label, "INVALID", cache_note, "-", "-", "-", "-"])
+            elif m["wall_ms"] is None:
                 fb = ",".join(m["fallback_backends"]) or "unknown"
                 rows.append([mode_label, f"FALLBACK({fb})", cache_note, "-", "-", "-", "-"])
             else:
@@ -371,6 +397,19 @@ def print_run_report(report: dict[str, Any]) -> None:
         if stage_rows:
             print("\nStage medians:")
             print(format_table(["Mode", "Stage", "Total ms", "Self ms"], stage_rows, {2, 3}))
+
+
+def collect_gpu_skip_reasons(report: dict[str, Any]) -> tuple[bool, list[str]]:
+    any_skipped = False
+    reasons: list[str] = []
+    for case_data in report["cases"].values():
+        for m in case_data["measurements"].values():
+            if m["backend"] == "gpu" and m["status"] == "fallback":
+                any_skipped = True
+                for r in m.get("fallback_reasons", []):
+                    if r not in reasons:
+                        reasons.append(r)
+    return any_skipped, reasons
 
 
 def load_report(path_str: str) -> dict[str, Any]:
@@ -394,8 +433,17 @@ def format_delta(before: float | None, after: float | None) -> tuple[str, str]:
     if before is None or after is None:
         return "-", "-"
     delta = after - before
-    pct_str = "n/a" if before == 0.0 else f"{(delta / before) * 100.0:+.1f}%"
-    return f"{delta:+.2f}", pct_str
+    return f"{delta:+.2f}", ("n/a" if before == 0.0 else f"{(delta / before) * 100.0:+.1f}%")
+
+
+def _measurement_label(m: dict[str, Any] | None) -> str | None:
+    if m is None:
+        return "-"
+    if m.get("status") == "invalid":
+        return "INVALID"
+    if m.get("status") == "fallback" or m.get("wall_ms") is None:
+        return "FALLBACK" if m.get("fallback") else "INVALID"
+    return None
 
 
 def compare_reports(before_path: str, after_path: str) -> None:
@@ -411,6 +459,17 @@ def compare_reports(before_path: str, after_path: str) -> None:
         b_case, a_case = before_cases.get(case_name), after_cases.get(case_name)
         side_note = " [after only]" if b_case is None else (" [before only]" if a_case is None else "")
         print(f"\n=== Case: {case_name}{side_note} ===")
+        if isinstance(b_case, dict) and isinstance(a_case, dict):
+            b_sha, a_sha = b_case.get("fixture_sha256"), a_case.get("fixture_sha256")
+            if not isinstance(b_sha, str) or not isinstance(a_sha, str) or b_sha != a_sha:
+                warn = (
+                    f"WARNING: fixture SHA-256 differs for case '{case_name}' "
+                    f"(before={str(b_sha)[:12]}, after={str(a_sha)[:12]}); skipping deltas."
+                )
+                print(warn)
+                print(warn, file=sys.stderr)
+                continue
+
         b_meas = b_case.get("measurements", {}) if isinstance(b_case, dict) else {}
         a_meas = a_case.get("measurements", {}) if isinstance(a_case, dict) else {}
         rows: list[list[str]] = []
@@ -418,28 +477,21 @@ def compare_reports(before_path: str, after_path: str) -> None:
         for key in ordered_keys(set(b_meas.keys()) | set(a_meas.keys())):
             bm, am = b_meas.get(key), a_meas.get(key)
             mode_label = key.replace("_", "/")
-
-            def wall_val(m: dict[str, Any] | None) -> tuple[float | None, str]:
-                if m is None:
-                    return None, "-"
-                if m.get("wall_ms") is None:
-                    return None, "FALLBACK"
-                val = float(m["wall_ms"]["median"])
-                return val, f"{val:.2f}"
-
-            bw, bw_str = wall_val(bm)
-            aw, aw_str = wall_val(am)
+            b_tag, a_tag = _measurement_label(bm), _measurement_label(am)
+            bw = None if b_tag is not None else float(bm["wall_ms"]["median"])  # type: ignore[index]
+            aw = None if a_tag is not None else float(am["wall_ms"]["median"])  # type: ignore[index]
             d_ms, d_pct = format_delta(bw, aw)
-            rows.append([mode_label, "wall", bw_str, aw_str, d_ms, d_pct])
+            rows.append([mode_label, "wall", b_tag if bw is None else f"{bw:.2f}", a_tag if aw is None else f"{aw:.2f}", d_ms, d_pct])
 
-            b_stages = bm.get("stages_ms", {}) if isinstance(bm, dict) else {}
-            a_stages = am.get("stages_ms", {}) if isinstance(am, dict) else {}
-            stage_names = list(b_stages.keys()) + [s for s in a_stages.keys() if s not in b_stages]
-            for stage in stage_names:
+            b_stages = bm.get("stages_ms", {}) if isinstance(bm, dict) and b_tag is None else {}
+            a_stages = am.get("stages_ms", {}) if isinstance(am, dict) and a_tag is None else {}
+            for stage in list(b_stages.keys()) + [s for s in a_stages.keys() if s not in b_stages]:
                 bs = float(b_stages[stage]["median_total_ms"]) if stage in b_stages else None
                 as_ = float(a_stages[stage]["median_total_ms"]) if stage in a_stages else None
                 ds, dp = format_delta(bs, as_)
-                rows.append([mode_label, stage, f"{bs:.2f}" if bs is not None else "-", f"{as_:.2f}" if as_ is not None else "-", ds, dp])
+                b_cell = f"{bs:.2f}" if bs is not None else (b_tag if b_tag in ("INVALID", "FALLBACK") else "-")
+                a_cell = f"{as_:.2f}" if as_ is not None else (a_tag if a_tag in ("INVALID", "FALLBACK") else "-")
+                rows.append([mode_label, stage, b_cell, a_cell, ds, dp])
 
         print(format_table(["Mode", "Metric", "Before ms", "After ms", "Delta ms", "Delta %"], rows, {2, 3, 4, 5}))
 
@@ -502,7 +554,11 @@ def run_benchmarks(args: argparse.Namespace) -> int:
                     measurements[f"{backend}_{cache_mode}"] = measure_mode(
                         binary, case, work_dir, fixture_copy, out_png, backend, cache_mode, args.runs, args.warmup, args.timeout
                     )
-            report["cases"][case.name] = {"fixture": case.fixture_label, "measurements": measurements}
+            report["cases"][case.name] = {
+                "fixture": case.fixture_label,
+                "fixture_sha256": sha256_file(case.path),
+                "measurements": measurements,
+            }
 
     print_run_report(report)
     if args.save:
@@ -510,6 +566,12 @@ def run_benchmarks(args: argparse.Namespace) -> int:
         save_path.parent.mkdir(parents=True, exist_ok=True)
         save_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
         print(f"\nSaved benchmark report to {args.save}")
+
+    any_gpu_skipped, reasons = collect_gpu_skip_reasons(report)
+    if any_gpu_skipped:
+        print(f"\nGPU skipped: {'; '.join(reasons) if reasons else 'GPU unavailable'}")
+        if args.backend == "gpu":
+            return 1
     return 0
 
 

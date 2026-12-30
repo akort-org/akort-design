@@ -284,8 +284,8 @@ akort-design render design.fig --trace-out trace.json -o screen.png
 akort-design render design.fig --profile --json -o screen.png
 ```
 
-- **`--profile`** prints a breakdown of wall time by stage, paint op, GPU passes (when the adapter supports timestamp queries), counters, cache outcome, and notes on stderr; with `--json`, it attaches the `profile` object to the JSON response.
-- **`--trace-out <path.json>`** collects the same events and writes a Chrome Trace Event file for `ui.perfetto.dev` without printing the waterfall or altering `--json` output unless `--profile` is also passed.
+- **`--profile`** prints a breakdown of wall time by stage (including `fig_encode`, `gpu_init_wait`, `file_write`, and an `unattributed` line for remaining wall time), paint op, GPU passes (when the adapter supports timestamp queries), counters, cache outcome (`hit`, `miss`, `bypass`, or `mixed`), and notes on stderr; with `--json`, it attaches the `profile` object to the JSON response.
+- **`--trace-out <path.json>`** collects the same events and writes a Chrome Trace Event file for `ui.perfetto.dev` without printing the waterfall or altering `--json` output unless `--profile` is also passed; it refuses to overwrite the input or an output file.
 - **Rust library API:** call `DesignEngine::set_profiling(true)` before rendering, inspecting, checking, or compiling, then retrieve the `ProfileReport` with `DesignEngine::take_last_profile()`.
 - **Sampling profilers:** build with `cargo build --profile profiling --locked` (release optimizations with debug symbols) and run under `perf` or `samply`.
 - **Repeatable benchmarks:** `scripts/bench.py` runs cold and warm cache measurements across GPU and CPU in isolated temporary copies and supports saving and diffing runs:

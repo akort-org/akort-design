@@ -5,7 +5,8 @@ use wgpu::BindingResource::TextureView as View;
 use super::super::final_resolve::resolve_msaa_to_1x;
 use super::super::pack::blend_id;
 use super::super::pipelines::{
-    COLOR_FORMAT, Program, Target, bind_group_layout, depth_stencil, texture_type, uniform_type,
+    COLOR_FORMAT, LazyPipeline, LazyShader, Program, Target, bind_group_layout, depth_stencil,
+    texture_type, uniform_type,
 };
 use super::super::replay_state::{FrameArea, GpuReplaySession, MAX_DRAW_TEXEL_OPS, strip_areas};
 use super::super::shaders::{NOISE_FIELD_WGSL, TEXTURE_FIELD_WGSL};
@@ -53,9 +54,9 @@ fn bounded_noise_tiles(area: FrameArea, submit_ops: u64) -> impl Iterator<Item =
 #[derive(Debug)]
 pub struct NoisePipelines {
     noise_layout: wgpu::BindGroupLayout,
-    noise_4x: wgpu::RenderPipeline,
+    noise_4x: LazyPipeline,
     texture_layout: wgpu::BindGroupLayout,
-    texture_4x: wgpu::RenderPipeline,
+    texture_4x: LazyPipeline,
 }
 
 impl NoisePipelines {
@@ -74,17 +75,13 @@ impl NoisePipelines {
             texture_type(float, true),
         ];
         let noise_layout = bind_group_layout(device, "noise_field", &noise_types);
-        let noise_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("noise_field.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(NOISE_FIELD_WGSL.into()),
-        });
+        let noise_mod = LazyShader::new(device, "noise_field.wgsl", NOISE_FIELD_WGSL);
         let noise_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("noise_field"),
             bind_group_layouts: &[Some(&noise_layout)],
             immediate_size: 0,
         });
         let noise_4x = Program::fullscreen(&noise_mod, &noise_pl, "vs_fullscreen").pipeline(
-            device,
             "noise_4x",
             "fs_noise",
             Target::msaa(COLOR_FORMAT).depth_stencil(unclipped()),
@@ -96,17 +93,13 @@ impl NoisePipelines {
             texture_type(float, false),
         ];
         let texture_layout = bind_group_layout(device, "texture_field", &texture_types);
-        let texture_mod = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("texture_field.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(TEXTURE_FIELD_WGSL.into()),
-        });
+        let texture_mod = LazyShader::new(device, "texture_field.wgsl", TEXTURE_FIELD_WGSL);
         let texture_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("texture_field"),
             bind_group_layouts: &[Some(&texture_layout)],
             immediate_size: 0,
         });
         let texture_4x = Program::fullscreen(&texture_mod, &texture_pl, "vs_fullscreen").pipeline(
-            device,
             "texture_4x",
             "fs_texture",
             Target::msaa(COLOR_FORMAT).depth_stencil(unclipped()),

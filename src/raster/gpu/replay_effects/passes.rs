@@ -7,7 +7,7 @@ use super::super::pack::{
     ByteWriter, COMPOSITE_MODE_BOOLEAN_COMBINE, COMPOSITE_MODE_SHADOW_TINT_KNOCKOUT,
     CompositeUniform, MORPH_OP_DILATE, MORPH_OP_ERODE, MorphUniform,
 };
-use super::super::pipelines::MSAA_SAMPLES;
+use super::super::pipelines::{LazyPipeline, MSAA_SAMPLES};
 use super::super::replay_state::{
     FrameArea, GpuCost, GpuReplaySession, MAX_DRAW_TEXEL_OPS, UploadKind, UploadSlice, strip_areas,
 };
@@ -384,7 +384,7 @@ impl PassGroups {
 /// [`post_pass`] that runs only in `areas` and leaves the other pixels zero.
 pub(super) fn post_pass_in(
     session: &mut GpuReplaySession<'_>,
-    (pipeline, label): (&wgpu::RenderPipeline, &'static str),
+    (pipeline, label): (&LazyPipeline, &'static str),
     format: PoolTextureFormat,
     size: [u32; 2],
     areas: &[FrameArea],
@@ -464,7 +464,7 @@ pub(super) fn composite_groups(
 /// Runs one 1x `composite.wgsl` entry point over `size` pixels.
 pub(super) fn composite_pass(
     session: &mut GpuReplaySession<'_>,
-    pass: (&wgpu::RenderPipeline, &'static str),
+    pass: (&LazyPipeline, &'static str),
     format: PoolTextureFormat,
     size: [u32; 2],
     uniform: CompositeUniform,
@@ -477,7 +477,7 @@ pub(super) fn composite_pass(
 /// [`composite_pass`] that runs only in `areas` and leaves the other pixels zero.
 fn composite_pass_in(
     session: &mut GpuReplaySession<'_>,
-    pass: (&wgpu::RenderPipeline, &'static str),
+    pass: (&LazyPipeline, &'static str),
     format: PoolTextureFormat,
     size: [u32; 2],
     areas: &[FrameArea],

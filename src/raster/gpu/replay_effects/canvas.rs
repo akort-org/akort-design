@@ -8,7 +8,8 @@ use super::super::device::PooledTexture;
 use super::super::flatten::FlattenedPath;
 use super::super::pack::COMPOSITE_MODE_BG_BLUR_LERP;
 use super::super::pipelines::{
-    COLOR_FORMAT, Program, Target, bind_group_layout, texture_type, uniform_type,
+    COLOR_FORMAT, LazyPipeline, LazyShader, Program, Target, bind_group_layout, texture_type,
+    uniform_type,
 };
 use super::super::replay::{path_data, replay_commands};
 use super::super::replay_draw::DrawState;
@@ -33,7 +34,7 @@ const UNIFORM_BYTES: usize = 32;
 #[derive(Debug)]
 pub struct CanvasPipelines {
     layout: wgpu::BindGroupLayout,
-    over: wgpu::RenderPipeline,
+    over: LazyPipeline,
 }
 
 impl CanvasPipelines {
@@ -41,10 +42,7 @@ impl CanvasPipelines {
         let msaa = texture_type(wgpu::TextureSampleType::Float { filterable: false }, true);
         let types = [uniform_type(UNIFORM_BYTES, false), msaa, msaa];
         let layout = bind_group_layout(device, "canvas", &types);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("canvas.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(CANVAS_WGSL.into()),
-        });
+        let module = LazyShader::new(device, "canvas.wgsl", CANVAS_WGSL);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("canvas"),
             bind_group_layouts: &[Some(&layout)],
@@ -52,7 +50,7 @@ impl CanvasPipelines {
         });
         let program = Program::fullscreen(&module, &pipeline_layout, "vs_fullscreen");
         let target = Target::msaa(COLOR_FORMAT);
-        let over = program.pipeline(device, "canvas_over_4x", "fs_canvas_over", target);
+        let over = program.pipeline("canvas_over_4x", "fs_canvas_over", target);
         Self { layout, over }
     }
 }

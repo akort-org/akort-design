@@ -6,8 +6,8 @@ use super::super::device::PooledTexture;
 use super::super::flatten::FlattenedPath;
 use super::super::pack::ByteWriter;
 use super::super::pipelines::{
-    COLOR_FORMAT, ClipPair, Program, Target, bind_group_layout, covering_stencil, depth_stencil,
-    storage_type, texture_type, uniform_type,
+    COLOR_FORMAT, ClipPair, LazyPipeline, LazyShader, Program, Target, bind_group_layout,
+    covering_stencil, depth_stencil, storage_type, texture_type, uniform_type,
 };
 use super::super::replay::path_data;
 use super::super::replay_draw::{DrawState, boolean_over_frame, source_canvas_bounds};
@@ -48,18 +48,18 @@ pub(super) const SHOW_LOADS: u64 = 7;
 #[derive(Debug)]
 pub struct GlassPipelines {
     blur_layout: wgpu::BindGroupLayout,
-    sample: wgpu::RenderPipeline,
-    across: wgpu::RenderPipeline,
-    down: wgpu::RenderPipeline,
-    box_across: wgpu::RenderPipeline,
-    box_down: wgpu::RenderPipeline,
+    sample: LazyPipeline,
+    across: LazyPipeline,
+    down: LazyPipeline,
+    box_across: LazyPipeline,
+    box_down: LazyPipeline,
     pub(super) turned_layout: wgpu::BindGroupLayout,
-    pub(super) turned: wgpu::RenderPipeline,
+    pub(super) turned: LazyPipeline,
     show_layout: wgpu::BindGroupLayout,
     /// Inside the stencil.
-    show: ClipPair<wgpu::RenderPipeline>,
+    show: ClipPair<LazyPipeline>,
     /// Over a whole frame without clips.
-    show_layer: wgpu::RenderPipeline,
+    show_layer: LazyPipeline,
 }
 
 impl GlassPipelines {
@@ -81,10 +81,7 @@ impl GlassPipelines {
             texture_type(float, true),
             texture_type(wgpu::TextureSampleType::Uint, false),
         ];
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("glass.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(GLASS_WGSL.into()),
-        });
+        let module = LazyShader::new(device, "glass.wgsl", GLASS_WGSL);
         let pipeline_layout = |label, layout: &wgpu::BindGroupLayout| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
@@ -95,14 +92,13 @@ impl GlassPipelines {
         let blur_layout = bind_group_layout(device, "glass_blur", &blur_types);
         let layout = pipeline_layout("glass_blur", &blur_layout);
         let program = Program::fullscreen(&module, &layout, "vs_fullscreen");
-        let cells =
-            |label, entry| program.pipeline(device, label, entry, Target::msaa(COLOR_FORMAT));
+        let cells = |label, entry| program.pipeline(label, entry, Target::msaa(COLOR_FORMAT));
         let show_layout = bind_group_layout(device, "glass", &show_types);
         let layout = pipeline_layout("glass", &show_layout);
         let program = Program::fullscreen(&module, &layout, "vs_fullscreen");
         let show = ClipPair::new(|depth_compare| {
             let target = Target::msaa(COLOR_FORMAT).depth_stencil(covering_stencil(depth_compare));
-            program.pipeline(device, "glass_4x", "fs_glass", target)
+            program.pipeline("glass_4x", "fs_glass", target)
         });
         let unclipped = depth_stencil(
             wgpu::CompareFunction::Always,
@@ -110,7 +106,7 @@ impl GlassPipelines {
             wgpu::StencilState::default(),
         );
         let target = Target::msaa(COLOR_FORMAT).depth_stencil(unclipped);
-        let show_layer = program.pipeline(device, "blurred_layer_4x", "fs_layer", target);
+        let show_layer = program.pipeline("blurred_layer_4x", "fs_layer", target);
         let turned_types = [
             uniform_type(TURNED_UNIFORM_BYTES, false),
             storage_type(TURNED_COORD_BYTES),
@@ -118,19 +114,12 @@ impl GlassPipelines {
             storage_type(TURNED_TAP_BYTES),
             texture_type(float, true),
         ];
-        let turned_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("turned_glass.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(TURNED_GLASS_WGSL.into()),
-        });
+        let turned_module = LazyShader::new(device, "turned_glass.wgsl", TURNED_GLASS_WGSL);
         let turned_layout = bind_group_layout(device, "turned_glass", &turned_types);
         let layout = pipeline_layout("turned_glass", &turned_layout);
         let turned_program = Program::fullscreen(&turned_module, &layout, "vs_fullscreen");
-        let turned = turned_program.pipeline(
-            device,
-            "glass_turned_4x",
-            "fs_turned",
-            Target::msaa(COLOR_FORMAT),
-        );
+        let turned =
+            turned_program.pipeline("glass_turned_4x", "fs_turned", Target::msaa(COLOR_FORMAT));
         Self {
             show_layer,
             sample: cells("glass_sample_4x", "fs_sample"),
@@ -491,7 +480,7 @@ fn run_canvas_passes(
     axes: &[CanvasAxis; 2],
     canvas: &Canvas,
     corner: [i32; 2],
-    pipelines: &[&wgpu::RenderPipeline],
+    pipelines: &[&LazyPipeline],
 ) -> DesignResult<PooledTexture> {
     let [across, down] = axes;
     let samples = [0, 1].map(|axis: usize| {
@@ -593,7 +582,7 @@ impl CellPasses<'_> {
         session: &mut GpuReplaySession<'_>,
         lattice: Lattice,
         mut source: PooledTexture,
-        pipelines: &[&wgpu::RenderPipeline],
+        pipelines: &[&LazyPipeline],
     ) -> DesignResult<PooledTexture> {
         let tent = lattice.tent();
         // The middle cell first, then a tap for each two cells beside it.
@@ -622,7 +611,7 @@ impl CellPasses<'_> {
             .beyond
             .map_or_else(|| pipes.dummies.dummy_msaa_4x_rgba.clone(), view_of);
         for pipeline in pipelines {
-            let is_sampling = std::ptr::eq(*pipeline, &pipes.glass.sample);
+            let is_sampling = pipeline.is(&pipes.glass.sample);
             let loads = if is_sampling {
                 1
             } else {
@@ -653,9 +642,7 @@ impl CellPasses<'_> {
             let ops_per_row = covers_cost(1, loads, [size[0], 1]).texels;
             let label = if is_sampling {
                 "blur-sample"
-            } else if std::ptr::eq(*pipeline, &pipes.glass.across)
-                || std::ptr::eq(*pipeline, &pipes.glass.box_across)
-            {
+            } else if pipeline.is(&pipes.glass.across) || pipeline.is(&pipes.glass.box_across) {
                 "blur-h"
             } else {
                 "blur-v"

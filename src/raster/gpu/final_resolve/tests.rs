@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use super::super::pipelines::depth_stencil;
+use super::super::pipelines::{LazyShader, depth_stencil};
 use super::super::readback::{ensure_healthy, readback_texture_rgba_blocking};
 use super::super::replay_state::FrameArea;
 use super::super::replay_state_tests::{BLACK, MIB, Rig};
@@ -132,10 +132,7 @@ fn resolved(rig: &mut Rig, samples: &Samples, size: [u32; 2], rounding: FigmaRou
         layout,
         texture.size(),
     );
-    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: None,
-        source: wgpu::ShaderSource::Wgsl(WRITE_SAMPLES.into()),
-    });
+    let module = LazyShader::new(device, "write_samples.wgsl", WRITE_SAMPLES);
     let float = wgpu::TextureSampleType::Float { filterable: false };
     let layout = bind_group_layout(device, "samples", &[texture_type(float, false)]);
     let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -150,7 +147,7 @@ fn resolved(rig: &mut Rig, samples: &Samples, size: [u32; 2], rounding: FigmaRou
         wgpu::StencilState::default(),
     );
     let target = Target::msaa(COLOR_FORMAT).depth_stencil(state);
-    let pipeline = program.pipeline(device, "samples", "fs_write", target);
+    let pipeline = program.pipeline("samples", "fs_write", target);
     let view = texture.create_view(&Default::default());
     let inputs = device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: None,

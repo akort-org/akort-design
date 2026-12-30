@@ -1,7 +1,9 @@
 //! The rules in exact.wgsl against the Rust functions they stand for, on the adapter `VK_ICD_FILENAMES` selects.
 
 use super::super::super::final_resolve::tests::adapter;
-use super::super::super::pipelines::{Program, Target, bind_group_layout, texture_type};
+use super::super::super::pipelines::{
+    LazyShader, Program, Target, bind_group_layout, texture_type,
+};
 use super::*;
 use crate::raster::exact::gradient::turn_of;
 use crate::raster::exact::{SAMPLE_OFFSETS_SIXTEENTHS, over, store};
@@ -55,7 +57,7 @@ pub(super) fn drawn<const N: usize>(
     ctx: &GpuContext,
     source: &str,
     inputs: &[u32],
-    entries: [&str; N],
+    entries: [&'static str; N],
 ) -> [Vec<u8>; N] {
     let device = &ctx.device;
     let texture = |format, usage| {
@@ -75,7 +77,7 @@ pub(super) fn drawn<const N: usize>(
             texture_binding_view_dimension: None,
         })
     };
-    let (module, messages) = compile(ctx, "exact.wgsl", source);
+    let (_, messages) = compile(ctx, "exact.wgsl", source);
     assert!(messages.is_empty(), "{messages:#?}");
     let bits = texture(
         TextureFormat::Rgba32Uint,
@@ -101,14 +103,18 @@ pub(super) fn drawn<const N: usize>(
         bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
-    let program = Program::fullscreen(&module, &layout, "vs_fullscreen");
+    let program = Program::fullscreen(
+        &LazyShader::new(device, "exact.wgsl", source.to_owned()),
+        &layout,
+        "vs_fullscreen",
+    );
     entries.map(|entry| {
         let target = texture(
             COLOR_FORMAT,
             wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
         );
         checked(ctx, entry, || {
-            let pipeline = program.pipeline(device, entry, entry, Target::single(COLOR_FORMAT));
+            let pipeline = program.pipeline(entry, entry, Target::single(COLOR_FORMAT));
             let mut encoder = device.create_command_encoder(&Default::default());
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {

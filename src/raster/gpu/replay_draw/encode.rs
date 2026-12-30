@@ -13,7 +13,9 @@ use crate::raster::gpu::device::{PoolTextureFormat, PooledTexture, TextureKey};
 use crate::raster::gpu::flatten::{FlattenedPath, RG16_FLOAT_CHUNK_TRIANGLES, WindingRoute};
 use crate::raster::gpu::images::GpuImage;
 use crate::raster::gpu::pack::{PAINT_KIND_SOLID, PaintUniform, PosVertex};
-use crate::raster::gpu::pipelines::{GpuPipelines, MSAA_SAMPLES, paint_uniform_binding};
+use crate::raster::gpu::pipelines::{
+    GpuPipelines, LazyPipeline, MSAA_SAMPLES, paint_uniform_binding,
+};
 use crate::raster::gpu::replay_effects::Region;
 use crate::raster::gpu::replay_state::{FrameArea, GpuReplaySession, UploadSlice};
 
@@ -284,12 +286,7 @@ impl<'f> Fan<'f> {
         )
     }
 
-    fn draw(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        pipelines: [&wgpu::RenderPipeline; 2],
-        part: Part,
-    ) {
+    fn draw(&self, pass: &mut wgpu::RenderPass<'_>, pipelines: [&LazyPipeline; 2], part: Part) {
         pass.set_bind_group(0, &self.group, &[self.offset]);
         draw_mesh(pass, &self.mesh, pipelines, part);
     }
@@ -410,7 +407,7 @@ fn chunks(all: Range<u32>, chunk: usize) -> impl Iterator<Item = Range<u32>> {
 pub(super) fn draw_mesh(
     pass: &mut wgpu::RenderPass<'_>,
     mesh: &Mesh,
-    [fan, row]: [&wgpu::RenderPipeline; 2],
+    [fan, row]: [&LazyPipeline; 2],
     (vertices, rows): Part,
 ) {
     if let Some(slice) = mesh.fan.as_ref().filter(|_| !vertices.is_empty()) {

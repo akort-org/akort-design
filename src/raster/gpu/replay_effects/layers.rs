@@ -5,8 +5,8 @@ use wgpu::BindingResource::TextureView as View;
 use super::super::device::{PoolTextureFormat, PooledTexture, TextureKey};
 use super::super::pack::blend_mode_id;
 use super::super::pipelines::{
-    COLOR_FORMAT, COVERAGE_FORMAT, ClipPair, MSAA_SAMPLES, Program, Target, bind_group_layout,
-    depth_stencil, texture_type, uniform_type,
+    COLOR_FORMAT, COVERAGE_FORMAT, ClipPair, LazyPipeline, LazyShader, MSAA_SAMPLES, Program,
+    Target, bind_group_layout, depth_stencil, texture_type, uniform_type,
 };
 use super::super::replay_state::{FrameArea, GpuReplaySession, MAX_DRAW_TEXEL_OPS, strip_areas};
 use super::super::shaders::LAYER_WGSL;
@@ -25,12 +25,12 @@ const FLAG_HALF_FLOAT: u32 = 8;
 #[derive(Debug)]
 pub struct LayerPipelines {
     layout: wgpu::BindGroupLayout,
-    seed: ClipPair<wgpu::RenderPipeline>,
-    blend: ClipPair<wgpu::RenderPipeline>,
-    fade: ClipPair<wgpu::RenderPipeline>,
-    over_glass: ClipPair<wgpu::RenderPipeline>,
-    masked: ClipPair<wgpu::RenderPipeline>,
-    mask: wgpu::RenderPipeline,
+    seed: ClipPair<LazyPipeline>,
+    blend: ClipPair<LazyPipeline>,
+    fade: ClipPair<LazyPipeline>,
+    over_glass: ClipPair<LazyPipeline>,
+    masked: ClipPair<LazyPipeline>,
+    mask: LazyPipeline,
 }
 
 impl LayerPipelines {
@@ -40,10 +40,7 @@ impl LayerPipelines {
         let uniform = uniform_type(UNIFORM_BYTES, false);
         let types = [uniform, samples, samples, samples];
         let layout = bind_group_layout(device, "layer", &types);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("layer.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(LAYER_WGSL.into()),
-        });
+        let module = LazyShader::new(device, "layer.wgsl", LAYER_WGSL);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("layer"),
             bind_group_layouts: &[Some(&layout)],
@@ -54,7 +51,7 @@ impl LayerPipelines {
             ClipPair::new(|depth_compare| {
                 let state = depth_stencil(depth_compare, false, wgpu::StencilState::default());
                 let target = Target::msaa(COLOR_FORMAT).depth_stencil(state);
-                program.pipeline(device, entry, entry, target)
+                program.pipeline(entry, entry, target)
             })
         };
         let [seed, blend, fade, over_glass, masked] = [
@@ -66,7 +63,7 @@ impl LayerPipelines {
         ]
         .map(cover);
         let target = Target::msaa(COVERAGE_FORMAT);
-        let mask = program.pipeline(device, "fs_layer_mask", "fs_layer_mask", target);
+        let mask = program.pipeline("fs_layer_mask", "fs_layer_mask", target);
         Self {
             layout,
             seed,

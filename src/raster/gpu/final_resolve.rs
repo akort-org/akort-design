@@ -2,7 +2,8 @@
 
 use super::device::{PoolTextureFormat, PooledTexture};
 use super::pipelines::{
-    COLOR_FORMAT, Program, Target, bind_group_layout, texture_type, uniform_type,
+    COLOR_FORMAT, LazyPipeline, LazyShader, Program, Target, bind_group_layout, texture_type,
+    uniform_type,
 };
 use super::replay_state::{
     FrameArea, GpuReplaySession, MAX_DRAW_TEXEL_OPS, TargetFrame, internal, strip_areas,
@@ -21,8 +22,8 @@ type TableBuffer = Result<wgpu::Buffer, wgpu::MapRangeError>;
 #[derive(Debug)]
 pub struct FinalResolvePipelines {
     layout: wgpu::BindGroupLayout,
-    from_2x: wgpu::RenderPipeline,
-    from_1x: wgpu::RenderPipeline,
+    from_2x: LazyPipeline,
+    from_1x: LazyPipeline,
     export_table: TableBuffer,
     plugin_table: TableBuffer,
 }
@@ -32,18 +33,14 @@ impl FinalResolvePipelines {
         let table = uniform_type(TABLE_BYTES, false);
         let root = texture_type(wgpu::TextureSampleType::Float { filterable: false }, true);
         let layout = bind_group_layout(device, "final_resolve", &[table, root]);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("resolve.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(RESOLVE_WGSL.into()),
-        });
+        let module = LazyShader::new(device, "resolve.wgsl", RESOLVE_WGSL);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("final_resolve"),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
         let program = Program::fullscreen(&module, &pipeline_layout, "vs_fullscreen");
-        let pipeline =
-            |label, entry| program.pipeline(device, label, entry, Target::single(COLOR_FORMAT));
+        let pipeline = |label, entry| program.pipeline(label, entry, Target::single(COLOR_FORMAT));
         Self {
             from_2x: pipeline("final_resolve_2x", "fs_final_2x"),
             from_1x: pipeline("final_resolve_1x", "fs_final_1x"),

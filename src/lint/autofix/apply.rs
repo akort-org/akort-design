@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use crate::ir::{
     AkDesignDocument, BindingField, FixReplacement, LintFixOp, LintFixPlan, NodeId, NodeRecord,
-    PaintKind, ParsedModule, ProjectSourceIndex, normalize_f32,
+    PaintKind, ParsedModule, ProjectSourceIndex, normalize_f32, split_scoped_id,
 };
 use crate::lint::rules::StyleFix;
 
@@ -232,19 +232,26 @@ pub fn apply_fix_plan_to_modules(
 ) -> usize {
     let mut applied = 0usize;
     for op in &plan.ops {
+        let scope = split_scoped_id(op.node_id.as_str());
         let indexed_file = source_index
             .and_then(|idx| idx.node_to_file.get(&op.node_id))
-            .map(|span| span.file.as_str());
-        let has_indexed = indexed_file.is_some_and(|file| {
-            modules
-                .get(file)
-                .is_some_and(|m| m.document.nodes.contains_key(&op.node_id))
+            .map(|span| span.file.as_str())
+            .or_else(|| scope.as_ref().map(|(_, file)| file.as_str()));
+        // The plan names nodes of the linked document, a module knows them by their local ids.
+        let id_there = indexed_file.and_then(|file| {
+            let nodes = &modules.get(file)?.document.nodes;
+            let local = scope.as_ref().map(|(local, _)| NodeId::new(local.as_ref()));
+            let names = [Some(op.node_id.clone()), local];
+            names
+                .into_iter()
+                .flatten()
+                .find(|id| nodes.contains_key(id))
         });
 
-        let node_opt = if has_indexed && let Some(file) = indexed_file {
+        let node_opt = if let (Some(id), Some(file)) = (&id_there, indexed_file) {
             modules
                 .get_mut(file)
-                .and_then(|m| m.document.nodes.get_mut(&op.node_id))
+                .and_then(|m| m.document.nodes.get_mut(id))
         } else {
             modules
                 .values_mut()

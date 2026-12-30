@@ -331,6 +331,7 @@ fn commit_imported_fig(
         &eff_budget,
     )?;
     report.diagnostics = diagnostics;
+    report.diagnostics.extend(budgeted.diagnostics);
     report.diagnostics.extend(gitignore_diagnostic);
     report.diagnostics.extend(peeked.raised_limits.clone());
     let unread = unreadable_texts(&budgeted.plan, &peeked.effective_limits);

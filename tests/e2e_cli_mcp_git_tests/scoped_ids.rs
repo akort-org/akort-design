@@ -573,3 +573,46 @@ fn scoped_ids_mcp_tools_accept_addresses_and_reject_ambiguous_id() {
     }
     c.finish_ok();
 }
+
+#[test]
+fn scoped_ids_lint_fix_changes_every_file_that_shares_the_id() {
+    let dir = TempDir::new().expect("tempdir");
+    write_file(dir.path(), "akdesign.toml", MANIFEST.as_bytes());
+    for name in ["a", "b"] {
+        let text = format!(
+            "artboard \"{name}\" id=\"art-{name}\" w=300 h=220 layout=column {{\n  frame \"Header\" id=\"header\" w=200 h=60 layout=row gap=7 p=7\n}}\n"
+        );
+        write_file(dir.path(), &format!("screens/{name}.akd"), text.as_bytes());
+    }
+    akort_ok(dir.path(), &["lint", "akdesign.toml", "--fix"]);
+    for (rel, bytes) in collect_files(dir.path(), "screens", Some("akd")) {
+        let text = String::from_utf8(bytes).expect("utf-8 akd");
+        assert!(text.contains("gap=8 p=8"), "not fixed in {rel}:\n{text}");
+        assert!(
+            text.contains("id=\"header\""),
+            "id changed in {rel}:\n{text}"
+        );
+    }
+}
+
+#[test]
+fn scoped_ids_import_into_one_file_is_valid_and_names_each_new_id() {
+    let (dir, one) = (seed_project(), TempDir::new().expect("tempdir"));
+    let fig = dir.path().join("out.fig");
+    build_fig(dir.path(), &fig);
+    let out = run_akort_ok(&[
+        "import",
+        utf8(&fig),
+        "-o",
+        utf8(&one.path().join("one.akd")),
+    ]);
+    let said = format!("{}\n{}", out.stdout, out.stderr);
+    assert!(said.contains("ScopedIdDisambiguated"), "{said}");
+    let files = collect_files(one.path(), "", Some("akd"));
+    assert_eq!(files.len(), 1, "{:?}", files.keys());
+    for (rel, bytes) in files {
+        let text = String::from_utf8(bytes).expect("utf-8 akd");
+        assert!(!text.contains('@'), "{text}");
+        akort_ok(one.path(), &["check", &rel]);
+    }
+}

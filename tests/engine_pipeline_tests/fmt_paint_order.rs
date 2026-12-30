@@ -27,7 +27,10 @@ fn painted(root: &Path, file: &str) -> Vec<String> {
         order.push(shown[&id].source_node_id.to_string());
         open.extend(shown[&id].children.iter().rev().cloned());
     }
-    assert!(order.iter().any(|id| id == "i"), "{order:?}");
+    assert!(
+        order.iter().any(|id| id == "i" || id.starts_with("i@")),
+        "{order:?}"
+    );
     order
 }
 
@@ -87,4 +90,34 @@ fn fmt_keeps_children_that_no_slot_takes_where_they_are_drawn() {
     let red = LOOSE.replace("body", "q");
     check_beside(other, nested, &format!("{FREE}\n{red}"));
     check_beside(other, nested, &format!("{red}\n{FREE}"));
+}
+
+/// Two screens that use the same ids, so the linked document has other names for them.
+#[test]
+fn fmt_keeps_the_drawing_order_of_ids_that_two_files_share() {
+    let plain = "component \"C\" id=\"c\" w=30 h=30 { slot \"body\" }";
+    // As above, `q` belongs to the nested instance.
+    let nested = "component \"N\" id=\"n\" w=9 h=9 { slot \"q\" }\ncomponent \"C\" id=\"c\" w=30 h=30 {\n  instance \"J\" id=\"j\" component=\"n\" { rect \"Q\" id=\"qq\" slot=\"q\" w=1 h=1 }\n}";
+    let red = LOOSE.replace("body", "q");
+    for (library, body) in [
+        (plain, format!("{LOOSE}\n{FREE}\n{BLOCK}")),
+        (plain, format!("{BLOCK}\n{FREE}\n{LOOSE}")),
+        (nested, format!("{FREE}\n{red}")),
+        (nested, format!("{red}\n{FREE}")),
+    ] {
+        let dir = TempDir::new().unwrap();
+        let write = |rel: &str, text: &str| write_workspace_file(dir.path(), rel, text.as_bytes());
+        write("akdesign.toml", "name = \"Shared\"\n");
+        write("components/c.akd", &format!("{library}\n"));
+        for name in ["a", "b"] {
+            let text = format!(
+                "use \"components/c.akd\" as lib\nartboard \"{name}\" id=\"board-{name}\" w=30 h=30 {{\n  instance \"I\" id=\"i\" component=\"lib.c\" {{\n{body}\n  }}\n}}\n"
+            );
+            write(&format!("screens/{name}.akd"), &text);
+        }
+        let before = painted(dir.path(), "akdesign.toml");
+        let engine = DesignEngine::new(dir.path()).unwrap();
+        engine.fmt("akdesign.toml", false, true).unwrap();
+        assert_eq!(painted(dir.path(), "akdesign.toml"), before, "{body}");
+    }
 }

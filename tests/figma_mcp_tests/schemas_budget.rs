@@ -27,6 +27,7 @@ fn token_budgets_enforced_on_real_serialized_schemas() {
             "get_screenshot",
             "get_code_connect_map",
             "verify_design",
+            "get_authoring_docs",
         ]
     );
     assert_eq!(tools_list.tools.len(), TOOL_REGISTRY.len());

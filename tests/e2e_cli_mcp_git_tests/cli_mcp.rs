@@ -131,6 +131,7 @@ fn e2e_mcp_stdio_full_lifecycle_errors_and_screenshot_wire_cap() {
             "get_screenshot",
             "get_code_connect_map",
             "verify_design",
+            "get_authoring_docs",
         ]
     );
     assert!(estimate_tokens(&list["result"]) <= STANDALONE_TOKEN_BUDGET);

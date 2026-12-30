@@ -3,9 +3,9 @@ use std::collections::BTreeMap;
 use crate::ir::{BlurLook, PropertyValue, VerifyDesignParams};
 
 use super::{
-    GROUPED_TOOL_NAME, GetCodeConnectMapArgs, GetDesignContextArgs, GetMetadataArgs,
-    GetScreenshotArgs, GetVariableDefsArgs, ParamSpec, ParamType, ParsedToolCall, ToolArgError,
-    ToolId, ToolSpec, VERIFY_MODE_NAMES, VerifyDesignArgs, VerifyMode, find_tool,
+    GROUPED_TOOL_NAME, GetAuthoringDocsArgs, GetCodeConnectMapArgs, GetDesignContextArgs,
+    GetMetadataArgs, GetScreenshotArgs, GetVariableDefsArgs, ParamSpec, ParamType, ParsedToolCall,
+    ToolArgError, ToolId, ToolSpec, VERIFY_MODE_NAMES, VerifyDesignArgs, VerifyMode, find_tool,
     parse_theme_overlay, parse_viewport_size,
 };
 
@@ -34,6 +34,7 @@ pub fn parse_tool_call(
         ToolId::GetScreenshot => parse_get_screenshot(map),
         ToolId::GetCodeConnectMap => parse_get_code_connect_map(map),
         ToolId::VerifyDesign => parse_verify_design(spec, map),
+        ToolId::GetAuthoringDocs => Ok(parse_get_authoring_docs(map)),
     }
 }
 
@@ -44,7 +45,7 @@ pub fn parse_grouped_call(
         Some(PropertyValue::Object(obj)) => obj,
         None | Some(PropertyValue::Null) => {
             return Err(ToolArgError::InvalidParams(format!(
-                "missing required parameters `action` and `file` for `{GROUPED_TOOL_NAME}`"
+                "missing required parameter `action` for `{GROUPED_TOOL_NAME}`"
             )));
         }
         Some(_) => {
@@ -79,13 +80,15 @@ pub fn parse_grouped_call(
 
     let spec = find_tool(action).ok_or_else(|| ToolArgError::UnknownTool(action.to_owned()))?;
 
+    let takes_file = spec.params.iter().any(|param| param.name == "file");
     let file = match map.get("file") {
+        None | Some(PropertyValue::Null) if !takes_file => None,
         None | Some(PropertyValue::Null) => {
             return Err(ToolArgError::InvalidParams(format!(
                 "missing required parameter `file` for `{GROUPED_TOOL_NAME}`"
             )));
         }
-        Some(PropertyValue::String(s)) if !s.trim().is_empty() => s.clone(),
+        Some(PropertyValue::String(s)) if !s.trim().is_empty() => Some(s.clone()),
         Some(_) => {
             return Err(ToolArgError::InvalidParams(format!(
                 "parameter `file` for `{GROUPED_TOOL_NAME}` must be a non-empty string"
@@ -103,17 +106,15 @@ pub fn parse_grouped_call(
         }
     };
 
-    if let Some(existing_file) = merged.get("file") {
-        match existing_file.as_str() {
-            Some(existing) if existing == file => {}
-            _ => {
+    if let Some(file) = file {
+        match merged.get("file") {
+            Some(existing) if existing.as_str() != Some(&file) => {
                 return Err(ToolArgError::InvalidParams(format!(
                     "`args.file` conflicts with top-level `file` for `{GROUPED_TOOL_NAME}`"
                 )));
             }
-        }
-    } else {
-        merged.insert("file".to_owned(), PropertyValue::String(file));
+            _ => merged.insert("file".to_owned(), PropertyValue::String(file)),
+        };
     }
 
     let merged_val = PropertyValue::Object(merged);
@@ -386,23 +387,26 @@ fn parse_look(map: &BTreeMap<String, PropertyValue>) -> Result<BlurLook, ToolArg
     Ok(look)
 }
 
+fn optional_strings(map: &BTreeMap<String, PropertyValue>, key: &str) -> Option<Vec<String>> {
+    let items = map.get(key).and_then(PropertyValue::as_array)?;
+    let texts = items.iter().filter_map(PropertyValue::as_str);
+    Some(texts.map(str::to_owned).collect())
+}
+
 fn parse_get_code_connect_map(
     map: &BTreeMap<String, PropertyValue>,
 ) -> Result<ParsedToolCall, ToolArgError> {
-    let node_ids = map
-        .get("nodeIds")
-        .and_then(PropertyValue::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .filter_map(PropertyValue::as_str)
-                .map(str::to_owned)
-                .collect()
-        });
     Ok(ParsedToolCall::GetCodeConnectMap(GetCodeConnectMapArgs {
         file: required_string(map, "file")?,
-        node_ids,
+        node_ids: optional_strings(map, "nodeIds"),
     }))
+}
+
+fn parse_get_authoring_docs(map: &BTreeMap<String, PropertyValue>) -> ParsedToolCall {
+    ParsedToolCall::GetAuthoringDocs(GetAuthoringDocsArgs {
+        topics: optional_strings(map, "topics").unwrap_or_default(),
+        query: optional_string(map, "query"),
+    })
 }
 
 fn parse_verify_design(

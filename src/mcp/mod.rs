@@ -20,10 +20,10 @@ pub use dispatch::{
     dispatch_tool_call, serve_stdio,
 };
 pub use schemas::{
-    GROUPED_TOKEN_BUDGET, GROUPED_TOOL_NAME, GetCodeConnectMapArgs, GetDesignContextArgs,
-    GetMetadataArgs, GetScreenshotArgs, GetVariableDefsArgs, ParamSpec, ParamType, ParsedToolCall,
-    STANDALONE_TOKEN_BUDGET, TOOL_REGISTRY, ToolArgError, ToolId, ToolSpec, VARIABLE_FORMATS,
-    VERIFY_MODE_NAMES, VerifyDesignArgs, VerifyMode, estimate_tokens, find_tool, grouped_schema,
-    parse_grouped_call, parse_theme_overlay, parse_tool_call, parse_viewport_size, tool_schema,
-    tools_list_payload,
+    GROUPED_TOKEN_BUDGET, GROUPED_TOOL_NAME, GetAuthoringDocsArgs, GetCodeConnectMapArgs,
+    GetDesignContextArgs, GetMetadataArgs, GetScreenshotArgs, GetVariableDefsArgs, ParamSpec,
+    ParamType, ParsedToolCall, STANDALONE_TOKEN_BUDGET, TOOL_REGISTRY, ToolArgError, ToolId,
+    ToolSpec, VARIABLE_FORMATS, VERIFY_MODE_NAMES, VerifyDesignArgs, VerifyMode, estimate_tokens,
+    find_tool, grouped_schema, parse_grouped_call, parse_theme_overlay, parse_tool_call,
+    parse_viewport_size, tool_schema, tools_list_payload,
 };

@@ -3,13 +3,13 @@ mod types;
 
 pub use parse::{parse_grouped_call, parse_tool_call};
 pub use types::{
-    GetCodeConnectMapArgs, GetDesignContextArgs, GetMetadataArgs, GetScreenshotArgs,
-    GetVariableDefsArgs, ParamSpec, ParamType, ParsedToolCall, ToolArgError, ToolId, ToolSpec,
-    VerifyDesignArgs, VerifyMode, VerifyModeSpec, grouped_schema, parse_theme_overlay,
-    parse_viewport_size, tool_schema, tools_list_payload,
+    GetAuthoringDocsArgs, GetCodeConnectMapArgs, GetDesignContextArgs, GetMetadataArgs,
+    GetScreenshotArgs, GetVariableDefsArgs, ParamSpec, ParamType, ParsedToolCall, ToolArgError,
+    ToolId, ToolSpec, VerifyDesignArgs, VerifyMode, VerifyModeSpec, grouped_schema,
+    parse_theme_overlay, parse_viewport_size, tool_schema, tools_list_payload,
 };
 
-pub const STANDALONE_TOKEN_BUDGET: usize = 900;
+pub const STANDALONE_TOKEN_BUDGET: usize = 964;
 pub const GROUPED_TOKEN_BUDGET: usize = 160;
 pub const GROUPED_TOOL_NAME: &str = "akort.design";
 
@@ -275,6 +275,21 @@ const VERIFY_DESIGN_PARAMS: &[ParamSpec] = &[
     },
 ];
 
+const GET_AUTHORING_DOCS_PARAMS: &[ParamSpec] = &[
+    ParamSpec {
+        name: "topics",
+        param_type: ParamType::StringArray,
+        required: false,
+        description: "",
+    },
+    ParamSpec {
+        name: "query",
+        param_type: ParamType::String,
+        required: false,
+        description: "",
+    },
+];
+
 const VERIFY_MODES: &[VerifyModeSpec] = &[
     VerifyModeSpec {
         mode: "lint",
@@ -340,6 +355,13 @@ pub const TOOL_REGISTRY: &[ToolSpec] = &[
         description: "Run lint, overlaps, diff_pixels, or diff_design",
         params: VERIFY_DESIGN_PARAMS,
         verify_modes: VERIFY_MODES,
+    },
+    ToolSpec {
+        id: ToolId::GetAuthoringDocs,
+        name: "get_authoring_docs",
+        description: ".akd syntax and CLI docs; no args: index",
+        params: GET_AUTHORING_DOCS_PARAMS,
+        verify_modes: &[],
     },
 ];
 

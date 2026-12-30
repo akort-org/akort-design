@@ -359,6 +359,7 @@ pub mod traits;
 
 pub mod assets;
 pub mod codegen;
+pub mod docs_embed;
 pub mod edit;
 pub mod engine;
 pub mod inspector_bridge;

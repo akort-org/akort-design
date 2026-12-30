@@ -210,7 +210,7 @@ fn a_page_background_that_is_unknown_or_no_colour_is_an_error() {
             "T.pad{20%}",
             "`$T.pad/20%` must resolve to Color, got Float",
         ),
-        ("T.ink{20}", "malformed alpha"),
+        ("T.ink{20}", "unknown variable `T.ink{20}`"),
     ] {
         let error = view(&with_page_token(token), None).expect_err(token);
         let error = error.to_string();

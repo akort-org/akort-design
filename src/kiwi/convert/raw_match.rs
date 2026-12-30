@@ -5,7 +5,7 @@ use crate::ir::{
     AkDesignDocument, BlendMode, CompactWireStore, DocumentColorProfile, Effect, EffectKind,
     ImageScaleMode, LayoutGuide, NodeId, NodeKind, NodeRecord, OverrideValue, PageMeta, Paint,
     PaintKind, PreservedFigData, SharedStyle, SharedStyleKind, TextData, TextStyle,
-    VariableCollection, VariableDef, VariableType, WireGuid,
+    VariableCollection, VariableDef, VariableType, WireGuid, token_name_from_fig,
 };
 use crate::kiwi::schema_table::{
     KiwiFieldType, KiwiSchema, KiwiValue, encode_message, property_to_kiwi_for_type,
@@ -528,7 +528,7 @@ pub(super) fn variable_matches_raw_nc(
         .field("name")
         .and_then(KiwiValue::as_str)
         .unwrap_or("variable");
-    let name = if matches_wire_name(&var_def.name, raw_nc, raw_name) {
+    let name = if matches_wire_name(&var_def.name, raw_nc, &token_name_from_fig(raw_name)) {
         var_def.name.clone()
     } else {
         raw_name.to_owned()

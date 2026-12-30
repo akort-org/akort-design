@@ -6,7 +6,7 @@ use crate::error::DesignResult;
 use crate::ir::{
     BlendMode, ColorRgba, DecodedGlass, Effect, EffectKind, EffectWord, GlassEffect, NoiseEffect,
     NoiseEffectKind, Paint, PreservedFigData, ProgressiveBlur, TextureEffect, UnknownEffectRaw,
-    WireGuid,
+    WireGuid, token_name_from_fig,
 };
 use crate::kiwi::schema_table::{
     KiwiSchema, KiwiValue, decode_binary_schema, encode_message, kiwi_to_property,
@@ -561,6 +561,7 @@ impl<'a> RawStylePaintDecoder<'a> {
             .field("name")
             .and_then(KiwiValue::as_str)
             .unwrap_or("variable");
+        let var_name = token_name_from_fig(var_name);
         Some(format!("{col_name}/{var_name}"))
     }
 

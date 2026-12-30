@@ -96,7 +96,7 @@ impl<'a> Parser<'a> {
                     Some("expected color, float, space, radius, size, number, string, or bool"),
                 )
             })?;
-            let var_name = self.expect_ident_or_string("token name")?;
+            let var_name = self.expect_token_name()?;
 
             let mut values_by_mode = BTreeMap::new();
             let mut default_range = None;
@@ -235,7 +235,7 @@ impl<'a> Parser<'a> {
         let mut entries: Vec<ThemeOverrideEntry> = Vec::new();
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
             if self.is_ident_or_string_attr_start() {
-                let name = self.expect_ident_or_string("token name")?;
+                let name = self.expect_token_name()?;
                 self.expect_token(TokenKind::Eq, "`=`")?;
                 let value_tok = self.peek().clone();
                 let val_start = value_tok.start_byte;
@@ -274,7 +274,7 @@ impl<'a> Parser<'a> {
                         None,
                     )
                 })?;
-                let name = self.expect_ident_or_string("token name")?;
+                let name = self.expect_token_name()?;
                 self.expect_token(TokenKind::Eq, "`=`")?;
                 let value_tok = self.peek().clone();
                 let val_start = value_tok.start_byte;

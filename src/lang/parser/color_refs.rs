@@ -1,7 +1,7 @@
 //! References to colour tokens, plain or with an alpha, in the form that the document stores.
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{VariableValue, authored_ref, encode_ref, split_ref};
+use crate::ir::{VariableValue, authored_ref, encode_ref, is_reserved_name, split_ref};
 use crate::lang::lexer::{Token, TokenKind};
 
 use super::Parser;
@@ -56,6 +56,21 @@ impl Parser<'_> {
             Some(reference) => Ok(reference),
             None => self.expect_color_ref_string(label),
         }
+    }
+
+    /// The name of a token that is declared or overridden; its end must not read as an alpha.
+    pub(super) fn expect_token_name(&mut self) -> DesignResult<String> {
+        let tok = self.peek().clone();
+        let name = self.expect_ident_or_string("token name")?;
+        if is_reserved_name(&name) {
+            let hint = format!("choose another ending, such as `{}_`", name.trim_end());
+            return Err(self.error_at(
+                &tok,
+                format!("token name `{name}` has a reserved ending: `{{N%}}` marks the alpha of a reference"),
+                Some(&hint),
+            ));
+        }
+        Ok(name)
     }
 
     /// Refuses a malformed alpha, and any alpha where no colour is wanted.

@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use akort_design::ir::{
     AkDesignDocument, BlendMode, ColorRgba, Effect, EffectKind, InstanceOverride, ModuleKind,
     NodeId, NodeKind, OverrideValue, PageMeta, Paint, PaintKind, ParsedModule, SharedStyle,
-    SharedStyleKind, TextData, TextRun, TextStyle, UseDecl, VariableDef, VariableType,
+    SharedStyleKind, Stroke, TextData, TextRun, TextStyle, UseDecl, VariableDef, VariableType,
     VariableValue,
 };
 use akort_design::linker::{MANIFEST_FILE, link_project, load_project_graph};
@@ -222,7 +222,8 @@ fn bad_references_are_reported_as_they_are_written() {
             "$t.space.md{20%}",
             "`$t.space.md/20%` in `pages/main.akdesign` is Float",
         ),
-        ("$t.ink{x%}", "malformed alpha"),
+        ("$t.ink{x%}", "unresolved token `$t.ink{x%}`"),
+        ("$t.ink{20%}{10%}", "malformed alpha"),
     ] {
         for place in ["fill", "shadow", "page"] {
             let mut page = page_module();
@@ -263,6 +264,133 @@ fn bad_references_are_reported_as_they_are_written() {
     pad.values_by_mode = BTreeMap::from([("light".to_owned(), value)]);
     let error = link(&tokens, &page_module()).unwrap_err();
     assert!(error.contains("`$primary/50%` has an alpha"), "{error}");
+}
+
+fn stroke(paint: Paint) -> Stroke {
+    Stroke {
+        paint,
+        ..Stroke::default()
+    }
+}
+
+/// `(own tokens and opacities, bindings, linked tokens and opacities, linked bindings)`
+type FoldCase = (
+    &'static [(&'static str, f32)],
+    &'static [(&'static str, &'static str)],
+    &'static [(&'static str, f32)],
+    &'static [&'static str],
+);
+
+#[test]
+fn an_opacity_is_folded_once_into_the_reference_that_colours_the_paint() {
+    // `LIST` is `fills` or `strokes`, `ONE` is `fill` or `stroke`; an empty token is a plain colour.
+    let cases: [FoldCase; 10] = [
+        (
+            &[("", 0.5)],
+            &[("ONE", "ink{20%}")],
+            &[("", 1.0)],
+            &["ink{10%}"],
+        ),
+        (
+            &[("", 0.5)],
+            &[("LIST[0].color", "ink{20%}")],
+            &[("", 1.0)],
+            &["ink{10%}"],
+        ),
+        // An attribute such as `fill=$ink/20%` stores the reference twice.
+        (
+            &[("ink{20%}", 0.5)],
+            &[("ONE", "ink{20%}")],
+            &[("ink{10%}", 1.0)],
+            &["ink{10%}"],
+        ),
+        (
+            &[("ink{20%}", 0.5)],
+            &[("LIST[0].color", "ink{20%}"), ("ONE", "ink{20%}")],
+            &[("ink{10%}", 1.0)],
+            &["ink{10%}", "ink{10%}"],
+        ),
+        // The binding under the key of the paint wins over the paint, and the paint over the short one.
+        (
+            &[("primary{40%}", 0.5)],
+            &[("LIST[0].color", "ink{20%}")],
+            &[("primary{40%}", 1.0)],
+            &["ink{10%}"],
+        ),
+        (
+            &[("primary{40%}", 0.5)],
+            &[("ONE", "ink{20%}")],
+            &[("primary{20%}", 1.0)],
+            &["ink{20%}"],
+        ),
+        // A plain token replaces the opacity, which the renderer reports.
+        (&[("", 0.5)], &[("ONE", "ink")], &[("", 0.5)], &["ink"]),
+        (
+            &[("primary", 0.5)],
+            &[("ONE", "ink{20%}")],
+            &[("primary", 0.5)],
+            &["ink{20%}"],
+        ),
+        (
+            &[("", 1.0)],
+            &[("ONE", "ink{20%}")],
+            &[("", 1.0)],
+            &["ink{20%}"],
+        ),
+        // Each paint takes its own opacity.
+        (
+            &[("", 0.5), ("", 0.25)],
+            &[("LIST[1].color", "ink{20%}"), ("ONE", "ink{20%}")],
+            &[("", 1.0), ("", 1.0)],
+            &["ink{5%}", "ink{10%}"],
+        ),
+    ];
+    for (paints, bindings, linked, linked_bindings) in cases {
+        for (list, one) in [("fills", "fill"), ("strokes", "stroke")] {
+            let mut page = page_module();
+            let node = page.document.nodes.get_mut(&NodeId::new("n")).unwrap();
+            let paints = paints.iter().map(|(token, opacity)| match *token {
+                "" => Paint {
+                    opacity: *opacity,
+                    ..solid_paint(ColorRgba::default(), None)
+                },
+                token => paint(&format!("$t.{token}"), *opacity),
+            });
+            if list == "fills" {
+                node.fills = paints.collect();
+            } else {
+                node.strokes = paints.map(stroke).collect();
+            }
+            let key = |raw: &str| raw.replace("LIST", list).replace("ONE", one);
+            let fields = &mut node.variable_bindings.fields;
+            for (raw, token) in bindings {
+                fields.insert(key(raw), format!("$t.{token}"));
+            }
+            let doc = link(&make_tokens_module(), &page).expect("link");
+            let node = &doc.nodes[&NodeId::new("n")];
+            let found: Vec<(String, f32)> = node
+                .fills
+                .iter()
+                .chain(node.strokes.iter().map(|own| &own.paint))
+                .map(|own| match &own.kind {
+                    PaintKind::Solid { token_ref, .. } => {
+                        (token_ref.clone().unwrap_or_default(), own.opacity)
+                    }
+                    other => panic!("{other:?}"),
+                })
+                .collect();
+            let full = |token: &str| match token {
+                "" => String::new(),
+                token => format!("brand.{token}"),
+            };
+            let expected: Vec<_> = linked.iter().map(|(own, by)| (full(own), *by)).collect();
+            assert_eq!(found, expected, "{list} {bindings:?}");
+            for ((raw, _), token) in bindings.iter().zip(linked_bindings) {
+                let held = &node.variable_bindings.fields[&key(raw)];
+                assert_eq!(*held, full(token), "{list} {raw}");
+            }
+        }
+    }
 }
 
 #[test]

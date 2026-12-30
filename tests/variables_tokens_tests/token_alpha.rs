@@ -363,7 +363,8 @@ fn unknown_and_non_colour_tokens_are_errors_in_authored_form() {
             "Base.pad{20%}",
             "token `$Base.pad/20%` must resolve to Color, got Float",
         ),
-        ("Base.ink{20}", "malformed alpha"),
+        ("Base.ink{20}", "unknown variable `Base.ink{20}`"),
+        ("Base.ink{20%}{10%}", "malformed alpha"),
     ] {
         for place in ["fill", "stop", "text", "shadow", "bind"] {
             let mut doc = tokens();
@@ -439,7 +440,7 @@ fn an_override_value_may_be_an_alias_with_an_alpha() {
     let error = overriding(&doc, "Theme.soft", "$Base.nope/20%").unwrap_err();
     assert!(error.contains("unknown variable"), "{error}");
     let error = overriding(&doc, "Theme.soft", "$Base.ink{20%}").unwrap_err();
-    assert!(error.contains("braces"), "{error}");
+    assert!(error.contains("cannot end in `{N%}`"), "{error}");
 }
 
 #[test]

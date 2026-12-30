@@ -1,3 +1,4 @@
+mod page_tokens;
 mod plan;
 mod rewrite;
 mod route;
@@ -22,6 +23,7 @@ use crate::split_io::split_import::{
 use crate::split_io::{TOKENS_MODULE, disambiguate_filename};
 use crate::traits::DesignFormatter;
 
+use self::page_tokens::PageTokens;
 use self::plan::{SyncBackPlanState, build_sync_back_edit_plan};
 use self::rewrite::wire_sync_uses;
 use self::route::{SyncRouter, build_project_index, collect_used_stems, new_empty_module};
@@ -58,6 +60,7 @@ fn carry_local_semantics(name: &str, incoming: &mut VariableCollection, project:
     }
 }
 
+/// Like [`sync_back_with_budget`], which also reports the diagnostics that this plan lacks.
 pub fn sync_back(
     edited_doc: &AkDesignDocument,
     project: &SplitProject,
@@ -160,6 +163,8 @@ pub fn sync_back_with_budget(
     let mut root_child_to_page_module: BTreeMap<NodeId, String> = BTreeMap::new();
     let mut claimed_page_modules: BTreeSet<String> = BTreeSet::new();
     let mut new_page_paths: Vec<String> = Vec::with_capacity(edited_doc.pages.len());
+    let page_tokens = PageTokens::new(edited_doc, project);
+    let mut diagnostics = Vec::new();
 
     for (idx, page) in edited_doc.pages.iter().enumerate() {
         let target_path = if let Some(path) = index.page_id_to_module.get(&page.id) {
@@ -202,7 +207,14 @@ pub fn sync_back_with_budget(
                 .or_insert_with(|| target_path.clone());
         }
         if let Some(page_mod) = updated_modules.get_mut(&target_path) {
-            page_mod.document.pages.push(page.clone());
+            let old_pages = project.modules.get(&target_path);
+            let old_pages = old_pages.map_or(&[][..], |own| &own.document.pages);
+            let authored = old_pages
+                .iter()
+                .find(|own| own.id == page.id)
+                .or_else(|| old_pages.iter().find(|own| own.name == page.name));
+            let page = page_tokens.restore(page, authored, &mut diagnostics);
+            page_mod.document.pages.push(page);
         }
     }
 
@@ -495,6 +507,7 @@ pub fn sync_back_with_budget(
             deleted_paths: &deleted_paths,
             new_page_paths,
             child_order: child_order_around(edited_doc, &promoted_section_components),
+            diagnostics,
         },
         limits,
         budget,

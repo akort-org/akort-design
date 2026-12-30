@@ -3,8 +3,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{
-    AkDesignDocument, AssetStore, EditPlan, FilePrecondition, ModuleKind, NodeId, ParseMode,
-    ParsedModule, PlannedFileDelete, PlannedFileWrite, SplitProject, UseDecl, VariableCollection,
+    AkDesignDocument, AssetStore, CapabilityDiagnostic, EditPlan, FilePrecondition, ModuleKind,
+    NodeId, ParseMode, ParsedModule, PlannedFileDelete, PlannedFileWrite, SplitProject, UseDecl,
+    VariableCollection,
 };
 use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
 use crate::linker::strip_collection_prefix;
@@ -25,6 +26,7 @@ pub(super) struct SyncBackPlanState<'a> {
     pub deleted_paths: &'a BTreeSet<String>,
     pub new_page_paths: Vec<String>,
     pub child_order: BTreeMap<String, Vec<String>>,
+    pub diagnostics: Vec<CapabilityDiagnostic>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -44,6 +46,7 @@ pub(super) fn build_sync_back_edit_plan(
         deleted_paths,
         mut new_page_paths,
         child_order,
+        diagnostics,
     } = state;
 
     let mut deletes = Vec::with_capacity(deleted_paths.len());
@@ -222,6 +225,7 @@ pub(super) fn build_sync_back_edit_plan(
             deletes,
         },
         guard,
+        diagnostics,
     })
 }
 

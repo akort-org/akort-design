@@ -5,7 +5,7 @@ use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, AssetStore, ImportDiagnostics, PreservedFigData, SharedStyle,
     SharedStyleKind, TextStyle, VariableCollection, VariableDef, VariableMode, VariableType,
-    WireGuid, WireNodeSlice,
+    WireGuid, WireNodeSlice, token_name_from_fig,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::wire::reserve_additional;
@@ -43,6 +43,10 @@ const VALUE_UNSUPPORTED: Removal = (
 const VALUE_MISSING: Removal = (
     "VariableValueMissing",
     "a variable has no value for the default mode of its collection and was left out",
+);
+const NAME_RESERVED: (&str, &str) = (
+    "VariableNameReserved",
+    "the name of a variable ends like the alpha of a reference, so the source calls it by that name with a `_` at the end; an export takes the `_` away",
 );
 const ALIAS_MISSING: Removal = (
     "VariableAliasMissing",
@@ -411,11 +415,18 @@ impl ImportResources {
                 Ok(values) => (values, None),
                 Err(removal) => (ModeValues::default(), Some(removal)),
             };
+            let raw = raw_name(&nc, "variable");
+            let name = token_name_from_fig(&raw).into_owned();
+            if removed.is_none() && name != raw {
+                let (code, message) = NAME_RESERVED;
+                self.diagnostics
+                    .record(code, message, Some(&guid.to_string()));
+            }
             let entry = VariableEntry {
                 guid,
                 slice,
                 set,
-                name: raw_name(&nc, "variable"),
+                name,
                 rank: name_rank(&nc, slice.record_order),
                 values,
                 removed,

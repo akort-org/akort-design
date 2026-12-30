@@ -5,7 +5,7 @@ use crate::ir::{
     AkDesignDocument, BindingField, BindingKeyTarget, DiagnosticList, NodeId, NodeRecord,
     OPACITY_PERCENT_KEY, PreservedFigData, SharedStyleKind, TEXT_LEVEL, TextCase, TextDecoration,
     TextStyle, Transform2D, VariableMode, VariableType, VariableValue, WireGuid, binding_key,
-    effective_binding, expand_shorthand_fields,
+    effective_binding, expand_shorthand_fields, token_name_for_fig,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::stream::WireStoreReader;
@@ -642,7 +642,7 @@ pub(super) fn emit_internal_canvas_resources(
                 cg,
                 vidx,
                 "VARIABLE",
-                wire_name(&var_def.name, vg).to_owned(),
+                token_name_for_fig(wire_name(&var_def.name, vg)).to_owned(),
             );
             if let Some(desc) = &var_def.description {
                 v_nc.insert("description".to_owned(), KiwiValue::String(desc.clone()));

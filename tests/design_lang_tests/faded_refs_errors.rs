@@ -77,9 +77,7 @@ fn a_quoted_alpha_follows_the_same_rule() {
         assert!(error.message.contains("`$g/50%`"), "{}", error.message);
     }
     for body in [
-        r#"rect "r" id="a" { fill solid token="b{150%}" }"#,
-        r#"text "t" id="a" color-token="b{0.2}""#,
-        r#"page "P" id="p" bg-token="b{20%" {}"#,
+        r#"rect "r" id="a" { fill solid token="{20%}" }"#,
         r#"tokens "T" { color c = alias("O", "b{20%}{20%}") }"#,
     ] {
         let (_, error) = error(body);
@@ -97,5 +95,22 @@ fn a_colour_that_must_be_literal_does_not_blame_the_alpha() {
         let (_, error) = error(body);
         assert!(error.message.contains("found `$b/20%`"));
         assert!(!error.message.contains(COLORS_ONLY), "{}", error.message);
+    }
+}
+
+#[test]
+fn a_token_cannot_be_named_like_a_faded_reference() {
+    for name in ["x{20%}", "{20%}", "x{20%}{10%}", "x{12.5%} "] {
+        for body in [
+            r#"tokens "T" { color "NAME" = #fff }"#,
+            r#"tokens "T" { space "NAME" = 4 }"#,
+            r#"theme-override "T" mode=dark { "NAME" = #fff }"#,
+            r#"theme-override "T" mode=dark { color "NAME" = #fff }"#,
+        ] {
+            let (source, error) = error(&body.replace("NAME", name));
+            assert!(error.message.contains("reserved ending"), "{body}");
+            assert!(error.message.contains(name), "{}", error.message);
+            assert_eq!(&source[error.span.0..error.span.1], format!("\"{name}\""));
+        }
     }
 }

@@ -30,7 +30,7 @@ pub fn parse_token_override_value(
         }
         if !matches!(split_ref(target), Ok((_, None))) {
             return Err(DesignError::Validation(format!(
-                "invalid alias reference `{trimmed}` in token override: braces cannot stand in a name; write an alpha as in `$brand/20%`"
+                "invalid alias reference `{trimmed}` in token override: a name cannot end in `{{N%}}`; write an alpha as in `$brand/20%`"
             )));
         }
         return Ok(VariableValue::Alias {

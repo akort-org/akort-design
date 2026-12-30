@@ -20,6 +20,7 @@ mod compile;
 mod diff;
 pub mod edit;
 mod filter;
+mod format;
 mod id_report;
 pub mod inspect;
 mod list_cache_types;

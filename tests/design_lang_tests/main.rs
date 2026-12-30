@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+mod comments;
 mod documentation;
 mod formatter;
 mod guides;

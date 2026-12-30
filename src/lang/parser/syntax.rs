@@ -12,6 +12,44 @@ use crate::limits::DesignLimits;
 pub struct ModuleSyntax {
     pub nodes: BTreeMap<NodeId, NodeSyntax>,
     pub tokens: Vec<TokenSyntax>,
+    /// Every statement in source order, so a parent comes before its children.
+    pub statements: Vec<StatementSyntax>,
+}
+
+/// What a [`StatementSyntax`] declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum StatementKind {
+    Design,
+    Use,
+    Preservation,
+    /// A `tokens` block or, with a mode, a `theme-override` block.
+    Collection,
+    Token,
+    Styles,
+    Style,
+    TextStyle,
+    CodeConnect,
+    Page,
+    InternalComponents,
+    Node,
+    Slot,
+    /// A line in the body of a node, a style, an override or a `code-connect`.
+    Directive,
+}
+
+/// One statement: a declaration, a directive or a block with all that is in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatementSyntax {
+    pub kind: StatementKind,
+    /// What tells it apart in its parent: an id, a name, or a keyword with its number or key.
+    pub name: String,
+    /// The mode that a `theme-override` block sets.
+    pub mode: Option<String>,
+    /// Index into [`ModuleSyntax::statements`]; `None` at the top of the file.
+    pub parent: Option<usize>,
+    pub span: Range<usize>,
+    /// With both braces, if it holds statements of its own.
+    pub block: Option<Range<usize>>,
 }
 
 /// Source byte ranges for one node declaration and its editable parts.

@@ -10,7 +10,7 @@ use crate::lang::lexer::TokenKind;
 
 use super::Parser;
 use super::primitives::token_desc;
-use super::syntax::OverrideSyntax;
+use super::syntax::{OverrideSyntax, StatementKind};
 
 const LAYER_KEYS_HINT: &str = "supported attributes: name, locked, lock-ratio, aspect-ratio, layout-guides, export, arc, stroke-weight, pt, pr, pb, pl, gap, row-gap, w, h, font, font-style, font-weight, italic, font-size, line-height, letter-spacing, auto-resize, truncate, max-lines, align, align-v, list, link, link-to, link-new-tab";
 
@@ -91,10 +91,13 @@ impl<'a> Parser<'a> {
 
         if self.peek().kind == TokenKind::LBrace {
             let block_start = self.peek().start_byte;
+            self.open_statement_block();
             self.advance();
             self.enter_depth()?;
             let mut paints = Vec::new();
             while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
+                self.open_statement(StatementKind::Directive);
+                self.number_statement("fill", paints.len());
                 let dtok = self.peek().clone();
                 let dkw = self.expect_ident("override directive")?;
                 if dkw != "fill" {
@@ -105,9 +108,11 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 paints.push(self.parse_paint_body(None)?);
+                self.close_statement();
             }
             self.leave_depth();
             let rbrace_end = self.expect_token(TokenKind::RBrace, "`}`")?.end_byte;
+            self.close_statement_block();
             if let Some(ov_syn) = override_syntax {
                 ov_syn.target_path = target_path.clone();
                 ov_syn.key = None;
@@ -124,10 +129,13 @@ impl<'a> Parser<'a> {
         {
             self.advance();
             let block_start = self.peek().start_byte;
+            self.open_statement_block();
             self.advance();
             self.enter_depth()?;
             let mut paints = Vec::new();
             while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
+                self.open_statement(StatementKind::Directive);
+                self.number_statement("fill", paints.len());
                 let dtok = self.peek().clone();
                 let dkw = self.expect_ident("override stroke-paints directive")?;
                 if dkw != "fill" && dkw != "paint" {
@@ -140,9 +148,11 @@ impl<'a> Parser<'a> {
                     ));
                 }
                 paints.push(self.parse_paint_body(None)?);
+                self.close_statement();
             }
             self.leave_depth();
             let rbrace_end = self.expect_token(TokenKind::RBrace, "`}`")?.end_byte;
+            self.close_statement_block();
             if let Some(ov_syn) = override_syntax {
                 ov_syn.target_path = target_path.clone();
                 ov_syn.key = Some("stroke-paints".to_owned());

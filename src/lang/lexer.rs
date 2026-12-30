@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use crate::error::{DesignError, DesignResult, ParseDiagnostic};
 use crate::limits::DesignLimits;
 
@@ -40,6 +42,26 @@ pub fn lex_with_limits(
     file: Option<&str>,
     limits: &DesignLimits,
 ) -> DesignResult<Vec<Token>> {
+    lex_all(source, file, limits).map(|(tokens, _)| tokens)
+}
+
+/// Byte ranges of every comment in `source`, in source order; a line comment ends before its line break.
+///
+/// # Errors
+/// As [`lex_with_limits`].
+pub fn comment_spans(
+    source: &str,
+    file: Option<&str>,
+    limits: &DesignLimits,
+) -> DesignResult<Vec<Range<usize>>> {
+    lex_all(source, file, limits).map(|(_, comments)| comments)
+}
+
+fn lex_all(
+    source: &str,
+    file: Option<&str>,
+    limits: &DesignLimits,
+) -> DesignResult<(Vec<Token>, Vec<Range<usize>>)> {
     let limits = limits.clamped_to_hard_ceilings();
     if source.len() > limits.max_source_bytes {
         return Err(DesignError::LimitExceeded {
@@ -55,8 +77,10 @@ pub fn lex_with_limits(
         pos: 0,
         line: 1,
         col: 1,
+        comments: Vec::new(),
     };
-    lexer.tokenize()
+    let tokens = lexer.tokenize()?;
+    Ok((tokens, lexer.comments))
 }
 
 struct Lexer<'a> {
@@ -66,6 +90,7 @@ struct Lexer<'a> {
     pos: usize,
     line: u32,
     col: u32,
+    comments: Vec<Range<usize>>,
 }
 
 impl<'a> Lexer<'a> {
@@ -173,6 +198,7 @@ impl<'a> Lexer<'a> {
             if self.bytes.get(self.pos) == Some(&b'/') {
                 match self.bytes.get(self.pos + 1) {
                     Some(&b'/') => {
+                        let start_byte = self.pos;
                         self.advance_ascii();
                         self.advance_ascii();
                         while let Some(ch) = self.peek_char() {
@@ -181,6 +207,7 @@ impl<'a> Lexer<'a> {
                             }
                             self.advance_char();
                         }
+                        self.comments.push(start_byte..self.pos);
                         continue;
                     }
                     Some(&b'*') => {
@@ -210,6 +237,7 @@ impl<'a> Lexer<'a> {
                                 Some("close the comment with `*/`"),
                             ));
                         }
+                        self.comments.push(start_byte..self.pos);
                         continue;
                     }
                     _ => break,

@@ -32,6 +32,7 @@ use crate::variables::{
 };
 
 use super::filter::{collect_overlap_scope_occurrence_ids, resolve_split_project_node_id};
+use super::format::format_loaded_module;
 use super::load::{is_fig_path, parse_mode_for_validation};
 use super::{
     CheckReport, CommitReport, CompileFigOptions, CompiledFigBytes, DesignEngine, FormatReport,
@@ -468,7 +469,13 @@ impl DesignEngine {
                 if assign_ids {
                     formatter.assign_missing_ids(&mut loaded.parsed.document);
                 }
-                let formatted = formatter.format_module(&loaded.parsed)?;
+                let formatted = format_loaded_module(
+                    &fs,
+                    &loaded.parsed,
+                    &loaded.sha256,
+                    parse_mode,
+                    &peeked.effective_limits,
+                )?;
                 formatted_files.insert(rel_path, formatted);
             }
 
@@ -614,7 +621,6 @@ impl DesignEngine {
                 generate_fix_plan_with_config(&linked.document, &resolved, &report.issues, &config);
 
             let edit_plan = if write && !plan.ops.is_empty() {
-                let formatter = AkDesignFormatter::new();
                 let mut modules: BTreeMap<String, ParsedModule> = linked
                     .graph
                     .modules
@@ -632,7 +638,16 @@ impl DesignEngine {
                 if applied > 0 {
                     let mut writes = Vec::with_capacity(modules.len());
                     for (rel_path, module) in &modules {
-                        let formatted = formatter.format_module(module)?;
+                        let loaded = linked.graph.modules.get(rel_path).ok_or_else(|| {
+                            DesignError::Internal(format!("module `{rel_path}` was not loaded"))
+                        })?;
+                        let formatted = format_loaded_module(
+                            &fs,
+                            module,
+                            &loaded.sha256,
+                            ParseMode::LosslessImport,
+                            &peeked.effective_limits,
+                        )?;
                         let digest = existing_digests.get(rel_path).ok_or_else(|| {
                             DesignError::Merge(format!(
                                 "file `{rel_path}` missing verified snapshot digest"

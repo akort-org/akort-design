@@ -161,6 +161,9 @@ akort-design fmt card.akd
 | `--assign-ids` | Add missing ids. |
 
 - `fmt` puts each node header on one line, so headers you wrapped by hand are joined again.
+- Comments stay at the statement they were written at: above it, at the end of its line, or at the end of its block. If `fmt` sorts statements, the comments move with them. A comment inside a header, or at a body line that `fmt` joins into the header, goes above the node.
+- Comments above the first statement stay at the top of the file if an empty line follows them.
+- If `fmt` can't keep a comment or the design as it is, it reports the file and line and writes nothing.
 - `--json`: `{formatted_files[], commit}`, or `{checked, passed, unformatted[]}` with `--check`.
 
 ### lint

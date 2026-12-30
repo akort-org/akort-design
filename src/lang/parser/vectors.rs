@@ -43,6 +43,7 @@ impl Parser<'_> {
                 format!("vertex {vertex} is not one of the {count} vertices of this path");
             return Err(self.error_at(&tok, message, Some("the first one is 0")));
         }
+        self.number_statement("vertex", vertex);
         let mut style = VertexStyle {
             vertex: vertex as u32,
             ..VertexStyle::default()

@@ -6,10 +6,11 @@ use crate::ir::{
     OverrideValue, Paint, PaintKind, ParseMode, SizingMode, VariableMode, effective_binding,
     normalize_f32,
 };
+use crate::lang::lexer::comment_spans as comment_spans_of;
 use crate::lang::parser::syntax::parse_with_syntax;
 use crate::limits::DesignLimits;
 
-use super::comments::{comments_equal, edits_touch_comment, extract_comment_spans};
+use super::comments::{comments_equal, edits_touch_comment};
 use super::op::{
     EditOp, EditRefusal, FillValue, OverrideEdit, SourcePatch, TextChange, apply_raw_edits,
     check_override_fills, check_solid_fill_paint, compose_changes, fill_value_to_kind,
@@ -48,7 +49,7 @@ pub fn patch_source(
         parse_with_syntax(source, file, ParseMode::LosslessImport, limits)?;
     let mut text = source.to_owned();
     let mut changes: Vec<TextChange> = Vec::new();
-    let mut comment_spans = extract_comment_spans(&text, file, limits)?;
+    let mut comment_spans = comment_spans_of(&text, file, limits)?;
 
     for (op_idx, op) in ops.iter().enumerate() {
         let mut expected = module.document.clone();
@@ -108,7 +109,7 @@ pub fn patch_source(
             )));
         }
 
-        let new_comment_spans = extract_comment_spans(&new_text, file, limits)?;
+        let new_comment_spans = comment_spans_of(&new_text, file, limits)?;
         if !comments_equal(&text, &comment_spans, &new_text, &new_comment_spans) {
             return Err(DesignError::Internal(format!(
                 "source patch proof failed for op {op_idx}: comments changed or vanished"

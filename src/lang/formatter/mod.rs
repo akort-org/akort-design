@@ -1,4 +1,5 @@
 mod attrs;
+mod comments;
 mod documentation;
 mod export_presets;
 mod guides;

@@ -6,6 +6,7 @@ mod layout_text;
 mod line_height;
 mod links;
 mod nodes;
+mod outline;
 mod paints_effects;
 mod primitives;
 mod proportions;
@@ -18,7 +19,7 @@ mod vectors;
 use std::collections::{BTreeMap, BTreeSet};
 
 use self::links::LinkWords;
-use self::syntax::ModuleSyntax;
+use self::syntax::{ModuleSyntax, StatementKind};
 use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, DocumentColorProfile, INTERNAL_COMPONENTS_PAGE_ID, ModuleKind, NodeId,
@@ -116,6 +117,7 @@ pub(super) fn parse_source_inner(
         slot_fills: BTreeMap::new(),
         spans: BTreeMap::new(),
         syntax: with_syntax.then(ModuleSyntax::default),
+        open_statements: Vec::new(),
         preservation_ref: None,
         has_design_wrapper: false,
         has_theme_override: false,
@@ -153,6 +155,8 @@ pub(super) struct Parser<'a> {
     pub(super) slot_fills: BTreeMap<NodeId, Vec<SlotFill>>,
     pub(super) spans: BTreeMap<NodeId, SourceSpan>,
     pub(super) syntax: Option<ModuleSyntax>,
+    /// The statements being read, outermost first, as indexes into `syntax`.
+    pub(super) open_statements: Vec<usize>,
     pub(super) preservation_ref: Option<String>,
     pub(super) has_design_wrapper: bool,
     pub(super) has_theme_override: bool,
@@ -338,11 +342,19 @@ impl<'a> Parser<'a> {
                 let new_k = remap.get(&k).cloned().unwrap_or(k);
                 syntax.nodes.insert(new_k, v);
             }
+            for statement in &mut syntax.statements {
+                if matches!(statement.kind, StatementKind::Node | StatementKind::Page)
+                    && let Some(id) = remap.get(&NodeId::new(statement.name.as_str()))
+                {
+                    statement.name.clone_from(&id.0);
+                }
+            }
         }
     }
 
     fn parse_design_block(&mut self) -> DesignResult<()> {
-        let _kw = self.advance().clone();
+        self.open_statement(StatementKind::Design);
+        self.advance();
         self.doc.name = self.expect_string("design name")?;
         self.doc.version = 1;
 
@@ -384,11 +396,14 @@ impl<'a> Parser<'a> {
             }
         }
 
+        self.open_statement_block();
         self.expect_token(TokenKind::LBrace, "`{`")?;
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
             self.parse_top_level_item()?;
         }
         self.expect_token(TokenKind::RBrace, "`}`")?;
+        self.close_statement_block();
+        self.close_statement();
         Ok(())
     }
 
@@ -452,6 +467,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_internal_components_block(&mut self) -> DesignResult<()> {
+        self.open_statement(StatementKind::InternalComponents);
         let start_tok = self.advance().clone();
         if self.has_internal_components {
             return Err(self.error_at(
@@ -462,6 +478,7 @@ impl<'a> Parser<'a> {
         }
         self.has_internal_components = true;
 
+        self.open_statement_block();
         self.expect_token(TokenKind::LBrace, "`{`")?;
         self.enter_depth()?;
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
@@ -489,10 +506,13 @@ impl<'a> Parser<'a> {
         }
         self.leave_depth();
         self.expect_token(TokenKind::RBrace, "`}`")?;
+        self.close_statement_block();
+        self.close_statement();
         Ok(())
     }
 
     fn parse_use(&mut self) -> DesignResult<UseDecl> {
+        self.open_statement(StatementKind::Use);
         let start_tok = self.advance().clone();
         let module_path = self.expect_string("module path after `use`")?;
         let alias = if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "as") {
@@ -502,6 +522,8 @@ impl<'a> Parser<'a> {
             derive_alias_from_path(&module_path)
         };
         let end_byte = self.prev_end_byte();
+        self.name_statement(&format!("{alias} {module_path}"));
+        self.close_statement();
         Ok(UseDecl {
             module_path,
             alias,
@@ -516,8 +538,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_preservation(&mut self) -> DesignResult<()> {
+        self.open_statement(StatementKind::Preservation);
         self.advance();
         let path = self.expect_string("preservation file path")?;
+        self.close_statement();
         self.preservation_ref = Some(path);
         Ok(())
     }

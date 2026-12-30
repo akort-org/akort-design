@@ -10,10 +10,11 @@ use super::Parser;
 use super::primitives::{
     is_node_keyword, parse_blend_mode, parse_mask_kind, parse_node_keyword, token_desc,
 };
-use super::syntax::{AttrSyntax, FillSyntax, NodeSyntax, OverrideSyntax};
+use super::syntax::{AttrSyntax, FillSyntax, NodeSyntax, OverrideSyntax, StatementKind};
 
 impl<'a> Parser<'a> {
     pub(super) fn parse_page_block(&mut self) -> DesignResult<()> {
+        self.open_statement(StatementKind::Page);
         let start_tok = self.advance().clone();
         let name = self.expect_string("page name")?;
         let mut explicit_id: Option<(String, Token)> = None;
@@ -43,9 +44,11 @@ impl<'a> Parser<'a> {
         }
 
         let (page_id, _) = self.resolve_id("page", &start_tok, explicit_id, true)?;
+        self.name_statement(page_id.as_str());
         let mut root_children = Vec::new();
 
         if self.peek().kind == TokenKind::LBrace {
+            self.open_statement_block();
             self.advance();
             self.enter_depth()?;
             while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
@@ -55,7 +58,9 @@ impl<'a> Parser<'a> {
             }
             self.leave_depth();
             self.expect_token(TokenKind::RBrace, "`}`")?;
+            self.close_statement_block();
         }
+        self.close_statement();
 
         self.spans
             .insert(page_id.clone(), self.span_from(&start_tok));
@@ -76,18 +81,23 @@ impl<'a> Parser<'a> {
     ) -> DesignResult<NodeId> {
         self.enter_depth()?;
         let res = (|| {
+            self.open_statement(StatementKind::Node);
             let (mut node, start_tok, mut node_syntax) =
                 self.parse_node_header(parent, order_idx, slot_name)?;
+            self.name_statement(node.id.as_str());
 
             if self.peek().kind == TokenKind::LBrace {
                 let body_start = self.peek().start_byte;
+                self.open_statement_block();
                 self.advance();
                 self.parse_node_body(&mut node, node_syntax.as_mut())?;
                 let rbrace_end = self.expect_token(TokenKind::RBrace, "`}`")?.end_byte;
                 if let Some(ns) = &mut node_syntax {
                     ns.body = Some(body_start..rbrace_end);
                 }
+                self.close_statement_block();
             }
+            self.close_statement();
 
             self.check_list(&node, &start_tok)?;
             self.check_slice(&node, &start_tok)?;
@@ -330,10 +340,13 @@ impl<'a> Parser<'a> {
                 }
             };
             if kw == "slot" {
+                self.open_statement(StatementKind::Slot);
                 self.advance();
                 let sname = self.expect_string("slot name")?;
+                self.name_statement(&sname);
                 let mut slot_children = Vec::new();
                 if self.peek().kind == TokenKind::LBrace {
+                    self.open_statement_block();
                     self.advance();
                     while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
                         let idx = node.children.len();
@@ -343,7 +356,9 @@ impl<'a> Parser<'a> {
                         slot_children.push(child_id);
                     }
                     self.expect_token(TokenKind::RBrace, "`}`")?;
+                    self.close_statement_block();
                 }
+                self.close_statement();
                 if node.kind == NodeKind::Instance {
                     self.slot_fills
                         .entry(node_id.clone())
@@ -366,7 +381,9 @@ impl<'a> Parser<'a> {
                 let child_id = self.parse_node(Some(node_id.clone()), idx, None)?;
                 node.children.push(child_id);
             } else {
+                self.open_statement(StatementKind::Directive);
                 self.parse_node_directive(node, &kw, &dtok, node_syntax.as_deref_mut())?;
+                self.close_statement();
             }
         }
         Ok(())
@@ -382,6 +399,7 @@ impl<'a> Parser<'a> {
     ) -> DesignResult<()> {
         match kw {
             "fill" => {
+                self.number_statement(kw, node.fills.len());
                 self.advance();
                 if let Some(ns) = node_syntax {
                     let mut fill_syn = FillSyntax::default();
@@ -394,6 +412,7 @@ impl<'a> Parser<'a> {
                 }
             }
             "stroke" => {
+                self.number_statement(kw, node.strokes.len());
                 self.advance();
                 let stroke = self.parse_stroke_directive()?;
                 node.strokes.push(stroke);
@@ -404,28 +423,43 @@ impl<'a> Parser<'a> {
             }
             "shadow" | "inner-shadow" | "blur" | "backdrop-blur" | "noise" | "texture"
             | "glass" | "effect-exotic" => {
+                self.number_statement("effect", node.effects.len());
                 self.advance();
                 let eff = self.parse_effect_directive(kw, dtok)?;
                 node.effects.push(eff);
             }
             "width-point" => {
+                let points = node.stroke_look.as_ref();
+                let index = points.map_or(0, |look| look.width_points.len());
+                self.number_statement(kw, index);
                 self.advance();
                 self.parse_width_point(node)?;
             }
             "dynamic-stroke" => {
+                self.name_statement(kw);
                 self.advance();
                 self.parse_dynamic_stroke(node)?;
             }
             "stroke-seed" => {
+                self.name_statement(kw);
                 self.advance();
                 self.parse_stroke_seed(node)?;
             }
-            "layout-guide" | "ruler" => self.parse_guide_line(&mut node.guides)?,
+            "layout-guide" | "ruler" => {
+                let index = node.guides.as_ref().map_or(0, |guides| match kw {
+                    "ruler" => guides.rulers.len(),
+                    _ => guides.layout.len(),
+                });
+                self.number_statement(kw, index);
+                self.parse_guide_line(&mut node.guides)?;
+            }
             "export" => {
+                self.number_statement(kw, node.export_presets.len());
                 self.advance();
                 node.export_presets.push(self.parse_export_preset()?);
             }
             "mask" => {
+                self.name_statement(kw);
                 self.advance();
                 node.is_mask = true;
                 if let TokenKind::Ident(mk) = &self.peek().kind
@@ -441,6 +475,7 @@ impl<'a> Parser<'a> {
             "mode" => {
                 self.advance();
                 let col = self.expect_ident_or_string("mode collection name")?;
+                self.name_statement(&format!("{kw} {col}"));
                 if self.peek().kind == TokenKind::Eq {
                     self.advance();
                 }
@@ -450,6 +485,7 @@ impl<'a> Parser<'a> {
             "bind" => {
                 self.advance();
                 let field = self.expect_ident_or_string("binding field name")?;
+                self.name_statement(&format!("{kw} {field}"));
                 if self.peek().kind == TokenKind::Eq {
                     self.advance();
                 }
@@ -493,6 +529,7 @@ impl<'a> Parser<'a> {
             "style" => {
                 self.advance();
                 let style_key = self.expect_ident_or_string("style key")?;
+                self.name_statement(&format!("{kw} {style_key}"));
                 if self.peek().kind == TokenKind::Eq {
                     self.advance();
                 }
@@ -521,16 +558,19 @@ impl<'a> Parser<'a> {
             "prop" => {
                 self.advance();
                 let prop = self.parse_component_prop()?;
+                self.name_statement(&format!("{kw} {}", prop.name));
                 node.component_props.insert(prop.name.clone(), prop);
             }
             "prop-ref" => {
                 self.advance();
                 let field = self.expect_ident_or_string("component prop ref field")?;
+                self.name_statement(&format!("{kw} {field}"));
                 self.expect_token(TokenKind::Eq, "`=`")?;
                 let def_id = self.expect_string("component prop ref definition id")?;
                 node.component_prop_refs.insert(field, def_id);
             }
             "override" => {
+                self.number_statement(kw, node.instance_overrides.len());
                 self.advance();
                 if let Some(ns) = node_syntax {
                     let mut ov_syn = OverrideSyntax::default();
@@ -545,6 +585,7 @@ impl<'a> Parser<'a> {
             "span" => {
                 self.advance();
                 let text = node.text.get_or_insert_with(TextData::default);
+                self.number_statement(kw, text.runs.len());
                 self.parse_text_span(text, dtok)?;
             }
             _ => {

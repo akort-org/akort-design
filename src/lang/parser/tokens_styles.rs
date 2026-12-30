@@ -10,7 +10,7 @@ use crate::lang::lexer::TokenKind;
 
 use super::Parser;
 use super::primitives::token_desc;
-use super::syntax::TokenSyntax;
+use super::syntax::{StatementKind, TokenSyntax};
 
 struct ThemeOverrideEntry {
     var_type: Option<VariableType>,
@@ -23,8 +23,10 @@ struct ThemeOverrideEntry {
 
 impl<'a> Parser<'a> {
     pub(super) fn parse_tokens_block(&mut self) -> DesignResult<()> {
+        self.open_statement(StatementKind::Collection);
         self.advance();
         let name = self.expect_ident_or_string("token collection name")?;
+        self.name_statement(&name);
         let mut modes: Vec<VariableMode> = Vec::new();
         let mut explicit_default: Option<String> = None;
 
@@ -81,11 +83,13 @@ impl<'a> Parser<'a> {
             );
         }
 
+        self.open_statement_block();
         self.expect_token(TokenKind::LBrace, "`{`")?;
         self.enter_depth()?;
 
         let mut variables: BTreeMap<String, VariableDef> = BTreeMap::new();
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
+            self.open_statement(StatementKind::Token);
             let type_tok = self.peek().clone();
             let type_kw = self.expect_ident("token type")?;
             let (var_type, semantic) = parse_token_type(&type_kw).ok_or_else(|| {
@@ -96,6 +100,7 @@ impl<'a> Parser<'a> {
                 )
             })?;
             let var_name = self.expect_ident_or_string("token name")?;
+            self.name_statement(&var_name);
 
             let mut values_by_mode = BTreeMap::new();
             let mut default_range = None;
@@ -154,6 +159,7 @@ impl<'a> Parser<'a> {
                 }
             }
 
+            self.close_statement();
             variables.insert(
                 var_name.clone(),
                 VariableDef {
@@ -169,6 +175,8 @@ impl<'a> Parser<'a> {
 
         self.leave_depth();
         self.expect_token(TokenKind::RBrace, "`}`")?;
+        self.close_statement_block();
+        self.close_statement();
 
         let entry =
             self.doc
@@ -195,6 +203,7 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_theme_override_block(&mut self) -> DesignResult<()> {
+        self.open_statement(StatementKind::Collection);
         self.advance();
         let raw_name = self.expect_ident_or_string("theme-override target")?;
         let mut base_collection: Option<String> = None;
@@ -227,14 +236,19 @@ impl<'a> Parser<'a> {
             (None, Some(m)) => (raw_name, m),
             (None, None) => (raw_name, "override".to_owned()),
         };
+        self.name_statement(&col_name);
+        self.set_statement_mode(&mode_name);
 
+        self.open_statement_block();
         self.expect_token(TokenKind::LBrace, "`{`")?;
         self.enter_depth()?;
 
         let mut entries: Vec<ThemeOverrideEntry> = Vec::new();
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
+            self.open_statement(StatementKind::Token);
             if self.is_ident_or_string_attr_start() {
                 let name = self.expect_ident_or_string("token name")?;
+                self.name_statement(&name);
                 self.expect_token(TokenKind::Eq, "`=`")?;
                 let val_start = self.peek().start_byte;
                 let value = self.parse_untyped_variable_value(&col_name)?;
@@ -272,6 +286,7 @@ impl<'a> Parser<'a> {
                     )
                 })?;
                 let name = self.expect_ident_or_string("token name")?;
+                self.name_statement(&name);
                 self.expect_token(TokenKind::Eq, "`=`")?;
                 let val_start = self.peek().start_byte;
                 let value = self.parse_variable_value(var_type, &col_name)?;
@@ -299,10 +314,13 @@ impl<'a> Parser<'a> {
                     usage,
                 });
             }
+            self.close_statement();
         }
 
         self.leave_depth();
         self.expect_token(TokenKind::RBrace, "`}`")?;
+        self.close_statement_block();
+        self.close_statement();
 
         let col = self
             .doc
@@ -501,12 +519,18 @@ impl<'a> Parser<'a> {
     }
 
     pub(super) fn parse_styles_block(&mut self) -> DesignResult<()> {
+        self.open_statement(StatementKind::Styles);
         self.advance();
+        self.open_statement_block();
         self.expect_token(TokenKind::LBrace, "`{`")?;
         self.enter_depth()?;
 
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
             let kw_tok = self.peek().clone();
+            self.open_statement(match &kw_tok.kind {
+                TokenKind::Ident(kw) if kw == "text" => StatementKind::TextStyle,
+                _ => StatementKind::Style,
+            });
             let kw = self.expect_ident("style kind")?;
             let kind = match kw.as_str() {
                 "paint" => SharedStyleKind::Paint,
@@ -522,6 +546,7 @@ impl<'a> Parser<'a> {
                 }
             };
             let name = self.expect_ident_or_string("style name")?;
+            self.name_statement(&name);
             let mut style = SharedStyle {
                 name: name.clone(),
                 kind,
@@ -549,9 +574,12 @@ impl<'a> Parser<'a> {
                         }
                     }
                     if self.peek().kind == TokenKind::LBrace {
+                        self.open_statement_block();
                         self.advance();
                         self.enter_depth()?;
                         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
+                            self.open_statement(StatementKind::Directive);
+                            self.number_statement("fill", style.paints.len());
                             let dtok = self.peek().clone();
                             let dkw = self.expect_ident("paint directive")?;
                             if dkw != "fill" {
@@ -562,9 +590,11 @@ impl<'a> Parser<'a> {
                                 ));
                             }
                             style.paints.push(self.parse_paint_body(None)?);
+                            self.close_statement();
                         }
                         self.leave_depth();
                         self.expect_token(TokenKind::RBrace, "`}`")?;
+                        self.close_statement_block();
                     }
                 }
                 SharedStyleKind::Text => {
@@ -588,23 +618,31 @@ impl<'a> Parser<'a> {
                 SharedStyleKind::Effect => {
                     self.parse_style_documentation(&mut style)?;
                     if self.peek().kind == TokenKind::LBrace {
+                        self.open_statement_block();
                         self.advance();
                         self.enter_depth()?;
                         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
+                            self.open_statement(StatementKind::Directive);
+                            self.number_statement("effect", style.effects.len());
                             let dtok = self.peek().clone();
                             let dkw = self.expect_ident("effect directive")?;
                             let eff = self.parse_effect_directive(&dkw, &dtok)?;
                             style.effects.push(eff);
+                            self.close_statement();
                         }
                         self.leave_depth();
                         self.expect_token(TokenKind::RBrace, "`}`")?;
+                        self.close_statement_block();
                     }
                 }
                 SharedStyleKind::Grid => {
                     self.parse_style_documentation(&mut style)?;
                     if self.peek().kind == TokenKind::LBrace {
+                        self.open_statement_block();
                         self.advance();
                         while self.peek().kind != TokenKind::RBrace {
+                            self.open_statement(StatementKind::Directive);
+                            self.number_statement("layout-guide", style.guides.len());
                             let tok = self.peek().clone();
                             let word = self.expect_ident("`layout-guide`")?;
                             if word != "layout-guide" {
@@ -612,23 +650,30 @@ impl<'a> Parser<'a> {
                                 return Err(self.error_at(&tok, message, None));
                             }
                             style.guides.push(self.parse_layout_guide()?);
+                            self.close_statement();
                         }
                         self.expect_token(TokenKind::RBrace, "`}`")?;
+                        self.close_statement_block();
                     }
                 }
             }
 
+            self.close_statement();
             self.doc.styles.insert(name, style);
         }
 
         self.leave_depth();
         self.expect_token(TokenKind::RBrace, "`}`")?;
+        self.close_statement_block();
+        self.close_statement();
         Ok(())
     }
 
     pub(super) fn parse_code_connect(&mut self) -> DesignResult<()> {
+        self.open_statement(StatementKind::CodeConnect);
         let start_tok = self.advance().clone();
         let node_id = self.expect_ident_or_string("code-connect node id")?;
+        self.name_statement(&node_id);
         let mut source = String::new();
         let mut component_name = String::new();
         let mut label = CodeConnectLabel::Gpui;
@@ -671,9 +716,11 @@ impl<'a> Parser<'a> {
         }
 
         if self.peek().kind == TokenKind::LBrace {
+            self.open_statement_block();
             self.advance();
             self.enter_depth()?;
             while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
+                self.open_statement(StatementKind::Directive);
                 if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "prop") {
                     self.advance();
                 }
@@ -682,11 +729,15 @@ impl<'a> Parser<'a> {
                     self.advance();
                 }
                 let v = self.expect_ident_or_string("code-connect prop target")?;
+                self.name_statement(&format!("prop {k}"));
+                self.close_statement();
                 prop_map.insert(k, v);
             }
             self.leave_depth();
             self.expect_token(TokenKind::RBrace, "`}`")?;
+            self.close_statement_block();
         }
+        self.close_statement();
 
         if source.is_empty() {
             return Err(self.error_at(

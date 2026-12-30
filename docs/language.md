@@ -286,7 +286,7 @@ fill radial(#fde68a 0, #fde68a00 1) opacity=0.8
 - `radial` starts in the centre and ends at the middle of each side. `diamond` has the same reach.
 - `angular` (CSS `conic-gradient`) starts at 3 o'clock and runs clockwise.
 - `transform=[a, b, c, d, e, f]` maps the box, 0 to 1 on both axes, into the gradient: position = `a*x + b*y + c` for `linear`.
-- `interpolation`: `default`, `oklab`, `oklch`, `hsl`, `srgb-linear`; `hue`: `shorter`, `longer`, `increasing`, `decreasing`. Both are stored for the `.fig`; the renderer of 1.2.0 ignores them.
+- `interpolation`: `default`, `oklab`, `oklch`, `hsl`, `srgb-linear`; `hue`: `shorter`, `longer`, `increasing`, `decreasing`. Both are kept for the `.fig` but not drawn; `check` and `render` warn with `GradientInterpolationNotDrawn`.
 
 ### Image fills
 `fill image "<sha256>" scale=fill`. The asset is a file `assets/<sha256>.png`, `.jpg`, `.jpeg` or `.webp`, named by the SHA-256 of its content. Write the hash alone or the path. Any other name is an error in `check`.
@@ -541,7 +541,7 @@ text "Read the " id="note" size=16 line-height=150% fill=#111827 {
 
 ## Icons and images
 ### Icon
-`icon "check" id="ok" size=20 color=#16a34a`. The string, or `icon="check"`, is a bundled name; list them with `akort-design icons [query]`. `check` does not report an unknown name; `render` draws nothing and warns `UnknownIconName`. `color=` and `fill=` are the same here, default black.
+`icon "check" id="ok" size=20 color=#16a34a`. The string, or `icon="check"`, is a bundled name; list them with `akort-design icons [query]`. An unknown name is an error in `check`, with the closest names; `render` draws nothing and warns `UnknownIconName`. `color=` and `fill=` are the same here, default black.
 
 ### Image
 `image "<sha256>" id="photo" w=320 h=200`, or `image "Photo" id="photo" src="assets/<sha256>.png" ...` (`asset=` is the same as `src=`). The picture covers the box. The file lies in `assets/`, named by the SHA-256 of its content. For `fit`, `crop`, `tile` or filters use a `rect` with an image fill, see `akort-design docs paints`.
@@ -644,7 +644,7 @@ Scopes, which say where Figma offers the variable: `all`, `text-content`, `corne
 
 `fill`, `stroke`, `color`, `color-token`, `opacity`, `radius`, `stroke-width`, `w`, `h`, `size`, `min-w`, `max-w`, `min-h`, `max-h`, `gap`, `row-gap`, `p`, `px`, `py`, `pt`, `pr`, `pb`, `pl`, and paints and gradient stops in a body.
 
-All others take literals, among them `x`, `y`, `weight`, `line-height`, `padding`, `rotation`, colours of effects and the background of a page. An unknown token is an error. So is a token of another type where a colour is needed (`must resolve to Color`). Elsewhere, as in `w` or `gap`, a token of the wrong type has no effect and no message.
+All others take literals, among them `x`, `y`, `weight`, `line-height`, `padding`, `rotation`, colours of effects and the background of a page. An unknown token is an error. So is a token of another type where a colour is needed (`must resolve to Color`). Elsewhere, as in `w` or `gap`, a token of the wrong type, in any mode, has no effect: `check` fails with `token-type-mismatch`, `render` warns with `TokenTypeMismatch`.
 
 ### Bind other fields
 `bind <field> $token` in the body. Fields that no attribute covers need quotes if they contain brackets:
@@ -660,7 +660,7 @@ All others take literals, among them `x`, `y`, `weight`, `line-height`, `padding
 | `grid_row_gap`, `grid_column_gap` | number |
 | `font_family`, `font_style`, `line_height`, `letter_spacing`, `paragraph_spacing`, `paragraph_indent` | kept for the `.fig`, not applied by the renderer |
 
-An unknown field is kept without a message and does nothing.
+An unknown field does nothing: `check` fails with `unknown-bind-field`, `render` warns with `UnknownBindField`.
 
 ### Shared styles with @ref
 | In `styles { }` | Use on a node |
@@ -720,14 +720,14 @@ component-set "Chip" id="chip" w=200 h=32 {
 instance "chip" id="filters.active" y=100 { override "State" prop="Selected" }
 ```
 
-**Plain `check` rejects these variant names** (`must be PascalCase`) in 1.2.0, although the choice needs them. Use `check --lossless` for files with variants; `render` and `build` accept them.
+`check` accepts such names only for components directly in a set. An empty key or value, a repeated key or a stray comma is an error (`variant-name-format`). All other component names are PascalCase.
 
 Variants are the components in a set, named `Property=Value, Property=Value`. Choose one with `override "State" prop="Selected"`, the shorter `override State="Selected"`, several at once with `override variant={State: "Selected", Size: "Small"}`, or name the variant itself: `instance "chip.selected"`. Without a choice the first one is used; without a match too, with the warning `VariantFallbackToFirst`.
 
 ### Instance overrides
 `override "<target>" <change>`, one change per line, inside the `instance`.
 
-Target: the id of a layer (`"button.label"`), the id of the component for its root, or for layers of a nested instance the path `"nested-instance-id/layer-id"`. Layer names do not work. **A target that matches nothing is ignored without a message.**
+Target: the id of a layer (`"button.label"`), the id of the component for its root, or for layers of a nested instance the path `"nested-instance-id/layer-id"`. Layer names do not work. **A target that matches nothing has no effect**: `check` fails with `override-target-not-found`, `render` warns with `OverrideTargetNotFound`. A layer that exists but is not shown, in another variant or a filled slot, gives only the warning `OverrideTargetNotShown`.
 
 | Change | Effect |
 |---|---|
@@ -779,7 +779,7 @@ component "Badge" id="badge" w=80 h=24 {
 
 `prop-ref <field>="<prop>"` ties a layer to a prop. Fields: `TEXT_DATA`, `VISIBLE`, `OVERRIDDEN_SYMBOL_ID` (the component of an instance). The instance sets it with `override "@prop:label" text="Hot"`, or `visible=` or `component=`.
 
-**Prefer plain layer overrides in 1.2.0.** Overrides by prop name work with `render --direct`, but the default `render` drops them without a message. They work in both when the prop is named with a Figma id, as import does: `prop "label#1:5"`, `prop-ref TEXT_DATA="1:5"`, `override "@prop:1:5"`. A `default` changes no layer by itself.
+A name that matches no prop is an error in `check` (`override-property-missing`) and the warning `OverridePropertyMissing` in `render`. Import names props with Figma ids: `prop "label#1:5"`, `prop-ref TEXT_DATA="1:5"`, `override "@prop:1:5"`. A `default` changes no layer by itself.
 
 ### Slots
 A slot is a place in a component that an instance fills with its own layers.

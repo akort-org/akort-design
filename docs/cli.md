@@ -61,7 +61,9 @@ akort-design check card.akd
 | `--font-dir DIR` | See Fonts and emoji. |
 
 - Exit code 0 with warnings; an error, a lint error such as `wcag-contrast` included, gives 1 or 3.
-- It does not notice unknown icon names or missing fonts. `render` reports those.
+- Unknown icon names and broken path data are errors; with `--lossless` only warnings on nodes with a `.fig` id such as `1:2`.
+- Overrides, `bind` fields and tokens that have no effect are errors too; in content from a `.fig` they give one warning per kind.
+- It does not notice missing fonts. `render` reports those.
 - `--json`: `{passed, file, validation_issues[], lint: {issues[], overlaps, error_count, warning_count, info_count}}`. If the check fails, stdout is empty and the error goes to stderr.
 
 ### build
@@ -107,6 +109,8 @@ Merge a changed `.fig` into the split project it came from. Needs `akdesign.toml
 ```bash
 akort-design --root my-project sync-back updated.fig
 ```
+
+The `.fig` wins: layers it has come back, and component or screen files it does not have are deleted.
 
 No flags of its own. `--json`: the commit report of `import`.
 

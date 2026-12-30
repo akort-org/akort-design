@@ -64,7 +64,7 @@ akort-design render card.akd --node card -o card.png
 akort-design fmt card.akd                        # when done
 ```
 
-Then **look at the picture**, and read the warnings of `render`: unknown icons and missing fonts appear only there, not in `check`.
+Then **look at the picture**, and read the warnings of `render`: missing fonts appear only there, not in `check`.
 
 Mistakes made most often:
 

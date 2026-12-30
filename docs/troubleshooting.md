@@ -341,7 +341,7 @@ A command was stopped while writing. Run `akort-design --root my-project vcs rec
 
 ## Icons, fonts and emoji
 
-These are warnings: the exit code is 0, but the picture is not what you want. `check` does not show them, so read the output of `render`.
+In `render` these are warnings: the exit code is 0, but the picture is not what you want. `check` reports unknown icons as errors, but not fonts, so read the output of `render`.
 
 ### unknown icon
 
@@ -349,7 +349,7 @@ These are warnings: the exit code is 0, but the picture is not what you want. `c
 warning[UnknownIconName] (i): unknown icon `gear`. Run `akort-design icons` to list all bundled icons.
 ```
 
-Only the bundled icons can be drawn. Search for one:
+`check` fails with the same text (`unknown-icon-name`). Only the bundled icons can be drawn. Search for one:
 
 ```bash
 akort-design icons settings

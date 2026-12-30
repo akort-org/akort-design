@@ -258,7 +258,7 @@ akort-design render variants.akd --node access -o access.png
 
 - `text`, `visible`, `fill` and `component` (a swap) are the commonest overrides.
 - Reach a layer inside a nested instance with a path: `override "glyph/icon-plus.glyph" ...`.
-- `check` wants PascalCase component names. Figma's `tone=quiet` names pass only with `check --lossless`; there an instance of the set picks its variant with `override "tone" = "quiet"`.
+- `check` wants PascalCase component names, or Figma's `Tone=Quiet` names for the components of a set; with those an instance of the set picks its variant with `override "Tone" = "Quiet"`.
 
 ## Glass card
 

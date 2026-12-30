@@ -7,6 +7,7 @@ mod limits_regressions_b;
 mod limits_regressions_c;
 mod limits_regressions_d;
 mod nested_components;
+mod page_masters;
 mod scoped_ids;
 mod scoped_ids_single_file;
 #[path = "../fixtures/shadow_document.rs"]

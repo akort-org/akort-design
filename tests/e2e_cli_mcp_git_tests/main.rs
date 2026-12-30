@@ -13,6 +13,7 @@ mod icons;
 mod id_agreement;
 mod import_gitignore;
 mod inspect;
+mod page_masters;
 mod page_token_warning;
 mod png_compression;
 mod render_batch;

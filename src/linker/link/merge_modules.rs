@@ -9,10 +9,11 @@ use crate::ir::{
 };
 use crate::linker::graph::{LoadedModule, ProjectGraph, is_synthetic_default_page};
 use crate::linker::manifest::MANIFEST_FILE;
+use crate::split_io::split_import::SYMBOL_ONLY_PAGE_ALIAS_PREFIX;
 
 use super::refs::{
     resolve_color_token_ref, resolve_token_ref_parts, rewrite_effect_tokens, rewrite_guide_tokens,
-    rewrite_paint_tokens, rewrite_text_style_tokens, try_find_component_in_module,
+    rewrite_paint_tokens, rewrite_text_style_tokens,
 };
 
 pub(super) fn merge_module_collections(
@@ -274,20 +275,9 @@ pub(super) fn assemble_pages(
         }
     }
 
-    let mut page_instanced_targets: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-    for (rel_path, _) in &collected_pages {
-        if page_instanced_targets.contains_key(rel_path) {
-            continue;
-        }
-        if let Some(page_mod) = graph.modules.get(rel_path)
-            && page_mod.kind == ModuleKind::Page
-        {
-            let targets =
-                collect_page_instanced_component_modules(rel_path, page_mod, graph, alias_tables);
-            page_instanced_targets.insert(rel_path.clone(), targets);
-        }
-    }
-
+    let page_root_order = &graph.manifest.manifest.page_root_order;
+    // A sync by v1.5.0 or older could leave the list out; its aliases still tell which masters lie on the page.
+    let aliases_place_masters = page_root_order.is_empty() && graph.preservation.is_some();
     for (rel_path, page) in &mut collected_pages {
         let Some(page_mod) = graph.modules.get(rel_path) else {
             continue;
@@ -295,7 +285,7 @@ pub(super) fn assemble_pages(
         if page_mod.kind != ModuleKind::Page {
             continue;
         }
-        let instanced_targets = page_instanced_targets.get(rel_path);
+        let stated = StatedRoots::of_page(rel_path, page, page_root_order, nodes);
         for use_decl in &page_mod.parsed.uses {
             let Some(target_mod) = graph.modules.get(&use_decl.module_path) else {
                 continue;
@@ -305,54 +295,22 @@ pub(super) fn assemble_pages(
             {
                 continue;
             }
-            if target_mod.kind == ModuleKind::Component
-                && (is_symbol_only_page_alias(&use_decl.alias)
-                    || instanced_targets.is_some_and(|s| s.contains(&use_decl.module_path)))
-            {
-                continue;
-            }
             for root_id in collect_packed_module_roots(target_mod, nodes) {
-                if claimed.insert(root_id.clone()) {
+                let lies_on_page = if target_mod.kind == ModuleKind::Screen {
+                    true
+                } else if aliases_place_masters {
+                    !use_decl.alias.starts_with(SYMBOL_ONLY_PAGE_ALIAS_PREFIX)
+                } else {
+                    stated
+                        .as_ref()
+                        .is_some_and(|stated| stated.rank(&root_id).is_some())
+                };
+                if lies_on_page && claimed.insert(root_id.clone()) {
                     page.root_children.push(root_id);
                 }
             }
         }
-    }
-
-    for (rel_path, page) in &mut collected_pages {
-        let Some(page_mod) = graph.modules.get(rel_path) else {
-            continue;
-        };
-        if page_mod.kind != ModuleKind::Page {
-            continue;
-        }
-        for use_decl in &page_mod.parsed.uses {
-            if is_symbol_only_page_alias(&use_decl.alias)
-                || !packed_modules.contains(&use_decl.module_path)
-            {
-                continue;
-            }
-            let Some(target_mod) = graph.modules.get(&use_decl.module_path) else {
-                continue;
-            };
-            if target_mod.kind != ModuleKind::Component {
-                continue;
-            }
-            for root_id in collect_packed_module_roots(target_mod, nodes) {
-                if claimed.insert(root_id.clone()) {
-                    page.root_children.push(root_id);
-                }
-            }
-        }
-    }
-
-    for (rel_path, page) in &mut collected_pages {
-        reorder_page_root_children(
-            rel_path,
-            page,
-            &graph.manifest.manifest.page_root_order,
-            nodes,
-        );
+        reorder_page_root_children(page, stated.as_ref(), nodes);
     }
 
     for (rel_path, page) in &collected_pages {
@@ -418,51 +376,54 @@ fn is_parser_synthesized_order_key(key: &str) -> bool {
     key.len() == 6 && key.bytes().all(|b| b.is_ascii_digit())
 }
 
+/// The roots that `page_root_order` in the manifest lists for one page.
+struct StatedRoots<'a> {
+    ranks: BTreeMap<&'a str, usize>,
+    nodes: &'a BTreeMap<NodeId, NodeRecord>,
+}
+
+impl<'a> StatedRoots<'a> {
+    fn of_page(
+        rel_path: &str,
+        page: &PageMeta,
+        page_root_order: &'a BTreeMap<String, Vec<String>>,
+        nodes: &'a BTreeMap<NodeId, NodeRecord>,
+    ) -> Option<Self> {
+        let listed = page_root_order
+            .get(rel_path)
+            .or_else(|| page_root_order.get(page.id.as_str()))
+            .or_else(|| page_root_order.get(&page.name))?;
+        let mut ranks = BTreeMap::new();
+        for (idx, entry) in listed.iter().enumerate() {
+            ranks.entry(entry.as_str()).or_insert(idx);
+        }
+        Some(Self { ranks, nodes })
+    }
+
+    fn rank(&self, id: &NodeId) -> Option<usize> {
+        if let Some(rank) = self.ranks.get(id.as_str()) {
+            return Some(*rank);
+        }
+        if split_scoped_id(id.as_str()).is_some() {
+            return None;
+        }
+        let source_id = self.nodes.get(id)?.source_id.as_ref()?;
+        self.ranks.get(source_id.as_str()).copied()
+    }
+}
+
 fn reorder_page_root_children(
-    rel_path: &str,
     page: &mut PageMeta,
-    page_root_order: &BTreeMap<String, Vec<String>>,
+    stated: Option<&StatedRoots<'_>>,
     nodes: &BTreeMap<NodeId, NodeRecord>,
 ) {
     if page.root_children.len() <= 1 {
         return;
     }
 
-    let expected_order = page_root_order
-        .get(rel_path)
-        .or_else(|| page_root_order.get(page.id.as_str()))
-        .or_else(|| page_root_order.get(&page.name));
-
-    if let Some(expected_order) = expected_order {
-        let mut rank: BTreeMap<&str, usize> = BTreeMap::new();
-        for (idx, entry) in expected_order.iter().enumerate() {
-            rank.entry(entry.as_str()).or_insert(idx);
-        }
-        let mut indexed: Vec<(usize, usize, NodeId)> = page
-            .root_children
-            .drain(..)
-            .enumerate()
-            .map(|(orig_idx, id)| {
-                let r = rank
-                    .get(id.as_str())
-                    .copied()
-                    .or_else(|| {
-                        split_scoped_id(id.as_str())
-                            .is_none()
-                            .then(|| {
-                                nodes
-                                    .get(&id)
-                                    .and_then(|n| n.source_id.as_ref())
-                                    .and_then(|sid| rank.get(sid.as_str()).copied())
-                            })
-                            .flatten()
-                    })
-                    .unwrap_or(usize::MAX);
-                (r, orig_idx, id)
-            })
-            .collect();
-        indexed.sort_by_key(|item| (item.0, item.1));
-        page.root_children = indexed.into_iter().map(|(_, _, id)| id).collect();
+    if let Some(stated) = stated {
+        let rank = |id: &NodeId| stated.rank(id).unwrap_or(usize::MAX);
+        page.root_children.sort_by_cached_key(rank);
         return;
     }
 
@@ -484,69 +445,6 @@ fn reorder_page_root_children(
         indexed.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
         page.root_children = indexed.into_iter().map(|(_, _, id)| id).collect();
     }
-}
-
-fn is_symbol_only_page_alias(alias: &str) -> bool {
-    alias.starts_with("ref_")
-}
-
-fn collect_page_instanced_component_modules(
-    rel_path: &str,
-    page_mod: &LoadedModule,
-    graph: &ProjectGraph,
-    alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
-) -> BTreeSet<String> {
-    let mod_aliases = alias_tables.get(rel_path);
-    let used_component_paths: Vec<&str> = page_mod
-        .parsed
-        .uses
-        .iter()
-        .filter_map(|u| {
-            graph
-                .modules
-                .get(&u.module_path)
-                .filter(|m| m.kind == ModuleKind::Component)
-                .map(|_| u.module_path.as_str())
-        })
-        .collect();
-
-    let mut instanced_targets: BTreeSet<String> = BTreeSet::new();
-    for node in page_mod.parsed.document.nodes.values() {
-        if node.kind != NodeKind::Instance {
-            continue;
-        }
-        let Some(comp_id) = &node.component_id else {
-            continue;
-        };
-        let raw = comp_id.as_str();
-        if let Some((_, target_path)) = split_scoped_id(raw) {
-            if used_component_paths.contains(&target_path.as_str()) {
-                instanced_targets.insert(target_path);
-            }
-            continue;
-        }
-        if let Some((prefix, _)) = raw.split_once("::")
-            && let Some(target_path) = mod_aliases.and_then(|m| m.get(prefix))
-        {
-            instanced_targets.insert(target_path.clone());
-            continue;
-        }
-        if let Some((prefix, _)) = raw.split_once('.')
-            && let Some(target_path) = mod_aliases.and_then(|m| m.get(prefix))
-        {
-            instanced_targets.insert(target_path.clone());
-            continue;
-        }
-        for &target_path in &used_component_paths {
-            if matches!(
-                try_find_component_in_module(target_path, raw, graph),
-                Ok(Some(_))
-            ) {
-                instanced_targets.insert(target_path.to_owned());
-            }
-        }
-    }
-    instanced_targets
 }
 
 fn collect_packed_module_roots(

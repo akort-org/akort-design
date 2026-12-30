@@ -82,6 +82,8 @@ When the root contains an `akdesign.toml`, a file's directory determines what it
 | `screens/` | top-level artboards; no tokens, styles, or top-level components | `tokens/`, `components/` |
 | `pages/` | anything; a `page` also shows the artboards of the screens its file imports | all but `themes/` |
 
+A page does not draw the components that it imports, only their instances; to place a master from `components/` on the page itself, list its id with the other roots of the page under `[page_root_order]` in `akdesign.toml`, e.g. `"pages/home.akd" = ["home", "chip"]`.
+
 File and directory names use kebab-case. Without a manifest, a single file is the whole design and can import from anywhere. For a complete example, see `akort-design docs patterns`.
 
 ### akdesign.toml manifest

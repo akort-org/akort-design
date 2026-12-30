@@ -575,6 +575,9 @@ fn page_inline_instance_does_not_steal_component_ownership() {
     let manifest_toml = r#"
 name = "ownership-test"
 pages = ["pages/app.akdesign", "pages/library.akdesign"]
+
+[page_root_order]
+"pages/library.akdesign" = ["lib.btn-inst", "comp.ref-card", "comp.btn"]
 "#;
     fs.write_atomic(MANIFEST_FILE, manifest_toml.as_bytes())
         .expect("manifest");
@@ -656,7 +659,7 @@ pages = ["pages/app.akdesign", "pages/library.akdesign"]
     let single_linked = link_project(single_graph).expect("link single app page");
     assert_eq!(
         single_linked.document.pages[0].root_children,
-        vec![NodeId::new("app.btn-inst"), NodeId::new("comp.btn")]
+        vec![NodeId::new("app.btn-inst")]
     );
 
     let mut app_ref_inst = make_node("app.ref-btn-inst", NodeKind::Instance, "App Ref Button");

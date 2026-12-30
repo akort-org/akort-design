@@ -50,6 +50,8 @@ pub const RULE_NO_OVERLAPPING_SIBLINGS: &str = "no-overlapping-siblings";
 pub const RULE_NO_PARENT_OVERFLOW: &str = "no-parent-overflow";
 pub const RULE_PREFER_EXISTING_COMPONENT: &str = "prefer-existing-component";
 pub const RULE_NO_DUPLICATE_SUBTREE: &str = "no-duplicate-subtree";
+pub const RULE_REPEATED_SIBLINGS: &str = "repeated-siblings";
+pub const RULE_REPEATED_PAINT: &str = "repeated-paint";
 pub const RULE_OVERRIDE_TARGET_NOT_FOUND: &str = "override-target-not-found";
 pub const RULE_OVERRIDE_TARGET_NOT_SHOWN: &str = "override-target-not-shown";
 pub const RULE_OVERRIDE_PROPERTY_MISSING: &str = "override-property-missing";
@@ -100,6 +102,8 @@ pub const ALL_RULE_IDS: &[&str] = &[
     RULE_NO_PARENT_OVERFLOW,
     RULE_PREFER_EXISTING_COMPONENT,
     RULE_NO_DUPLICATE_SUBTREE,
+    RULE_REPEATED_SIBLINGS,
+    RULE_REPEATED_PAINT,
     RULE_OVERRIDE_TARGET_NOT_FOUND,
     RULE_OVERRIDE_TARGET_NOT_SHOWN,
     RULE_OVERRIDE_PROPERTY_MISSING,
@@ -128,6 +132,10 @@ pub enum LintPreset {
 
 /// Grid step used when neither the caller nor the manifest sets one.
 pub const DEFAULT_SPACING_GRID: f32 = 4.0;
+/// Identical siblings under one parent from which `repeated-siblings` reports them.
+pub const DEFAULT_MIN_REPEATED_SIBLINGS: usize = 6;
+/// Nodes with the same inline paint from which `repeated-paint` reports them.
+pub const DEFAULT_MIN_REPEATED_PAINTS: usize = 4;
 
 /// Configuration controlling active lint rules, thresholds, tolerances, and overlap bounds.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,6 +150,12 @@ pub struct LintConfig {
     pub max_nesting_depth: usize,
     /// Minimum node count for a subtree to trigger `no-duplicate-subtree` (default `4`).
     pub min_duplicate_nodes: usize,
+    /// Identical siblings that trigger `repeated-siblings`; `None` inherits the manifest, else `DEFAULT_MIN_REPEATED_SIBLINGS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_repeated_siblings: Option<usize>,
+    /// Nodes with the same inline paint that trigger `repeated-paint`; `None` inherits the manifest, else `DEFAULT_MIN_REPEATED_PAINTS`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_repeated_paints: Option<usize>,
     /// Maximum pairwise sibling overlap checks before truncating (default [`MAX_OVERLAP_CHECKS`]).
     pub max_overlap_checks: usize,
     /// Maximum overlap reports emitted before truncating (default [`MAX_OVERLAP_REPORTS`]).
@@ -173,6 +187,8 @@ impl Default for LintConfig {
             min_touch_target: 44.0,
             max_nesting_depth: 8,
             min_duplicate_nodes: 4,
+            min_repeated_siblings: None,
+            min_repeated_paints: None,
             max_overlap_checks: MAX_OVERLAP_CHECKS,
             max_overlap_reports: MAX_OVERLAP_REPORTS,
             spacing_grid: None,

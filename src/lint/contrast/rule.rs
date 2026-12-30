@@ -8,6 +8,7 @@ use crate::ir::{
     ProjectSourceIndex, ResolvedView, TextData, TextStyle,
 };
 use crate::layout::{materialize_node_bindings, resolve_occurrence};
+use crate::lint::LintScope;
 use crate::lint::rules::{RULE_WCAG_CONTRAST, has_uncovered_text, make_issue, run_covers_text};
 use crate::raster::display_list::record_text::ink_bounds::text_ink_bounds;
 
@@ -166,6 +167,25 @@ impl Ground {
         }
         above.get(passes).copied()
     }
+}
+
+/// The issues of every text in `scope`.
+pub(crate) fn contrast_issues(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    source_index: Option<&ProjectSourceIndex>,
+    scope: Option<&LintScope>,
+) -> Vec<LintIssue> {
+    let rule = ContrastRule::new(doc, resolved);
+    let mut issues = Vec::new();
+    for (occ_id, inst) in &resolved.instances {
+        let node = &inst.effective_node;
+        let is_covered = || scope.is_none_or(|s| s.covers(occ_id, inst.source_node_id.as_str()));
+        if node.kind == NodeKind::Text && node.visible && is_covered() {
+            rule.check(occ_id, inst, source_index, &mut issues);
+        }
+    }
+    issues
 }
 
 impl<'a> ContrastRule<'a> {

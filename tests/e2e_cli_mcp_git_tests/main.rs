@@ -4,6 +4,7 @@
 mod check_and_build;
 mod check_summary;
 mod cli_mcp;
+mod contrast_modes;
 mod font_emoji;
 mod git_recover;
 #[cfg(feature = "gpu")]

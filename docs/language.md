@@ -670,7 +670,7 @@ Scopes control where Figma offers the variable: `all`, `text-content`, `corner-r
 - `modes=[light, dark]` declares the modes. `default=light` sets the default; otherwise, it is the first mode. The value after `=` belongs to the default mode.
 - Using an undeclared mode name creates that mode, so a typo such as `drak=#000` adds a new mode instead of failing.
 - If a token has no value for a mode, the default mode's value is used, with a warning.
-- To render a specific mode, use `--mode Theme=dark`.
+- To render a specific mode, use `--mode Theme=dark`. `check` and `lint` judge the text contrast in every mode, not only the default one.
 - To fix the mode of a node and its children, use `mode="Theme:dark"` in the header or `mode Theme = dark` in the body. An unknown mode is an error.
 
 ### Use a token with $ref

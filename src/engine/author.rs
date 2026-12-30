@@ -19,8 +19,7 @@ use crate::linker::{LinkedProject, link_project_with_limits, load_project_graph_
 use crate::lint::autofix::apply_fix_plan_to_modules;
 use crate::lint::rules::detect_overlaps_scoped_with_limits;
 use crate::lint::{
-    LintConfig, LintReport, apply_fix_plan, generate_fix_plan_with_config, lint_view,
-    lint_view_scoped,
+    LintConfig, LintReport, apply_fix_plan, generate_fix_plan_with_config, lint_view_scoped,
 };
 use crate::split_io::split_import::{
     plan_single_file_import_with_budget, split_import_with_budget,
@@ -36,6 +35,7 @@ use super::filter::{
     collect_overlap_scope_occurrence_ids, lint_scope, resolve_split_project_node_id,
 };
 use super::format::{format_modules, read_unchanged};
+use super::lint_modes::LintRequest;
 use super::load::{is_fig_path, parse_mode_for_validation};
 use super::{
     CheckReport, CommitReport, CompileFigOptions, CompiledFigBytes, DesignEngine, FormatReport,
@@ -303,25 +303,7 @@ impl DesignEngine {
                 )?;
                 Ok((linked, validation, peeked.effective_limits))
             })?;
-            let resolved = self.resolve_linked_view_with_limits(
-                &linked.document,
-                None,
-                None,
-                &effective_limits,
-            )?;
-            let lint_config = LintConfig {
-                min_duplicate_nodes: linked.graph.manifest.manifest.rules.min_duplicate_nodes,
-                max_overlap_checks: effective_limits.max_overlap_checks,
-                max_overlap_reports: effective_limits.max_overlap_reports,
-                ..LintConfig::default()
-            }
-            .with_manifest(&linked.graph.manifest.manifest)?;
-            let lint = lint_view(
-                &linked.document,
-                &resolved,
-                Some(&linked.source_index),
-                &lint_config,
-            );
+            let lint = self.lint_for_check(&linked, &effective_limits)?;
             let passed = !validation.has_errors() && lint.error_count == 0;
             Ok(CheckReport {
                 validation,
@@ -376,25 +358,7 @@ impl DesignEngine {
                 )?;
                 Ok((linked, validation, peeked.effective_limits))
             })?;
-            let resolved = self.resolve_linked_view_with_limits(
-                &linked.document,
-                None,
-                None,
-                &effective_limits,
-            )?;
-            let lint_config = LintConfig {
-                min_duplicate_nodes: linked.graph.manifest.manifest.rules.min_duplicate_nodes,
-                max_overlap_checks: effective_limits.max_overlap_checks,
-                max_overlap_reports: effective_limits.max_overlap_reports,
-                ..LintConfig::default()
-            }
-            .with_manifest(&linked.graph.manifest.manifest)?;
-            let lint = lint_view(
-                &linked.document,
-                &resolved,
-                Some(&linked.source_index),
-                &lint_config,
-            );
+            let lint = self.lint_for_check(&linked, &effective_limits)?;
             if lint.error_count > 0 {
                 return Err(DesignError::Validation(lint.error_summary()));
             }
@@ -552,19 +516,22 @@ impl DesignEngine {
             )?;
             Ok((linked, eff_overlay, peeked.effective_limits))
         })?;
-        let resolved = self.resolve_linked_view_with_limits(
+        let mut resolved = self.resolve_linked_view_with_limits(
             &linked.document,
             eff_overlay.as_ref(),
             viewport,
             &effective_limits,
         )?;
         let config = config.with_manifest(&linked.graph.manifest.manifest)?;
-        Ok(lint_view(
-            &linked.document,
-            &resolved,
-            Some(&linked.source_index),
-            &config,
-        ))
+        let request = LintRequest {
+            linked: &linked,
+            overlay: eff_overlay.as_ref(),
+            viewport,
+            config: &config,
+            scope: None,
+            limits: &effective_limits,
+        };
+        self.lint_in_every_mode(&request, &mut resolved)
     }
 
     /// Plans deterministic lint autofixes for `file`, and atomically writes updated modules when `write` is `true` and fixes apply.
@@ -604,19 +571,23 @@ impl DesignEngine {
                 overlay,
                 &peeked.effective_limits,
             )?;
-            let resolved = self.resolve_linked_view_with_limits(
+            let mut resolved = self.resolve_linked_view_with_limits(
                 &linked.document,
                 eff_overlay.as_ref(),
                 viewport,
                 &peeked.effective_limits,
             )?;
             let config = config.with_manifest(&linked.graph.manifest.manifest)?;
-            let report = lint_view(
-                &linked.document,
-                &resolved,
-                Some(&linked.source_index),
-                &config,
-            );
+            let request = LintRequest {
+                linked: &linked,
+                overlay: eff_overlay.as_ref(),
+                viewport,
+                config: &config,
+                scope: None,
+                limits: &peeked.effective_limits,
+            };
+            // No fix exists for `wcag-contrast`, so nothing of another mode reaches the plan.
+            let report = self.lint_in_every_mode(&request, &mut resolved)?;
             let plan =
                 generate_fix_plan_with_config(&linked.document, &resolved, &report.issues, &config);
 

@@ -23,6 +23,7 @@ mod filter;
 mod format;
 mod id_report;
 pub mod inspect;
+mod lint_modes;
 mod list_cache_types;
 mod list_render;
 mod load;

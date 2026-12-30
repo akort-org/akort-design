@@ -1,4 +1,6 @@
+mod content;
 mod document;
+mod variant_names;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -190,6 +192,7 @@ pub fn validate_filename(rel_path: &str, kind: ModuleKind) -> DesignResult<()> {
 
 pub(super) fn validate_strict_naming_issues(doc: &AkDesignDocument) -> Vec<LintIssue> {
     let mut issues = Vec::new();
+    let variants = variant_names::variant_ids(doc);
     for (node_id, node) in &doc.nodes {
         let id_str = node_id.as_str();
         let record_id_str = node.id.as_str();
@@ -236,7 +239,9 @@ pub(super) fn validate_strict_naming_issues(doc: &AkDesignDocument) -> Vec<LintI
             }
             Some(_) => {}
         }
-        if matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet)
+        if variants.contains(node_id) && variant_names::has_pair_syntax(&node.name) {
+            issues.extend(variant_names::variant_name_issue(id_str, &node.name));
+        } else if matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet)
             && !is_valid_pascal_case(&node.name)
         {
             issues.push(LintIssue {
@@ -371,6 +376,7 @@ pub fn validate_project_strict(
     let clamped = limits.clamped_to_hard_ceilings();
     let mut issues = validate_module_filenames(module_files, mode);
     issues.extend(validate_document(doc, mode, &clamped)?);
+    issues.extend(content::content_issues(doc, mode));
     issues.extend(validate_project_assets_with_budget(
         fs,
         doc,

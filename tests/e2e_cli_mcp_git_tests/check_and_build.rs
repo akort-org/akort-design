@@ -64,3 +64,76 @@ fn check_says_how_to_check_a_file_with_the_ids_of_figma() {
     run_akort_ok(&["--root", root, "check", "d.akdesign", "--lossless"]);
     run_akort_ok(&["--root", root, "build", "d.akdesign"]);
 }
+
+#[test]
+fn check_refuses_unknown_icons_and_broken_paths_with_a_suggestion() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path().to_str().expect("UTF-8 root");
+    let source = |icon: &str, path: &str| {
+        format!(
+            "design \"d\" version=1 {{\n  page \"Home\" id=\"home\" {{\n    icon \"{icon}\" id=\"next\" size=20\n    vector \"Tick\" id=\"tick\" y=40 w=10 h=10 path=\"{path}\"\n  }}\n}}\n"
+        )
+    };
+    let check = |flags: &[&str]| run_akort(&[&["--root", root, "check", "d.akd"], flags].concat());
+
+    write_file(
+        dir.path(),
+        "d.akd",
+        source("chevron-right", "M 0 0 L 10 10").as_bytes(),
+    );
+    let good = check(&[]);
+    assert!(good.status.success(), "{}", good.stderr);
+
+    write_file(
+        dir.path(),
+        "d.akd",
+        source("chevron-rigth", "M 0 0 L 10").as_bytes(),
+    );
+    for flags in [&[][..], &["--lossless"]] {
+        let bad = check(flags);
+        assert!(
+            matches!(bad.status.code(), Some(1 | 3)),
+            "{:?}",
+            bad.status.code()
+        );
+        for text in [
+            "node `next`: unknown icon `chevron-rigth`; did you mean: `chevron-right`",
+            "node `tick` `path` 1: malformed SVG path data",
+        ] {
+            assert!(bad.stderr.contains(text), "{}", bad.stderr);
+        }
+    }
+}
+
+/// What `check` accepts as a variant name, an instance can choose.
+#[test]
+fn check_accepts_the_variant_names_that_an_instance_chooses_by() {
+    let dir = TempDir::new().expect("tempdir");
+    let root = dir.path().to_str().expect("UTF-8 root");
+    let source = r##"design "d" version=1 {
+  page "Home" id="home" {
+    component-set "Chip" id="chip" w=200 h=32 {
+      component "State=Default" id="chip.default" w=80 h=32 fill=#e5e7eb {}
+      component "State=On hover, Size=Small" id="chip.hover" x=100 w=80 h=32 fill=#2563eb {}
+    }
+    instance "chip" id="active" y=100 { override variant={State: "On hover", Size: "Small"} }
+  }
+}
+"##;
+    write_file(dir.path(), "d.akd", source.as_bytes());
+    let checked = run_akort(&["--root", root, "check", "d.akd"]);
+    assert!(checked.status.success(), "{}", checked.stderr);
+    let out = dir.path().join("d.svg");
+    let out = out.to_str().expect("UTF-8 path");
+    let render = [
+        "--root", root, "render", "d.akd", "--node", "active", "-f", "svg", "-o", out,
+    ];
+    let rendered = run_akort_ok(&render);
+    assert!(
+        !rendered.stderr.contains("VariantFallbackToFirst"),
+        "{}",
+        rendered.stderr
+    );
+    let svg = std::fs::read_to_string(out).expect("svg");
+    assert!(svg.to_lowercase().contains("#2563eb"), "{svg}");
+}

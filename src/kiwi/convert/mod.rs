@@ -67,6 +67,7 @@ pub use legacy_upgrade::{
 };
 pub(crate) use older_import::{lost_thumbnails, moved_components};
 pub(crate) use paints::RawStylePaintDecoder;
+pub(crate) use path_encode::parse_svg_path_strict;
 pub(crate) use raw_match::match_preserved_stroke_geometry_with_reader;
 pub(crate) use render_only::{RenderOnlyDocument, import_fig_for_render};
 pub(crate) use stroke_fresh::{

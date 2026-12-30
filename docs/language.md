@@ -779,7 +779,7 @@ component "Badge" id="badge" w=80 h=24 {
 
 `prop-ref <field>="<prop>"` ties a layer to a prop. Fields: `TEXT_DATA`, `VISIBLE`, `OVERRIDDEN_SYMBOL_ID` (the component of an instance). The instance sets it with `override "@prop:label" text="Hot"`, or `visible=` or `component=`.
 
-A name that matches no prop is an error in `check` (`override-property-missing`) and the warning `OverridePropertyMissing` in `render`. Import names props with Figma ids: `prop "label#1:5"`, `prop-ref TEXT_DATA="1:5"`, `override "@prop:1:5"`. A `default` changes no layer by itself.
+A name that matches no prop makes `check` fail with `override-property-missing` and `render` warn with `OverridePropertyMissing`. Import names props with Figma ids: `prop "label#1:5"`, `prop-ref TEXT_DATA="1:5"`, `override "@prop:1:5"`. A `default` changes no layer by itself.
 
 ### Slots
 A slot is a place in a component that an instance fills with its own layers.

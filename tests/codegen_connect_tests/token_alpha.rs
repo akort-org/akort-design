@@ -216,13 +216,20 @@ fn two_alphas_of_one_token_in_a_style_resolve_and_do_not_mix() {
 }
 
 #[test]
-fn a_malformed_reference_is_reported() {
-    let mut node = frame();
-    node.fills = vec![solid("t.brand{20}")];
-    let doc = document(vec![node]);
-    for framework in FRAMEWORKS {
-        let out = emitted(&doc, &view(ColorRgba::default()), framework);
-        assert!(!out.code.contains('{') || !out.code.contains("{20}"));
-        assert!(out.diagnostics[0].contains("malformed alpha"));
+fn a_reference_that_leads_nowhere_is_reported() {
+    // Two alphas are malformed; other braces belong to the name, which no variable has.
+    for (reference, reason) in [
+        ("t.brand{20%}{10%}", "malformed alpha"),
+        ("t.brand{20}", "t.brand{20}"),
+    ] {
+        let mut node = frame();
+        node.fills = vec![solid(reference)];
+        let doc = document(vec![node]);
+        for framework in FRAMEWORKS {
+            let out = emitted(&doc, &view(ColorRgba::default()), framework);
+            assert!(!out.code.contains("{20"), "{}", out.code);
+            let reported = out.diagnostics.iter().any(|line| line.contains(reason));
+            assert!(reported, "{reference}: {:?}", out.diagnostics);
+        }
     }
 }

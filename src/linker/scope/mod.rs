@@ -12,7 +12,7 @@ use crate::ir::{
 };
 use crate::linker::graph::{LoadedModule, is_synthetic_default_page};
 
-pub(crate) use localize::{localize_modules, localize_selected_modules};
+pub(crate) use localize::{doc_has_scoped_ids, localize_modules, localize_selected_modules};
 use references::{has_resolvable_address, rewrite_manifest, rewrite_module};
 
 /// Scoped copies of a project's modules and manifest with globally unique node ids.

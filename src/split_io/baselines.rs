@@ -578,6 +578,29 @@ pub(super) fn initial_baselines<'a>(
     })
 }
 
+/// Like [`initial_baselines`], remapping `source_to_wire` keys through `id_remap`.
+pub(super) fn initial_baselines_remapped(
+    preserved: &PreservedFigData,
+    doc: &AkDesignDocument,
+    id_remap: &BTreeMap<NodeId, NodeId>,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<Charged<ReconciledBaselines<'static>>> {
+    let mut meter = HeapMeter::new(budget)?;
+    meter.charge(document_digest_bytes(doc))?;
+    let digests = compute_baseline_digests(doc);
+    let mut source_to_wire: BTreeMap<NodeId, WireGuid> = BTreeMap::new();
+    for (old_id, &wg) in &preserved.source_to_wire {
+        let final_id = id_remap.get(old_id).unwrap_or(old_id);
+        meter.charge_insert(&source_to_wire, final_id.as_str().len())?;
+        source_to_wire.insert(final_id.clone(), wg);
+    }
+    Ok(meter.finish(ReconciledBaselines {
+        color_profile: synced_color_profile(preserved, doc),
+        source_to_wire: Cow::Owned(source_to_wire),
+        digests,
+    }))
+}
+
 pub(super) fn synced_color_profile(
     preserved: &PreservedFigData,
     doc: &AkDesignDocument,

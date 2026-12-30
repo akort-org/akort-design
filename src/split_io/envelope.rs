@@ -6,6 +6,7 @@ use serde::Serialize;
 use super::baselines::{
     BaselineDigests, Charged, HeapMeter, ReconciledBaselines, SourceBaselines,
     compute_charged_baseline_digests, has_any_baselines, initial_baselines,
+    initial_baselines_remapped,
 };
 use super::baselines_reconcile::{
     OldNodeIndices, build_old_node_indices, claimed_wire_guids, reconcile_preserved_baselines,
@@ -39,10 +40,41 @@ pub fn serialize_fig_envelope_sidecar(
             &SourceBaselines::from_preserved(preserved),
             &indices.value,
             &tracked.value,
+            None,
             budget,
         )?
     } else {
         initial_baselines(preserved, doc, budget)?
+    };
+    encode_fig_envelope_sidecar(preserved, &reconciled.value, budget)
+}
+
+/// Like [`serialize_fig_envelope_sidecar`], remapping `preserved` node/page keys through `id_remap` (`old -> new`) for single-file localization.
+pub(crate) fn serialize_fig_envelope_sidecar_remapped(
+    preserved: &PreservedFigData,
+    doc: &AkDesignDocument,
+    id_remap: &BTreeMap<NodeId, NodeId>,
+    budget: &RequestMemoryBudget,
+) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+    let reconciled = if has_any_baselines(preserved) {
+        let tracked = collect_tracked_wire_guids(preserved, budget)?;
+        let indices = build_old_node_indices(preserved, None, None, budget)?;
+        let reverse: BTreeMap<NodeId, NodeId> = id_remap
+            .iter()
+            .map(|(old_id, new_id)| (new_id.clone(), old_id.clone()))
+            .collect();
+        reconcile_preserved_baselines(
+            preserved,
+            doc,
+            None,
+            &SourceBaselines::from_preserved(preserved),
+            &indices.value,
+            &tracked.value,
+            Some(&reverse),
+            budget,
+        )?
+    } else {
+        initial_baselines_remapped(preserved, doc, id_remap, budget)?
     };
     encode_fig_envelope_sidecar(preserved, &reconciled.value, budget)
 }
@@ -124,6 +156,7 @@ fn reconcile_sync_back_baselines(
         &source_baselines,
         &indices.value,
         &tracked.value,
+        None,
         budget,
     )
 }

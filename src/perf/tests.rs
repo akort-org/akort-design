@@ -463,6 +463,14 @@ fn serde_round_trip_and_counters_and_gpu_passes() {
     let mut expected = report.clone();
     expected.events.clear();
     expected.threads.clear();
+    // `serde_json` f64 parsing can differ by 1 ULP on arbitrary Instant-derived timestamps.
+    assert!(
+        (decoded.gpu_passes[0].start_us - expected.gpu_passes[0].start_us).abs() < 1e-12,
+        "gpu_passes[0].start_us drifted: {} vs {}",
+        decoded.gpu_passes[0].start_us,
+        expected.gpu_passes[0].start_us
+    );
+    decoded.gpu_passes[0].start_us = expected.gpu_passes[0].start_us;
     assert_eq!(decoded, expected);
     decoded.events = report.events.clone();
     decoded.threads = report.threads.clone();

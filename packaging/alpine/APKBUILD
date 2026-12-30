@@ -1,6 +1,6 @@
 # Maintainer: Replace With Submitter <maintainer@example.com>
 pkgname=akort-design
-pkgver=1.2.0
+pkgver=1.3.0
 pkgrel=0
 pkgdesc="Pure-Rust headless UI design engine, .fig codec, linter, and MCP server"
 url="https://github.com/akort-org/akort-design"
@@ -37,5 +37,5 @@ package() {
 }
 
 sha512sums="
-00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000  akort-design-1.2.0.tar.gz
+00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000  akort-design-1.3.0.tar.gz
 "

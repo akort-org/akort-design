@@ -8,11 +8,11 @@ description: >-
   `.fig` design files, or extracting tokens or components from them.
 ---
 
-# akort-design (v1.2.0)
+# akort-design (v1.3.0)
 
 A headless design engine. `.akd` text files are the source; `.fig`, PNG and SVG are built from them.
 
-**Never read `/projects/akort-design/src/` when authoring `.akd` — use `akort-design docs <topic>` or `akort-design docs --search <term>` instead.** The documentation is built into the program and matches its version.
+**Never read `akort-design`'s Rust source tree (`src/`) when authoring `.akd` — use `akort-design docs <topic>` or `akort-design docs --search <term>` instead.** The documentation is built into the program and matches its version.
 
 ## 1. Read the docs this way
 
@@ -139,4 +139,4 @@ There is no editing tool. Change the `.akd` text, then run `check`.
 
 ## 8. Changing akort-design itself
 
-Only this work needs the source in `/projects/akort-design`. Follow the rules of that repository, and build with `forge`, not `cargo`.
+Only modifying the engine itself requires reading the Rust repository source. Follow the repository's hardening rules, and build with `forge`, not `cargo`.

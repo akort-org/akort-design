@@ -1,7 +1,7 @@
 # Maintainer: Akort <https://github.com/akort-org> (replace with submitter Name <email>)
 
 pkgname=akort-design
-pkgver=1.2.0
+pkgver=1.3.0
 pkgrel=1
 pkgdesc="Pure-Rust headless UI design engine, .fig codec, linter, and MCP server"
 arch=('x86_64' 'aarch64')

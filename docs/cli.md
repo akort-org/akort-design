@@ -16,7 +16,7 @@ They work before or after the command name.
 | `--json` | Print the result as JSON on stdout. Errors become `{"error":{"code","message"}}` on stderr. |
 | `--large-file` | Raise the limits: 100,000 nodes instead of 5,000, a project of 256 MB instead of 32 MB. |
 | `-h`, `--help`, `help [command]` | General help, or that of `build`, `render`, `inspect-at`, `diff`, `parity`, `icons`, `docs`, `vcs`. |
-| `-V`, `--version` | Print `akort-design 1.2.0`. |
+| `-V`, `--version` | Print `akort-design 1.3.0`. |
 
 - Flags with a value take `--flag value` or `--flag=value`. Short flags take only `-o value`.
 - Without `--root`, a relative path uses the current folder as the root. An absolute path uses the nearest parent folder with an `akdesign.toml`, else the folder of the file.
@@ -436,6 +436,17 @@ Inter and JetBrains Mono are built in. Other text fonts, also those installed on
 | a path | Only that font file |
 
 An emoji without a font is left out with the warning `EmojiGlyphUnavailable`. Apple Color Emoji may not be redistributed; point to your own copy.
+
+## Profiling
+
+`check`, `build`, `render` and `inspect-at` accept profiling flags with zero overhead when off.
+
+| Flag | Effect |
+| --- | --- |
+| `--profile` | Print a stage waterfall, per-op hotspots, counters and GPU pass timestamps to stderr; with `--json`, attach a typed `profile` object. |
+| `--trace-out PATH` | Write Chrome Trace / Perfetto JSON (`traceEvents`, opens in `ui.perfetto.dev`) for CPU stages and hardware GPU passes. |
+
+- Hardware GPU pass timings use `wgpu::Features::TIMESTAMP_QUERY` when the adapter supports it, and emit an explicit diagnostic when unavailable.
 
 ## Caches
 

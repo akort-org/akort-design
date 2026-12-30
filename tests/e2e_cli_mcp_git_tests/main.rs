@@ -8,6 +8,7 @@ mod font_emoji;
 mod git_recover;
 mod grouped_warnings;
 mod icons;
+mod id_agreement;
 mod import_gitignore;
 mod inspect;
 mod png_compression;

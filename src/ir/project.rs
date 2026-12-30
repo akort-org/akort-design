@@ -343,6 +343,13 @@ pub struct ParsedModule {
     pub made_ids: Vec<NodeId>,
 }
 
+impl ParsedModule {
+    /// Whether the ids of a `.fig` file are at home here; `project_preserved` says that the project has a preservation sidecar.
+    pub(crate) fn keeps_file_ids(&self, project_preserved: bool, rules: &ProjectRules) -> bool {
+        project_preserved || self.preservation_ref.is_some() || !rules.strict_ids
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ProjectProvenance {
     pub root_manifest: Option<String>,

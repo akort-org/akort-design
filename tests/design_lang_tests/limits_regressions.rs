@@ -1,7 +1,7 @@
 use std::fmt::Write as _;
 
 use akort_design::error::{DesignError, ErrorCode};
-use akort_design::ir::{ModuleKind, NodeId, ParseMode, is_valid_source_id};
+use akort_design::ir::{ModuleKind, NodeId, ParseMode, SOURCE_ID_PATTERN, is_valid_source_id};
 use akort_design::lang::{
     AkDesignFormatter, AkDesignParser, lex, lex_with_limits, parse_source_with_limits,
 };
@@ -590,4 +590,25 @@ fn ak_design_parser_trait_parse_with_limits_and_hard_ceiling_clamping() {
         (HARD_MAX_AST_DEPTH + 1) as u64,
         HARD_MAX_AST_DEPTH as u64,
     );
+}
+
+/// The text that messages state and the code that decides are one rule, for every short text of these characters.
+#[test]
+fn the_id_rule_is_the_pattern_that_messages_state() {
+    let pattern = regex::Regex::new(SOURCE_ID_PATTERN).unwrap();
+    let mut texts = vec![String::new()];
+    for from in 0.. {
+        let Some(text) = texts.get(from).cloned() else {
+            break;
+        };
+        assert_eq!(
+            is_valid_source_id(&text),
+            pattern.is_match(&text),
+            "{text:?}"
+        );
+        if text.chars().count() < 5 {
+            texts.extend("a1-.A:\u{e9}".chars().map(|next| format!("{text}{next}")));
+        }
+    }
+    assert!(is_valid_source_id("home.recent.1") && !is_valid_source_id("1.home"));
 }

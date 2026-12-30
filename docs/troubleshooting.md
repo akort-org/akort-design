@@ -89,7 +89,7 @@ parse error: 3:17: duplicate node id `a` (hint: every node and page in a module 
 parse error: 3:17: invalid SourceId `R One` (hint: expected dot-kebab-case like `header.title`)
 ```
 
-Ids must be unique within a file and lowercase, with `-` between words and `.` between levels.
+Ids must be unique within a file and lowercase, with `-` between words and `.` between levels. An id starts with a letter; a level after a `.` may start with a digit, as in `stat.1`.
 
 ```akd-fragment
 // wrong
@@ -483,6 +483,14 @@ limit exceeded for MAX_MATRIX: actual 24 > max 16
 ### warning ManifestLimitsRaised
 
 `--large-file` overrides lower limits in `akdesign.toml`. If you want the lower limits, leave the flag out.
+
+### warning IdInvalid, IdMissing
+
+```text
+warning[IdInvalid] (Home.Recent): 1 id(s) in `card.akd` are not dot-kebab-case: `Home.Recent` (line 3); `check` refuses them, so rename them to match `^[a-z][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*$`
+```
+
+`render` and `build` accept these ids, but `check` fails. There is one warning per file, with the first few places. Rename the ids, or add missing ones with `fmt --assign-ids`. Ids like `12:34` don't cause a warning in a project imported from a `.fig`; check it with `check --lossless`.
 
 ## Git drivers
 

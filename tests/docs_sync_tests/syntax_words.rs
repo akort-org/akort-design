@@ -184,3 +184,13 @@ fn every_stated_alias_is_a_word_of_the_parser() {
     let line = "| `cap` (`x-cap`) | `a` (alias `b`; CSS `c`), `d` (CSS `e`), `f` (`g`, `h`) |\n";
     assert_eq!(stated_aliases(line), ["x-cap", "b", "g", "h"]);
 }
+
+#[test]
+fn the_documentation_states_the_id_rule_of_the_parser() {
+    for file in ["language.md", "troubleshooting.md"] {
+        assert!(
+            read_doc(file).contains(akort_design::ir::SOURCE_ID_PATTERN),
+            "{file}"
+        );
+    }
+}

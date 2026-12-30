@@ -535,7 +535,7 @@ fn canonical_compile_first_cold_run_matches_second_uncached_run_and_tracks_sidec
     let id_pos = codes
         .iter()
         .position(|&c| c == "IdMissing")
-        .expect("missing_ids present");
+        .expect("id_diagnostics present");
     let limit_pos = codes
         .iter()
         .position(|&c| c == "ManifestLimitsRaised")
@@ -639,6 +639,7 @@ fn canonical_compile_first_cold_run_matches_second_uncached_run_and_tracks_sidec
         vec![
             "CompileCacheDiagnosticsCorrupt",
             "IdMissing",
+            "IdInvalid",
             "ManifestLimitsRaised"
         ]
     );

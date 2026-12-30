@@ -17,7 +17,7 @@ use crate::kiwi::convert::{
 };
 use crate::kiwi::render_scan::RenderScope;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
-use crate::linker::{LinkedProject, PeekedManifestSnapshot, ProjectGraph, sha256_hex};
+use crate::linker::{LinkedProject, PeekedManifestSnapshot, sha256_hex};
 use crate::raster::{SvgExportOutput, export_svg_with_budget};
 use crate::scene::validate_tree_with_limits;
 
@@ -35,6 +35,7 @@ use super::cache::{
     view_covers_roots, with_transient_components, write_cached_diagnostics,
 };
 use super::filter::{resolve_target_node_id, validate_render_request};
+use super::id_report::id_diagnostics;
 use super::load::{apply_effective_theme_to_doc, is_fig_path};
 use super::resolve::ignored_values;
 use super::{
@@ -305,7 +306,9 @@ impl DesignEngine {
                 &effective_budget,
                 &peeked.effective_limits,
             )?;
+            let ids = id_diagnostics(&linked.graph);
             let (doc, mut diagnostics) = DirectRenderDoc::linked(linked.document);
+            diagnostics.extend(ids);
             diagnostics.extend(lost.into_iter().chain(peeked.raised_limits));
             Ok(DirectRenderInputs {
                 doc,
@@ -538,7 +541,7 @@ impl DesignEngine {
             persist_cache: true,
         };
         let target = self.fig_compile_target(&linked, &opts, &budget, &peeked.effective_limits)?;
-        let appended: Vec<CapabilityDiagnostic> = missing_ids(&linked.graph)
+        let appended: Vec<CapabilityDiagnostic> = id_diagnostics(&linked.graph)
             .into_iter()
             .chain(peeked.raised_limits.clone())
             .collect();
@@ -609,10 +612,10 @@ impl DesignEngine {
             persist_cache,
         };
         let target = self.fig_compile_target(&linked, &opts, &budget, &peeked.effective_limits)?;
-        let missing = missing_ids(&linked.graph);
+        let ids = id_diagnostics(&linked.graph);
         let mut compiled =
             self.compile_document_to_fig_bytes(into_document(linked), &opts, &target)?;
-        let own = missing.into_iter().chain(peeked.raised_limits.clone());
+        let own = ids.into_iter().chain(peeked.raised_limits.clone());
         compiled.diagnostics.extend(own);
         Ok(compiled)
     }
@@ -626,7 +629,10 @@ impl DesignEngine {
         limits: &DesignLimits,
     ) -> DesignResult<CompiledFig> {
         let target = self.fig_compile_target(linked, &opts, budget, limits)?;
-        self.compile_document_to_fig_artifact(Cow::Borrowed(&linked.document), &opts, &target)
+        let doc = Cow::Borrowed(&linked.document);
+        let mut compiled = self.compile_document_to_fig_artifact(doc, &opts, &target)?;
+        compiled.diagnostics.extend(id_diagnostics(&linked.graph));
+        Ok(compiled)
     }
 
     pub(super) fn compile_linked_to_fig_bytes_with_limits(
@@ -637,7 +643,10 @@ impl DesignEngine {
         limits: &DesignLimits,
     ) -> DesignResult<CompiledFigBytes> {
         let target = self.fig_compile_target(linked, &opts, budget, limits)?;
-        self.compile_document_to_fig_bytes(Cow::Borrowed(&linked.document), &opts, &target)
+        let doc = Cow::Borrowed(&linked.document);
+        let mut compiled = self.compile_document_to_fig_bytes(doc, &opts, &target)?;
+        compiled.diagnostics.extend(id_diagnostics(&linked.graph));
+        Ok(compiled)
     }
 
     fn fig_compile_target(
@@ -928,23 +937,6 @@ impl DesignEngine {
             limits,
         })
     }
-}
-
-/// `check` refuses these; the build takes them and says what they mean for the file.
-fn missing_ids(graph: &ProjectGraph) -> Option<CapabilityDiagnostic> {
-    let mut made = graph
-        .modules
-        .values()
-        .flat_map(|module| &module.parsed.made_ids);
-    let first = made.next()?;
-    let count = 1 + made.count();
-    Some(CapabilityDiagnostic {
-        code: "IdMissing".to_owned(),
-        node_id: Some(first.as_str().to_owned()),
-        message: format!(
-            "{count} page(s) or layer(s) have no `id` and get one from their name, so a new name makes another layer in the .fig file; `check` refuses them, and `fmt --assign-ids` writes them into the text"
-        ),
-    })
 }
 
 /// Keeps the linked document only; the parsed modules hold a second copy of every node.

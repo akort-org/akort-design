@@ -540,7 +540,7 @@ pub(in crate::engine) struct CompileOrigin {
     pub(in crate::engine) cache_key: String,
     pub(in crate::engine) dependencies: Vec<Dependency>,
     pub(in crate::engine) sources: BTreeMap<NodeId, SourceSpan>,
-    /// `missing_ids`, then `raised_limits`: the ones that the compiler appended itself.
+    /// `id_diagnostics`, then `raised_limits`: the ones that the compiler appended itself.
     pub(in crate::engine) appended: Vec<CapabilityDiagnostic>,
 }
 

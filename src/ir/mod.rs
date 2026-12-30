@@ -115,24 +115,17 @@ pub fn normalize_f64(v: f64) -> f64 {
     if v == 0.0 { 0.0 } else { v }
 }
 
-/// Returns `true` if `s` matches dot-kebab-case (`^[a-z][a-z0-9-]*(\.[a-z][a-z0-9-]*)*$`).
+/// The dot-kebab-case rule of [`is_valid_source_id`], as messages and the documentation state it.
+pub const SOURCE_ID_PATTERN: &str = r"^[a-z][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*$";
+
+/// Returns `true` if `s` matches [`SOURCE_ID_PATTERN`]: only the first segment has to start with a letter.
 pub fn is_valid_source_id(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
-    for segment in s.split('.') {
-        let bytes = segment.as_bytes();
-        if bytes.is_empty() || !bytes[0].is_ascii_lowercase() {
-            return false;
-        }
-        if !bytes[1..]
-            .iter()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
-        {
-            return false;
-        }
-    }
-    true
+    let is_word = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    s.starts_with(|first: char| first.is_ascii_lowercase())
+        && s.split('.').all(|segment| {
+            segment.bytes().next().is_some_and(is_word)
+                && segment.bytes().all(|b| is_word(b) || b == b'-')
+        })
 }
 
 /// Validated authored dot-kebab-case node identifier used for stable diffing and merging.
@@ -158,7 +151,7 @@ impl SourceId {
         let s = value.into();
         if !is_valid_source_id(&s) {
             return Err(DesignError::Validation(format!(
-                "invalid SourceId `{s}`: expected dot-kebab-case `^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*$`"
+                "invalid SourceId `{s}`: expected dot-kebab-case `{SOURCE_ID_PATTERN}`"
             )));
         }
         Ok(Self(s))

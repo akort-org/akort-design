@@ -18,6 +18,7 @@ use crate::traits::ParitySession;
 
 use super::compile::DirectRenderDoc;
 use super::filter::{build_parity_overlay, format_capability_diagnostics, validate_render_request};
+use super::id_report::id_diagnostics;
 use super::load::is_fig_path;
 use super::profiling::record_list_cache_outcome;
 use super::{
@@ -256,11 +257,12 @@ impl DesignEngine {
         fence.add_theme(overlay.as_ref(), theme_sha256.clone());
         if direct {
             let fs = self.fs_for_limits(limits)?;
+            let ids = id_diagnostics(&linked.graph);
             let LinkedProject { document: doc, .. } = linked;
             let assets = WorkspaceAssetStore::open_referenced_lazy(&fs, &doc, limits, budget)?;
             let lost = lost_thumbnails(&doc, assets.as_asset_store(), budget, limits)?;
             let (doc, mut diagnostics) = DirectRenderDoc::linked(doc);
-            diagnostics.extend(lost);
+            diagnostics.extend(lost.into_iter().chain(ids));
             return Ok(LoadedSource {
                 doc,
                 assets: assets.into_inner(),

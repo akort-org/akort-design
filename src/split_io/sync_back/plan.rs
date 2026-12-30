@@ -75,10 +75,8 @@ pub(super) fn build_sync_back_edit_plan(
         }
         check_source_size_with_limit(formatted.len(), limits.max_source_bytes, "MAX_SOURCE_BYTES")?;
         if !formatted.trim_start().starts_with('{') {
-            let use_lossless = edited_doc.preserved.is_some()
-                || project.preservation.is_some()
-                || module.preservation_ref.is_some()
-                || !project.manifest.rules.strict_ids
+            let preserved = edited_doc.preserved.is_some() || project.preservation.is_some();
+            let use_lossless = module.keeps_file_ids(preserved, &project.manifest.rules)
                 || module
                     .document
                     .nodes

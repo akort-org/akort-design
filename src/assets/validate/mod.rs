@@ -10,7 +10,8 @@ use crate::assets::store::{
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
 use crate::ir::{
-    AkDesignDocument, LintIssue, LintSeverity, ModuleKind, NodeKind, is_valid_source_id,
+    AkDesignDocument, LintIssue, LintSeverity, ModuleKind, NodeKind, SOURCE_ID_PATTERN,
+    is_valid_source_id,
 };
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::source_path::strip_source_ext;
@@ -203,9 +204,7 @@ pub(super) fn validate_strict_naming_issues(doc: &AkDesignDocument) -> Vec<LintI
                 node_id: Some(id_str.to_owned()),
                 file: None,
                 line: None,
-                message: format!(
-                    "node id `{id_str}` must be dot-kebab-case `^[a-z][a-z0-9-]*(\\.[a-z][a-z0-9-]*)*$`"
-                ),
+                message: format!("node id `{id_str}` must be dot-kebab-case `{SOURCE_ID_PATTERN}`"),
                 fix_hint: Some("rename node id to semantic dot.kebab-case".to_owned()),
             });
         }

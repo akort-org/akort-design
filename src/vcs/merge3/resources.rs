@@ -1,17 +1,20 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    CodeConnectEntry, DiffValue, NodeId, NumberSemantic, SharedStyle, VariableCollection,
+    CodeConnectEntry, DiffValue, NodeId, NumberSemantic, PageMeta, SharedStyle, VariableCollection,
     VariableDef, VariableMode, VariableType,
 };
 use crate::vcs::MergeEntityKey;
+use crate::vcs::token_refs::ref_base;
 
 use super::conflict_values::{MergeState, opt_diff_value};
 use super::index::{
     MergedNodeEntry, collection_mode_matches, find_collection_in, find_style_in,
     token_ref_exists_in,
 };
-use super::invariants::{collect_node_token_refs, collect_paint_token_refs};
+use super::invariants::{
+    collect_node_token_refs, collect_page_token_ref, collect_style_token_refs,
+};
 use super::node_fields::remap_id_str;
 
 fn merge_variable_modes(
@@ -596,7 +599,8 @@ fn find_token_in_collections(
     collections: &BTreeMap<String, VariableCollection>,
     raw_ref: &str,
 ) -> Option<(String, String, VariableCollection, VariableDef)> {
-    let normalized = raw_ref.trim().strip_prefix('$').unwrap_or(raw_ref.trim());
+    let trimmed = ref_base(raw_ref.trim());
+    let normalized = trimmed.strip_prefix('$').unwrap_or(trimmed);
     for sep in ['.', '/'] {
         if let Some((col_name, var_key)) = normalized.split_once(sep)
             && let Some((col_key, col)) = find_collection_in(collections, col_name)
@@ -740,10 +744,9 @@ pub(super) fn preserve_referenced_deleted_pinned_modes(
 pub(super) fn preserve_referenced_deleted_tokens(
     merged_nodes: &BTreeMap<MergeEntityKey, MergedNodeEntry>,
     merged_styles: &BTreeMap<String, SharedStyle>,
+    merged_pages: &[PageMeta],
     merged_collections: &mut BTreeMap<String, VariableCollection>,
-    base_cols: &BTreeMap<String, VariableCollection>,
-    ours_cols: &BTreeMap<String, VariableCollection>,
-    theirs_cols: &BTreeMap<String, VariableCollection>,
+    [base_cols, ours_cols, theirs_cols]: [&BTreeMap<String, VariableCollection>; 3],
     state: &mut MergeState,
 ) {
     let mut refs = Vec::new();
@@ -751,14 +754,10 @@ pub(super) fn preserve_referenced_deleted_tokens(
         collect_node_token_refs(&entry.record, &mut refs);
     }
     for style in merged_styles.values() {
-        for (idx, paint) in style.paints.iter().enumerate() {
-            collect_paint_token_refs(&paint.kind, &format!("style.paints[{idx}]"), &mut refs);
-        }
-        if let Some(ts) = &style.text_style
-            && let Some(tok) = &ts.color_token
-        {
-            refs.push(("style.text_style.color_token".to_owned(), tok.clone()));
-        }
+        collect_style_token_refs(style, &mut refs);
+    }
+    for page in merged_pages {
+        collect_page_token_ref(page, &mut refs);
     }
 
     let mut resurrected = BTreeSet::new();

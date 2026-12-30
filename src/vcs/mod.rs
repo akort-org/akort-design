@@ -12,6 +12,7 @@
 
 pub mod merge3;
 pub mod semantic_diff;
+pub(crate) mod token_refs;
 
 pub use merge3::*;
 pub use semantic_diff::*;
@@ -23,7 +24,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ir::{
     AkDesignDocument, DocumentColorProfile, NodeId, NodeRecord, PaintKind, SourceId, VariableValue,
-    normalize_f32,
+    authored_ref, normalize_f32,
 };
 
 /// Stable identity key used to match nodes across document revisions in diffs and 3-way merges.
@@ -77,7 +78,9 @@ fn format_variable_value(val: &VariableValue) -> String {
         VariableValue::Float(v) => format_f32_compact(*v),
         VariableValue::String(s) => format!("{s:?}"),
         VariableValue::Boolean(b) => b.to_string(),
-        VariableValue::Alias { collection, name } => format!("${collection}.{name}"),
+        VariableValue::Alias { collection, name } => {
+            format!("${}", token_refs::shown_alias(collection, name))
+        }
     }
 }
 
@@ -135,7 +138,7 @@ fn write_node_tree(
         match &first_fill.kind {
             PaintKind::Solid { color, token_ref } => {
                 if let Some(tok) = token_ref {
-                    let _ = write!(out, " fill={tok}");
+                    let _ = write!(out, " fill={}", token_refs::shown_ref(tok));
                 } else {
                     let _ = write!(out, " fill={}", color.to_hex_string());
                 }
@@ -157,7 +160,7 @@ fn write_node_tree(
             .variable_bindings
             .fields
             .iter()
-            .map(|(k, v)| format!("{k}={v}"))
+            .map(|(k, v)| format!("{k}={}", token_refs::shown_ref(v)))
             .collect();
         let _ = write!(out, " bindings=[{}]", bindings.join(", "));
     }
@@ -239,7 +242,9 @@ pub fn format_textconv_summary(doc: &AkDesignDocument) -> String {
         out.push_str("\n[pages]\n");
         for page in &doc.pages {
             let _ = write!(out, "page {:?} id={:?}", page.name, page.id.as_str());
-            if let Some(bg) = &page.background {
+            if let Some(token) = &page.background_token {
+                let _ = write!(out, " background={}", authored_ref(token));
+            } else if let Some(bg) = &page.background {
                 let _ = write!(out, " background={}", bg.to_hex_string());
             }
             out.push('\n');

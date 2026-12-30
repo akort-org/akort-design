@@ -152,7 +152,9 @@ fn feed_instance_override(h: &mut Sha256, ov: &InstanceOverride) {
         }
         OverrideValue::Layer(layer) => {
             feed_str(h, "Layer");
-            feed_str(h, &format!("{layer:?}"));
+            // An effect without a token hashes as it did before effects had tokens.
+            let text = format!("{layer:?}").replace(", color_token: None }", " }");
+            feed_str(h, &text);
         }
     }
 }
@@ -399,6 +401,10 @@ fn feed_effect(h: &mut Sha256, effect: &Effect) {
             feed_str(h, kind);
             feed_unknown_raw(h, &raw.kiwi_bytes, raw.metadata.as_ref());
         }
+    }
+    if let Some(token) = &effect.color_token {
+        feed_str(h, "color_token");
+        feed_str(h, token);
     }
 }
 

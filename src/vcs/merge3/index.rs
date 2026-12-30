@@ -6,6 +6,7 @@ use crate::ir::{
 };
 use crate::vcs::MergeEntityKey;
 use crate::vcs::semantic_diff::disambiguated_node_key;
+use crate::vcs::token_refs::ref_base;
 
 use super::node_fields::node_semantically_equal;
 use super::variants::select_component_variant;
@@ -289,7 +290,7 @@ pub(super) fn token_ref_exists_in(
     collections: &BTreeMap<String, VariableCollection>,
     raw_ref: &str,
 ) -> bool {
-    let trimmed = raw_ref.trim();
+    let trimmed = ref_base(raw_ref.trim());
     if trimmed.is_empty() {
         return false;
     }

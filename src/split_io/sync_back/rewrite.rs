@@ -1,16 +1,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{
-    ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, ParsedModule,
-    VariableValue,
-};
+use crate::ir::{ModuleKind, NodeId, NodeKind, NodeRecord, ParsedModule, VariableValue};
 use crate::split_io::split_import::{
     build_component_name_index, merge_page_uses_preserving_ownership,
     merge_uses_preserving_aliases, page_uses_need_alias_update, resolve_component_target_module,
 };
+use crate::split_io::token_refs::{
+    edit_node_token_refs, edit_page_token_refs, edit_ref_base, edit_style_token_refs,
+    page_token_refs, style_token_refs,
+};
+use crate::vcs::token_refs::ref_base;
 
 use super::route::{
-    TokenModuleIndex, collect_node_token_and_style_modules, collect_paint_token_modules,
+    TokenModuleIndex, collect_node_token_and_style_modules, collect_token_modules,
     resolve_style_ref_target, resolve_token_ref_target,
 };
 
@@ -27,7 +29,7 @@ fn rewrite_token_ref_with_alias(
     if let Some(mod_path) = def_mod
         && let Some(alias) = path_to_alias.get(&mod_path)
     {
-        *raw = format!("{alias}.{canonical}");
+        edit_ref_base(raw, |_| format!("{alias}.{canonical}"));
     }
 }
 
@@ -48,91 +50,15 @@ fn rewrite_style_ref_with_alias(
     }
 }
 
-fn rewrite_paint_tokens_per_module(
-    paint: &mut Paint,
-    existing_alias_to_path: &BTreeMap<String, String>,
-    token_index: &TokenModuleIndex,
-    path_to_alias: &BTreeMap<String, String>,
-) {
-    match &mut paint.kind {
-        PaintKind::Solid {
-            token_ref: Some(tok),
-            ..
-        } => {
-            rewrite_token_ref_with_alias(tok, existing_alias_to_path, token_index, path_to_alias);
-        }
-        PaintKind::GradientLinear { stops, .. }
-        | PaintKind::GradientRadial { stops, .. }
-        | PaintKind::GradientAngular { stops, .. }
-        | PaintKind::GradientDiamond { stops, .. } => {
-            for stop in stops {
-                if let Some(tok) = &mut stop.token_ref {
-                    rewrite_token_ref_with_alias(
-                        tok,
-                        existing_alias_to_path,
-                        token_index,
-                        path_to_alias,
-                    );
-                }
-            }
-        }
-        PaintKind::Solid {
-            token_ref: None, ..
-        }
-        | PaintKind::Image { .. }
-        | PaintKind::Pattern { .. }
-        | PaintKind::Video { .. }
-        | PaintKind::Custom { .. } => {}
-    }
-}
-
 fn rewrite_node_tokens_and_styles_per_module(
     node: &mut NodeRecord,
     existing_alias_to_path: &BTreeMap<String, String>,
     token_index: &TokenModuleIndex,
     path_to_alias: &BTreeMap<String, String>,
 ) {
-    for val in node.variable_bindings.fields.values_mut() {
-        rewrite_token_ref_with_alias(val, existing_alias_to_path, token_index, path_to_alias);
-    }
-    for paint in &mut node.fills {
-        rewrite_paint_tokens_per_module(paint, existing_alias_to_path, token_index, path_to_alias);
-    }
-    for stroke in &mut node.strokes {
-        rewrite_paint_tokens_per_module(
-            &mut stroke.paint,
-            existing_alias_to_path,
-            token_index,
-            path_to_alias,
-        );
-    }
-    if let Some(text) = &mut node.text {
-        if let Some(tok) = &mut text.default_style.color_token {
-            rewrite_token_ref_with_alias(tok, existing_alias_to_path, token_index, path_to_alias);
-        }
-        for run in &mut text.runs {
-            if let Some(tok) = &mut run.style.color_token {
-                rewrite_token_ref_with_alias(
-                    tok,
-                    existing_alias_to_path,
-                    token_index,
-                    path_to_alias,
-                );
-            }
-        }
-    }
-    for ov in &mut node.instance_overrides {
-        if let OverrideValue::Fills(paints) = &mut ov.value {
-            for paint in paints {
-                rewrite_paint_tokens_per_module(
-                    paint,
-                    existing_alias_to_path,
-                    token_index,
-                    path_to_alias,
-                );
-            }
-        }
-    }
+    edit_node_token_refs(node, &mut |token| {
+        rewrite_token_ref_with_alias(token, existing_alias_to_path, token_index, path_to_alias);
+    });
     for style_val in node.style_refs.values_mut() {
         rewrite_style_ref_with_alias(
             style_val,
@@ -149,6 +75,7 @@ fn extract_external_token_alias_candidate(
     local_collections: &BTreeMap<String, BTreeSet<String>>,
     existing_alias_to_path: &BTreeMap<String, String>,
 ) -> Option<String> {
+    let name = ref_base(name);
     if collection.starts_with('$') {
         Some(format!("{collection}.{name}"))
     } else if collection.is_empty() && !name.is_empty() {
@@ -247,23 +174,13 @@ pub(super) fn wire_sync_uses(
                 }
             }
             for style in module.document.styles.values() {
-                for paint in &style.paints {
-                    collect_paint_token_modules(
-                        paint,
-                        &existing_alias_to_path,
-                        &token_index,
-                        &rel_path,
-                        &mut needed_paths,
-                    );
-                }
-                if let Some(ts) = &style.text_style
-                    && let Some(tok) = &ts.color_token
-                    && let (_, Some(def_mod)) =
-                        resolve_token_ref_target(tok, &existing_alias_to_path, &token_index)
-                    && def_mod != rel_path
-                {
-                    needed_paths.insert(def_mod);
-                }
+                collect_token_modules(
+                    style_token_refs(style),
+                    &existing_alias_to_path,
+                    &token_index,
+                    &rel_path,
+                    &mut needed_paths,
+                );
             }
             needed_paths
                 .retain(|p| p != &rel_path && module_kinds.get(p) == Some(&ModuleKind::Token));
@@ -316,10 +233,10 @@ pub(super) fn wire_sync_uses(
                                         canonical.split_once('.')
                                     {
                                         *collection = format!("{alias}.{target_col}");
-                                        *name = target_var.to_owned();
+                                        edit_ref_base(name, |_| target_var.to_owned());
                                     } else {
                                         *collection = alias.clone();
-                                        *name = canonical;
+                                        edit_ref_base(name, |_| canonical);
                                     }
                                 }
                             }
@@ -328,24 +245,14 @@ pub(super) fn wire_sync_uses(
                 }
 
                 for style in module_mut.document.styles.values_mut() {
-                    for paint in &mut style.paints {
-                        rewrite_paint_tokens_per_module(
-                            paint,
-                            &existing_alias_to_path,
-                            &token_index,
-                            &path_to_alias,
-                        );
-                    }
-                    if let Some(ts) = &mut style.text_style
-                        && let Some(tok) = &mut ts.color_token
-                    {
+                    edit_style_token_refs(style, &mut |token| {
                         rewrite_token_ref_with_alias(
-                            tok,
+                            token,
                             &existing_alias_to_path,
                             &token_index,
                             &path_to_alias,
                         );
-                    }
+                    });
                 }
             }
             continue;
@@ -366,6 +273,13 @@ pub(super) fn wire_sync_uses(
             }
         }
 
+        collect_token_modules(
+            page_token_refs(&module.document.pages),
+            &existing_alias_to_path,
+            &token_index,
+            &rel_path,
+            &mut needed_paths,
+        );
         for page in &module.document.pages {
             for root_id in &page.root_children {
                 if let Some(target_mod) = node_to_module.get(root_id)
@@ -465,6 +379,14 @@ pub(super) fn wire_sync_uses(
                 }
             }
 
+            edit_page_token_refs(&mut module_mut.document.pages, &mut |token| {
+                rewrite_token_ref_with_alias(
+                    token,
+                    &existing_alias_to_path,
+                    &token_index,
+                    &path_to_alias,
+                );
+            });
             for node in module_mut.document.nodes.values_mut() {
                 rewrite_node_tokens_and_styles_per_module(
                     node,

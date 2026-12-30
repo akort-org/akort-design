@@ -184,7 +184,7 @@ fn emit_react_node(
     if node.kind == NodeKind::Text {
         if let Some(spec) = resolve_text_color(&occ_id, node, ctx.doc, ctx.resolved) {
             let expr = format_color_spec(ctx, &occ_id, &spec);
-            classes.push(format!("text-[{expr}]"));
+            classes.push(format!("text-{expr}"));
         }
         if let Some(text) = &node.text {
             if let Some((key, tok)) = resolve_font_size_token(node) {
@@ -225,7 +225,7 @@ fn emit_react_node(
 
     if let Some(spec) = resolve_fill_color(&occ_id, node, ctx.doc, ctx.resolved) {
         let expr = format_color_spec(ctx, &occ_id, &spec);
-        classes.push(format!("bg-[{expr}]"));
+        classes.push(format!("bg-{expr}"));
     }
 
     if let Some((weight, spec)) = resolve_stroke(&occ_id, node, ctx.doc, ctx.resolved) {
@@ -235,7 +235,7 @@ fn emit_react_node(
         } else if weight > 0.0 {
             classes.push(format!("border-[{}px]", fmt_num(weight)));
         }
-        classes.push(format!("border-[{expr}]"));
+        classes.push(format!("border-{expr}"));
     }
 
     if let Some((key, tok)) = resolve_radius_token(node) {

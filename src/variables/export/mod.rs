@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, ResolvedTokens, ThemeOverlay, VariableDef, VariableType, VariableValue,
-    normalize_f32,
+    normalize_f32, split_ref,
 };
 use crate::variables::resolve::normalize_token_key;
+use crate::vcs::token_refs::{ref_base, shown_alias};
 
 use self::css_gpui::{export_css, export_tailwind};
 use self::json_dtcg::{export_dtcg, export_json};
@@ -205,6 +206,7 @@ fn format_gpui_const(
         VariableValue::String(s) => Ok(format!("pub const {ident}: &str = {s:?};")),
         VariableValue::Boolean(b) => Ok(format!("pub const {ident}: bool = {b};")),
         VariableValue::Alias { collection, name } => {
+            reject_faded_alias(collection, name)?;
             let target = to_screaming_snake_ident(collection, name);
             let ty = match declared_type {
                 Some(VariableType::Color) => "u32",
@@ -216,6 +218,17 @@ fn format_gpui_const(
             Ok(format!("pub const {ident}: {ty} = {target};"))
         }
     }
+}
+
+/// A resolved token table holds colours; an alias left in it can name another token but not fade it.
+fn reject_faded_alias(collection: &str, name: &str) -> DesignResult<()> {
+    if matches!(split_ref(name), Ok((_, None))) {
+        return Ok(());
+    }
+    Err(DesignError::Validation(format!(
+        "cannot export the unresolved alias `{}`; resolve the tokens first",
+        shown_alias(collection, name)
+    )))
 }
 
 fn tailwind_var_name_for_type(collection: &str, name: &str, var_type: VariableType) -> String {
@@ -293,12 +306,13 @@ pub(super) fn tailwind_var_name_for_value(
     }
 }
 
-/// Compute the Tailwind v4 `@theme` CSS custom property name matching `TokenExportFormat::Tailwind`.
+/// Compute the Tailwind v4 `@theme` CSS custom property name matching `TokenExportFormat::Tailwind`; the alpha of a faded reference is no part of it.
 pub fn tailwind_css_var_name(
     doc: &AkDesignDocument,
     resolved: &ResolvedTokens,
     token_ref: &str,
 ) -> String {
+    let token_ref = ref_base(token_ref);
     let normalized = normalize_token_key(token_ref);
     let with_dollar = format!("${normalized}");
     let found = resolved
@@ -463,3 +477,6 @@ pub(super) fn round_channel(c: f32) -> f64 {
     let rounded = (clamped * 10_000.0).round() / 10_000.0;
     if rounded == 0.0 { 0.0 } else { rounded }
 }
+
+#[cfg(test)]
+mod alpha_tests;

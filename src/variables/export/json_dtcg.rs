@@ -10,7 +10,7 @@ use crate::variables::resolve::collection_mode_ids;
 
 use super::{
     TokenMeta, channel_to_u8, is_dimension_token, is_duration_token, is_font_family_token,
-    round_channel, split_token_meta,
+    reject_faded_alias, round_channel, split_token_meta,
 };
 
 #[derive(Serialize)]
@@ -244,6 +244,7 @@ fn json_token_value(val: &VariableValue) -> DesignResult<JsonTokenValue> {
         VariableValue::String(s) => Ok(JsonTokenValue::String(s.clone())),
         VariableValue::Boolean(b) => Ok(JsonTokenValue::Bool(*b)),
         VariableValue::Alias { collection, name } => {
+            reject_faded_alias(collection, name)?;
             Ok(JsonTokenValue::String(format!("{{{collection}.{name}}}")))
         }
     }
@@ -296,6 +297,7 @@ fn dtcg_token_object(meta: &TokenMeta<'_>, val: &VariableValue) -> DesignResult<
             token.extensions = Some(dtcg_extension_metadata("boolean", DtcgExtValue::Bool(*b)));
         }
         VariableValue::Alias { collection, name } => {
+            reject_faded_alias(collection, name)?;
             let alias_val = format!("{{{collection}.{name}}}");
             match meta.def.map(|d| d.var_type) {
                 Some(VariableType::Color) => {

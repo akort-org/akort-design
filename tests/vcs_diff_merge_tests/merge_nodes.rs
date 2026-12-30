@@ -971,6 +971,7 @@ fn f144_f145_summary_wire_fixed_point_parity_and_lossless_roundtrip() {
         id: "p-31".to_owned(),
         name: "P".to_owned(),
         background: Some(ColorRgba::new(31.0 / 255.0, 0.5, 1.0, 1.0).into()),
+        background_token: None,
         root_children: Vec::new(),
     });
     let direct_page_rt: DiffValue =

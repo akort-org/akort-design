@@ -799,6 +799,7 @@ fn diff_change_normalize_clears_negative_zero_across_all_diff_value_variants() {
                 }
                 .into(),
             ),
+            background_token: None,
             root_children: Vec::new(),
         }))),
     };

@@ -6,7 +6,10 @@ use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, NodeId, NodeKind, OverrideValue, PreservedFigData,
     WireGuid,
 };
-use crate::vcs::merge3::{collect_node_token_refs, collect_paint_token_refs};
+use crate::vcs::merge3::invariants::{
+    collect_node_token_refs, collect_page_token_ref, collect_style_token_refs,
+};
+use crate::vcs::token_refs::ref_base;
 
 /// Whether `reference` is the id of a record in a `.fig` file, which nobody writes by hand.
 ///
@@ -17,7 +20,7 @@ pub(crate) fn is_file_reference(reference: &str) -> bool {
 
 /// The id in a token or style reference that names a record of a `.fig` file, without its `$` or `@`.
 pub(crate) fn file_id(reference: &str) -> Option<&str> {
-    let reference = reference.trim();
+    let reference = ref_base(reference.trim());
     let id = reference.strip_prefix(['$', '@']).unwrap_or(reference);
     let id = id.trim_start();
     is_file_reference(id).then_some(id)
@@ -85,6 +88,9 @@ fn absent_tokens(doc: &AkDesignDocument) -> impl Iterator<Item = CapabilityDiagn
     let mut absent: BTreeMap<String, (u32, Option<&NodeId>)> = BTreeMap::new();
     let mut count = |mut tokens: Vec<(String, String)>, node| {
         tokens.retain(|(_, token)| absent_token(doc, token).is_some());
+        for (_, token) in &mut tokens {
+            token.truncate(ref_base(token).len());
+        }
         tokens.sort_by(|a, b| a.1.cmp(&b.1));
         tokens.dedup_by(|a, b| a.1 == b.1);
         for (_, token) in tokens {
@@ -98,16 +104,19 @@ fn absent_tokens(doc: &AkDesignDocument) -> impl Iterator<Item = CapabilityDiagn
     }
     for style in doc.styles.values() {
         let mut tokens = Vec::new();
-        for paint in &style.paints {
-            collect_paint_token_refs(&paint.kind, "", &mut tokens);
-        }
+        collect_style_token_refs(style, &mut tokens);
         count(tokens, None);
+    }
+    for page in &doc.pages {
+        let mut tokens = Vec::new();
+        collect_page_token_ref(page, &mut tokens);
+        count(tokens, Some(&page.id));
     }
     absent.into_iter().map(|(token, (count, first))| CapabilityDiagnostic {
         code: "TokenNotInFile".to_owned(),
         node_id: first.map(|id| id.as_str().to_owned()),
         message: format!(
-            "the variable `{token}` is not in the file; {count} layer(s) or style(s) keep the reference and the value that they store beside it"
+            "the variable `{token}` is not in the file; {count} layer(s), page(s) or style(s) keep the reference and the value that they store beside it"
         ),
     })
 }
@@ -170,6 +179,8 @@ mod tests {
             assert_eq!(file_id(other), None, "`{other}`");
         }
         assert_eq!(file_id("$1:2"), Some("1:2"));
+        assert_eq!(file_id("$1:2{12.5%}"), Some("1:2"));
+        assert_eq!(file_id("1:2{12.5}"), None);
         assert_eq!(file_id(" @1:2 "), Some("1:2"));
     }
 }

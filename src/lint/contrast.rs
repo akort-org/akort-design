@@ -2,8 +2,9 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 
 use crate::ir::{
-    AkDesignDocument, ColorRgba, NodeId, NodeKind, NodeRecord, OccurrenceId, Paint, PaintKind,
-    ResolvedView, TextPaintSource, TextRun, TextStyle, VariableValue, node_text_paint_source,
+    AkDesignDocument, ColorRgba, NodeId, NodeKind, NodeRecord, OccurrenceId, PageMeta, Paint,
+    PaintKind, ResolvedView, TextPaintSource, TextRun, TextStyle, VariableValue,
+    node_text_paint_source, split_ref,
 };
 use crate::layout::{materialize_node_bindings, resolve_occurrence};
 
@@ -120,8 +121,9 @@ pub(crate) fn solid_paint_color(
     }
 }
 
-fn lookup_token_color(resolved: &ResolvedView, token_name: &str) -> Option<ColorRgba> {
-    let trimmed = token_name.trim();
+/// The colour of the token with the alpha of the reference.
+fn lookup_token_color(resolved: &ResolvedView, token_ref: &str) -> Option<ColorRgba> {
+    let (trimmed, alpha) = split_ref(token_ref.trim()).ok()?;
     let stripped = trimmed
         .strip_prefix('$')
         .or_else(|| trimmed.strip_prefix('@'))
@@ -141,7 +143,7 @@ fn lookup_token_color(resolved: &ResolvedView, token_name: &str) -> Option<Color
         .or_else(|| resolved.tokens.values.get(stripped))
         .or_else(|| resolved.tokens.values.get(&normalized))?;
     match val {
-        VariableValue::Color(color) => Some(*color),
+        VariableValue::Color(color) => Some(alpha.map_or(*color, |alpha| alpha.apply(*color))),
         VariableValue::Float(_)
         | VariableValue::String(_)
         | VariableValue::Boolean(_)
@@ -286,14 +288,24 @@ fn scale_alpha(color: ColorRgba, factor: f32) -> ColorRgba {
 }
 
 /// `None` when no page states a background, so what lies behind the root is unknown.
-fn page_backdrop(doc: &AkDesignDocument, root_source_id: &NodeId) -> Option<ColorRgba> {
+fn page_backdrop(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    root_source_id: &NodeId,
+) -> Option<ColorRgba> {
+    let background = |page: &PageMeta| {
+        let token = page.background_token.as_deref();
+        token
+            .and_then(|token| lookup_token_color(resolved, token))
+            .or(page.background)
+    };
     let own = doc
         .pages
         .iter()
         .filter(|page| page.id == *root_source_id || page.root_children.contains(root_source_id))
-        .find_map(|page| page.background);
+        .find_map(background);
     let only = || match doc.pages.as_slice() {
-        [page] => page.background,
+        [page] => background(page),
         _ => None,
     };
     own.or_else(only).map(|bg| {
@@ -348,7 +360,7 @@ fn collect_ancestors_and_backdrop<'a>(
         None => {
             return (
                 Vec::new(),
-                page_backdrop(doc, &NodeId::new(occ_id.as_str())),
+                page_backdrop(doc, resolved, &NodeId::new(occ_id.as_str())),
             );
         }
     };
@@ -367,7 +379,7 @@ fn collect_ancestors_and_backdrop<'a>(
         cur_source = parent_source;
     }
 
-    (ancestors, page_backdrop(doc, root_source))
+    (ancestors, page_backdrop(doc, resolved, root_source))
 }
 
 pub fn has_visible_ancestor_chain(

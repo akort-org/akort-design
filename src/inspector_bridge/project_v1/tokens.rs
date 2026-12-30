@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, HashSet};
 
-use crate::ir::{AkDesignDocument, VariableCollection, VariableValue, normalize_f64};
+use crate::ir::{
+    AkDesignDocument, TokenAlpha, VariableCollection, VariableValue, normalize_f64, split_ref,
+};
+use crate::vcs::token_refs::shown_alias;
 
 use super::model::{
     IdRegistry, MAX_ALIAS_DEPTH, MAX_COORD, MAX_FONT_SIZE, MAX_TOKENS_PER_GROUP, TokenTable,
@@ -16,7 +19,7 @@ pub(super) fn extract_tokens(
     let mut table = TokenTable {
         tokens: TokensJson::default(),
         color_ref_to_key: BTreeMap::new(),
-        color_key_to_alpha: BTreeMap::new(),
+        color_by_key: BTreeMap::new(),
     };
     let mut color_ids = IdRegistry::new();
     let mut spacing_ids = IdRegistry::new();
@@ -62,14 +65,12 @@ pub(super) fn extract_tokens(
                         }
                         continue;
                     }
-                    let Some(hex) = color_to_valid_hex(*color) else {
+                    let Some(hex) = color_to_valid_hex(color) else {
                         continue;
                     };
                     let emitted_key = color_ids.allocate(raw_name);
                     table.tokens.colors.insert(emitted_key.clone(), hex);
-                    table
-                        .color_key_to_alpha
-                        .insert(emitted_key.clone(), color.a);
+                    table.color_by_key.insert(emitted_key.clone(), color);
                     record_color_aliases(
                         &mut table.color_ref_to_key,
                         col_key,
@@ -80,7 +81,7 @@ pub(super) fn extract_tokens(
                     );
                 }
                 VariableValue::Float(v) => {
-                    let val = f64::from(*v);
+                    let val = f64::from(v);
                     if !val.is_finite() {
                         continue;
                     }
@@ -219,15 +220,36 @@ fn resolve_variable_value<'a>(
     active_mode: Option<&str>,
     visited: &mut HashSet<(String, String)>,
     warnings: &mut Vec<String>,
-) -> Option<&'a VariableValue> {
+) -> Option<VariableValue> {
     let mut depth = 0usize;
+    let mut fade: Option<TokenAlpha> = None;
     loop {
         let VariableValue::Alias { collection, name } = current else {
-            return Some(current);
+            return match (fade, current) {
+                (None, value) => Some(value.clone()),
+                (Some(alpha), VariableValue::Color(color)) => {
+                    Some(VariableValue::Color(alpha.apply(*color)))
+                }
+                (Some(_), _) => {
+                    warnings.push("a faded variable alias leads to no color".to_owned());
+                    None
+                }
+            };
         };
+        let (base, alpha) = match split_ref(name) {
+            Ok(parts) => parts,
+            Err(error) => {
+                warnings.push(error.to_string());
+                return None;
+            }
+        };
+        if let Some(alpha) = alpha {
+            fade = Some(fade.map_or(alpha, |own| own.multiply(alpha)));
+        }
         if depth >= MAX_ALIAS_DEPTH {
             warnings.push(format!(
-                "variable alias `{collection}.{name}` exceeded max resolution depth {MAX_ALIAS_DEPTH}"
+                "variable alias `{}` exceeded max resolution depth {MAX_ALIAS_DEPTH}",
+                shown_alias(collection, name)
             ));
             return None;
         }
@@ -237,11 +259,12 @@ fn resolve_variable_value<'a>(
             .or_else(|| doc.collections.iter().find(|(_, c)| c.name == *collection))?;
         let (var_key, var_def) = col
             .variables
-            .get_key_value(name)
-            .or_else(|| col.variables.iter().find(|(_, v)| v.name == *name))?;
+            .get_key_value(base)
+            .or_else(|| col.variables.iter().find(|(_, v)| v.name == base))?;
         if !visited.insert((col_key.clone(), var_key.clone())) {
             warnings.push(format!(
-                "detected cyclic variable alias referencing `{collection}.{name}`"
+                "detected cyclic variable alias referencing `{}`",
+                shown_alias(collection, name)
             ));
             return None;
         }

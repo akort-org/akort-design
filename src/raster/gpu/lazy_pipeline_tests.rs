@@ -42,8 +42,8 @@ fn every_declared_pipeline_compiles_exactly_once() {
 }
 
 #[test]
-fn a_clip_variant_compiles_alone_and_its_family_shares_the_label() {
-    let Some(ctx) = gpu_or_skip("a_clip_variant_compiles_alone") else {
+fn a_clip_variant_compiles_without_its_sibling() {
+    let Some(ctx) = gpu_or_skip("a_clip_variant_compiles_without_its_sibling") else {
         return;
     };
     let pipes = GpuPipelines::new(&ctx.device);

@@ -3,7 +3,8 @@ use tempfile::TempDir;
 
 use crate::{run_akort, run_akort_ok, write_file};
 
-const FILE: &str = "d.akd";
+/// A manifest wants designs in `pages/`.
+const FILE: &str = "pages/d.akd";
 const SIBLINGS: &str = "[repeated-siblings] Warning: ";
 const PAINT: &str = "[repeated-paint] Warning: ";
 

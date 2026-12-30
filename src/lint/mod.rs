@@ -112,7 +112,7 @@ impl LintScope {
 ///
 /// Uses `source_index` when available to attach file paths and line numbers to reported issues.
 /// Never fails; invalid `spacing_grid` values should be validated ahead of time with
-/// [`LintConfig::with_manifest_spacing_grid`].
+/// [`LintConfig::with_manifest`].
 pub fn lint_view(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,

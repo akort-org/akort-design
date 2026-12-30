@@ -103,9 +103,20 @@ pub(crate) fn lookup_layout_box(
         .get(occ_id)
         .or_else(|| resolved.layout.get(&OccurrenceId::new(node.id.as_str())))
         .or_else(|| {
-            node.source_id
-                .as_ref()
-                .and_then(|src| resolved.layout.get(&OccurrenceId::from_source(src)))
+            if crate::ir::split_scoped_id(node.id.as_str()).is_some() {
+                return None;
+            }
+            node.source_id.as_ref().and_then(|src| {
+                let src_occ = OccurrenceId::from_source(src);
+                if resolved
+                    .instances
+                    .get(&src_occ)
+                    .is_some_and(|inst| inst.source_node_id != node.id)
+                {
+                    return None;
+                }
+                resolved.layout.get(&src_occ)
+            })
         })
         .copied()
 }
@@ -410,20 +421,15 @@ fn resolve_standalone_occurrence_target<'a>(
             .filter(|s| !s.is_empty())
             .collect();
         let first_seg = *segments.first()?;
-        let first_node_id = {
-            let direct = NodeId::new(first_seg);
-            if doc.nodes.contains_key(&direct) {
-                direct
-            } else if let Some(n) = doc.nodes.values().find(|n| {
-                n.source_id
-                    .as_ref()
-                    .is_some_and(|s| s.as_str() == first_seg)
-            }) {
-                n.id.clone()
-            } else if let Some(inst) = resolved.instances.get(&OccurrenceId::new(first_seg)) {
-                inst.source_node_id.clone()
-            } else {
-                direct
+        let first_node_id = match doc.find_node(first_seg) {
+            crate::ir::FoundNode::One(id) => id,
+            crate::ir::FoundNode::Many(_) => return None,
+            crate::ir::FoundNode::None => {
+                if let Some(inst) = resolved.instances.get(&OccurrenceId::new(first_seg)) {
+                    inst.source_node_id.clone()
+                } else {
+                    NodeId::new(first_seg)
+                }
             }
         };
         let ancestors = collect_node_ancestor_path(doc, &first_node_id);
@@ -435,20 +441,27 @@ fn resolve_standalone_occurrence_target<'a>(
         for &seg in &segments[1..] {
             let cur = &descent.at.occ;
             let expected_occ = cur.occ_id.child(seg);
-            let matched = cur
+            let exact = cur
                 .children
                 .iter()
                 .find(|(c_occ, c_src)| {
                     *c_occ == expected_occ
                         || c_src.as_str() == seg
                         || c_occ.as_str().rsplit('/').next() == Some(seg)
+                })
+                .cloned();
+            let matched = exact.or_else(|| {
+                let mut by_local = cur.children.iter().filter(|(_, c_src)| {
+                    crate::ir::local_id(c_src) == seg
                         || doc
                             .nodes
                             .get(c_src)
                             .and_then(|n| n.source_id.as_ref())
                             .is_some_and(|s| s.as_str() == seg)
-                })
-                .cloned();
+                });
+                let first = by_local.next()?.clone();
+                by_local.next().is_none().then_some(first)
+            });
             let (next_occ_id, next_src_id) = if let Some(pair) = matched {
                 pair
             } else if resolved.instances.contains_key(&expected_occ)
@@ -469,12 +482,8 @@ fn resolve_standalone_occurrence_target<'a>(
         return Some(descent.finish());
     }
 
-    if let Some(node) = doc.nodes.values().find(|n| {
-        n.source_id
-            .as_ref()
-            .is_some_and(|s| s.as_str() == target_occ.as_str())
-    }) {
-        let path = collect_node_ancestor_path(doc, &node.id);
+    if let crate::ir::FoundNode::One(id) = doc.find_node(target_occ.as_str()) {
+        let path = collect_node_ancestor_path(doc, &id);
         return resolve_standalone_from_node_path(doc, resolved, &path);
     }
 

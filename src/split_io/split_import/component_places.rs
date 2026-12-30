@@ -1,7 +1,7 @@
 //! Which components get a file of their own, asked for every node of a document.
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::error::DesignResult;
 use crate::ir::{AkDesignDocument, NodeId, NodeKind, NodeRecord, OverrideValue};
@@ -14,6 +14,7 @@ pub(crate) struct ComponentPlaces<'d> {
     max_ast_depth: usize,
     /// Instances by the reference to their component or to one that they swap in, whole and without the module.
     by_key: HashMap<&'d str, Vec<&'d NodeId>>,
+    unique_source_ids: HashSet<&'d str>,
     known: RefCell<BTreeMap<&'d NodeId, bool>>,
 }
 
@@ -37,7 +38,11 @@ fn component_keys(instance: &NodeRecord) -> impl Iterator<Item = &str> {
 impl<'d> ComponentPlaces<'d> {
     pub(crate) fn new(doc: &'d AkDesignDocument, max_ast_depth: usize) -> Self {
         let mut by_key: HashMap<&str, Vec<&NodeId>> = HashMap::new();
+        let mut source_id_counts: HashMap<&str, usize> = HashMap::new();
         for (id, node) in &doc.nodes {
+            if let Some(sid) = &node.source_id {
+                *source_id_counts.entry(sid.as_str()).or_insert(0) += 1;
+            }
             if node.kind != NodeKind::Instance {
                 continue;
             }
@@ -48,10 +53,15 @@ impl<'d> ComponentPlaces<'d> {
                 }
             }
         }
+        let unique_source_ids = source_id_counts
+            .into_iter()
+            .filter_map(|(sid, count)| (count == 1).then_some(sid))
+            .collect();
         Self {
             doc,
             max_ast_depth,
             by_key,
+            unique_source_ids,
             known: RefCell::default(),
         }
     }
@@ -91,7 +101,9 @@ impl<'d> ComponentPlaces<'d> {
         for &tid in &target_ids {
             target_keys.insert(tid.as_str());
             if let Some(node) = doc.nodes.get(tid) {
-                if let Some(sid) = &node.source_id {
+                if let Some(sid) = &node.source_id
+                    && self.unique_source_ids.contains(sid.as_str())
+                {
                     target_keys.insert(sid.as_str());
                 }
                 if !node.name.is_empty() {
@@ -279,11 +291,19 @@ mod tests {
             }
         }
 
+        let mut source_id_counts: HashMap<&str, usize> = HashMap::new();
+        for node in doc.nodes.values() {
+            if let Some(sid) = &node.source_id {
+                *source_id_counts.entry(sid.as_str()).or_insert(0) += 1;
+            }
+        }
         let mut target_keys: BTreeSet<&str> = BTreeSet::new();
         for &tid in &target_ids {
             target_keys.insert(tid.as_str());
             if let Some(node) = doc.nodes.get(tid) {
-                if let Some(sid) = &node.source_id {
+                if let Some(sid) = &node.source_id
+                    && source_id_counts.get(sid.as_str()).copied() == Some(1)
+                {
                     target_keys.insert(sid.as_str());
                 }
                 if !node.name.is_empty() {

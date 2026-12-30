@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, CompactWireStore, ComponentPropType, INTERNAL_COMPONENTS_PAGE_ID, NodeId,
-    NodeKind, NodeRecord, PageMeta, PreservedFigData, PropertyValue, SourceId, Transform2D,
-    WireGuid, WireNodeSlice,
+    NodeKind, NodeRecord, PageMeta, PreservedFigData, PropertyValue, Transform2D, WireGuid,
+    WireNodeSlice,
 };
 use crate::kiwi::schema_table::KiwiValue;
 use crate::kiwi::stream::WireStoreReader;
@@ -27,6 +27,7 @@ use super::node_export::{
 };
 use super::raw_match::{children_raw_positions_valid, scan_primary_parent_index};
 use super::scene_headers::NodeDecoder;
+use super::semantic_id::{SemanticId, desired_semantic_id_plugin};
 use super::utf::{guid_from_kiwi, plugin_data_from_nc, read_akort_plugin};
 
 const REF_ENTRY_BYTES: usize = 48;
@@ -60,10 +61,10 @@ impl MasterKind {
     }
 }
 
-pub(crate) fn semantic_id_from_nc(nc: &KiwiValue) -> Option<SourceId> {
+pub(crate) fn semantic_id_from_nc(nc: &KiwiValue) -> Option<SemanticId> {
     let plugins = plugin_data_from_nc(nc);
     let raw = read_akort_plugin(&plugins, AKORT_SEMANTIC_ID_KEY)?;
-    SourceId::new(raw).ok()
+    SemanticId::parse(raw)
 }
 
 fn is_container(kind: NodeKind) -> bool {
@@ -169,8 +170,8 @@ pub(super) fn place_components<'a>(
         }
         reserve_additional(budget, &mut reservation, REF_ENTRY_BYTES * 2)?;
         exported_masters.insert((kind, id.as_str()));
-        if let Some(sid) = &node.source_id {
-            exported_masters.insert((kind, sid.as_str()));
+        if let Some(sem) = desired_semantic_id_plugin(node) {
+            exported_masters.insert((kind, sem));
         }
     }
     roots.sort_unstable();
@@ -483,7 +484,7 @@ pub(crate) struct SceneCandidate {
 #[derive(Debug, Default)]
 pub(crate) struct SceneCandidates {
     items: Vec<SceneCandidate>,
-    masters: BTreeMap<WireGuid, (MasterKind, Option<SourceId>)>,
+    masters: BTreeMap<WireGuid, (MasterKind, Option<SemanticId>)>,
 }
 
 pub(crate) struct HiddenDuplicate {
@@ -542,7 +543,7 @@ impl SceneCandidates {
     ) -> DesignResult<()> {
         if let Some(kind) = MasterKind::from_nc(nc) {
             let sid = semantic_id_from_nc(nc);
-            let sid_len = sid.as_ref().map_or(0, |s| s.as_str().len());
+            let sid_len = sid.as_ref().map_or(0, SemanticId::heap_bytes);
             reserve_additional(budget, res, EDGE_ENTRY_BYTES + sid_len)?;
             self.masters.insert(guid, (kind, sid));
         }
@@ -597,7 +598,7 @@ impl SceneCandidates {
                 tree.mark(i, SceneClass::Visible);
             }
         }
-        let mut visible_masters: BTreeMap<(MasterKind, &SourceId), WireGuid> = BTreeMap::new();
+        let mut visible_masters: BTreeMap<(MasterKind, &SemanticId), WireGuid> = BTreeMap::new();
         for (c, class) in items.iter().zip(&tree.class) {
             if *class == SceneClass::Visible
                 && let Some((kind, Some(sid))) = masters.get(&c.guid)
@@ -656,7 +657,7 @@ struct LayerKey {
     node_type: String,
     name: String,
     position: String,
-    semantic_id: Option<SourceId>,
+    semantic_id: Option<SemanticId>,
 }
 
 impl LayerKey {
@@ -675,7 +676,7 @@ impl LayerKey {
             position: text(nc.field("parentIndex").and_then(|pi| pi.field("position"))),
             semantic_id: semantic_id_from_nc(nc),
         };
-        let sid_len = key.semantic_id.as_ref().map_or(0, |s| s.as_str().len());
+        let sid_len = key.semantic_id.as_ref().map_or(0, SemanticId::heap_bytes);
         let text_len = key.node_type.len() + key.name.len() + key.position.len();
         reserve_additional(budget, res, LAYER_ENTRY_BYTES + text_len + 2 * sid_len)?;
         Ok(key)
@@ -698,7 +699,7 @@ pub(super) struct SceneWire<'a> {
 #[derive(Default)]
 struct VisibleMaster {
     layers: BTreeMap<WireGuid, LayerKey>,
-    by_semantic_id: BTreeMap<SourceId, WireGuid>,
+    by_semantic_id: BTreeMap<SemanticId, WireGuid>,
 }
 
 impl SceneWire<'_> {

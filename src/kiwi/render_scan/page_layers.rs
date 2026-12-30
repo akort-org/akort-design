@@ -168,7 +168,7 @@ impl<'a> LayerReader<'a> {
         }
         let _schema_reservation = budget.try_reserve(SchemaIndex::estimated_bytes(schema))?;
         let id_of = |guid: WireGuid| match skeleton.semantic_ids.get(&guid) {
-            Some(id) => NodeId::from(id.clone()),
+            Some(id) => id.node_id().clone(),
             None => NodeId::new(guid.to_string()),
         };
         let tops = || items.iter().filter(|item| item.parent.is_none());

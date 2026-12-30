@@ -451,7 +451,8 @@ pub(super) fn override_matches(
         || (!target_path.contains('/')
             && (target_path == segment
                 || target_path == node.id.as_str()
-                || node.source_id.as_ref().map(SourceId::as_str) == Some(target_path)))
+                || (crate::ir::split_scoped_id(node.id.as_str()).is_none()
+                    && node.source_id.as_ref().map(SourceId::as_str) == Some(target_path))))
 }
 
 pub(super) fn apply_matching_overrides(

@@ -581,24 +581,31 @@ impl DesignService for DesignEngine {
             list_cache: ListCacheMode::Off,
             emoji: None,
         };
-        let (compiled, effective_limits, effective_budget) = self.tx.with_read_lock(|| {
-            let peek = self.peek_manifest_under_fence()?;
-            let effective_budget =
-                RequestMemoryBudget::new(peek.effective_limits.max_peak_request_bytes);
-            validate_render_request(&req)?;
-            let compiled = self.compile_fig_bytes_with_peeked(
-                file,
-                req.overlay.as_ref(),
-                req.viewport.as_ref(),
-                &effective_budget,
-                &peek,
-                false,
-            )?;
-            Ok((compiled, peek.effective_limits, effective_budget))
-        })?;
+        let (compiled, resolved_node, effective_limits, effective_budget) =
+            self.tx.with_read_lock(|| {
+                let peek = self.peek_manifest_under_fence()?;
+                let effective_budget =
+                    RequestMemoryBudget::new(peek.effective_limits.max_peak_request_bytes);
+                validate_render_request(&req)?;
+                let (compiled, resolved_node) = self.compile_fig_bytes_for_target_with_peeked(
+                    file,
+                    node_id,
+                    req.overlay.as_ref(),
+                    req.viewport.as_ref(),
+                    &effective_budget,
+                    &peek,
+                    false,
+                )?;
+                Ok((
+                    compiled,
+                    resolved_node,
+                    peek.effective_limits,
+                    effective_budget,
+                ))
+            })?;
         let rendered = self.render_from_compiled_fig_payload_with_limits(
             compiled,
-            node_id,
+            resolved_node.as_deref(),
             &req,
             &effective_budget,
             &effective_limits,

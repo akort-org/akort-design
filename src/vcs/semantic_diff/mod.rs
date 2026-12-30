@@ -5,36 +5,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{AkDesignDocument, DiffReport, NodeId, NodeRecord};
 use crate::vcs::MergeEntityKey;
+use crate::vcs::scoped::{ScopeKeyPlan, display_scoped_id, normalize_doc_for_plan};
 
 pub use format::{format_diff_ansi, format_diff_json, format_diff_markdown};
-
-pub(super) fn collect_ambiguous_source_ids<'a>(docs: &[&'a AkDesignDocument]) -> BTreeSet<&'a str> {
-    let mut ambiguous = BTreeSet::new();
-    for doc in docs {
-        let mut seen = BTreeSet::new();
-        for node in doc.nodes.values() {
-            if let Some(sid) = &node.source_id
-                && !seen.insert(sid.as_str())
-            {
-                ambiguous.insert(sid.as_str());
-            }
-        }
-    }
-    ambiguous
-}
-
-pub(super) fn disambiguated_node_key(
-    id: &NodeId,
-    node: &NodeRecord,
-    ambiguous_source_ids: &BTreeSet<&str>,
-) -> MergeEntityKey {
-    match &node.source_id {
-        Some(sid) if !ambiguous_source_ids.contains(sid.as_str()) => {
-            MergeEntityKey::Source(sid.clone())
-        }
-        _ => MergeEntityKey::RawNode(id.clone()),
-    }
-}
 
 struct DocIndex<'a> {
     doc: &'a AkDesignDocument,
@@ -45,11 +18,11 @@ struct DocIndex<'a> {
 }
 
 impl<'a> DocIndex<'a> {
-    fn build(doc: &'a AkDesignDocument, ambiguous_source_ids: &BTreeSet<&str>) -> Self {
+    fn build(doc_idx: usize, doc: &'a AkDesignDocument, scope_plan: &ScopeKeyPlan) -> Self {
         let mut stable_key_by_id = BTreeMap::new();
         let mut node_by_key = BTreeMap::new();
         for (id, node) in &doc.nodes {
-            let key = disambiguated_node_key(id, node, ambiguous_source_ids);
+            let key = scope_plan.disambiguated_node_key(doc_idx, doc, id, node);
             stable_key_by_id.insert(id, key.clone());
             node_by_key.insert(key, node);
         }
@@ -84,14 +57,14 @@ impl<'a> DocIndex<'a> {
             if self.doc.nodes.contains_key(pid) {
                 Some(self.resolve_node_ref(pid).to_string())
             } else if self.page_ids.contains(pid) {
-                Some(format!("page:{}", pid.as_str()))
+                Some(format!("page:{}", display_scoped_id(pid.as_str())))
             } else {
                 Some(MergeEntityKey::RawNode(pid.clone()).to_string())
             }
         } else {
             self.page_of_root
                 .get(&node.id)
-                .map(|pid| format!("page:{}", pid.as_str()))
+                .map(|pid| format!("page:{}", display_scoped_id(pid.as_str())))
         }
     }
 
@@ -177,9 +150,12 @@ pub fn diff_documents(base: &AkDesignDocument, head: &AkDesignDocument) -> DiffR
         &head_norm.color_profile,
     );
 
-    let ambiguous_source_ids = collect_ambiguous_source_ids(&[&base_norm, &head_norm]);
-    let base_idx = DocIndex::build(&base_norm, &ambiguous_source_ids);
-    let head_idx = DocIndex::build(&head_norm, &ambiguous_source_ids);
+    let scope_plan = ScopeKeyPlan::analyze_diff(&base_norm, &head_norm);
+    normalize_doc_for_plan(0, &mut base_norm, &scope_plan);
+    normalize_doc_for_plan(1, &mut head_norm, &scope_plan);
+
+    let base_idx = DocIndex::build(0, &base_norm, &scope_plan);
+    let head_idx = DocIndex::build(1, &head_norm, &scope_plan);
 
     compare::diff_pages(&base_idx, &head_idx, &mut changes);
 
@@ -223,12 +199,17 @@ pub fn diff_document_subtrees(
     let mut head_norm = head.clone();
     head_norm.normalize();
 
-    let (base_page_id, base_ids) = collect_subtree_ids(&base_norm, base_root);
-    let (head_page_id, head_ids) = collect_subtree_ids(&head_norm, head_root);
+    let scope_plan = ScopeKeyPlan::analyze_diff(&base_norm, &head_norm);
+    let base_remap = normalize_doc_for_plan(0, &mut base_norm, &scope_plan);
+    let head_remap = normalize_doc_for_plan(1, &mut head_norm, &scope_plan);
 
-    let ambiguous_source_ids = collect_ambiguous_source_ids(&[&base_norm, &head_norm]);
-    let base_idx = DocIndex::build(&base_norm, &ambiguous_source_ids);
-    let head_idx = DocIndex::build(&head_norm, &ambiguous_source_ids);
+    let mapped_base_root = base_root.map(|id| base_remap.get(id).unwrap_or(id));
+    let mapped_head_root = head_root.map(|id| head_remap.get(id).unwrap_or(id));
+    let (base_page_id, base_ids) = collect_subtree_ids(&base_norm, mapped_base_root);
+    let (head_page_id, head_ids) = collect_subtree_ids(&head_norm, mapped_head_root);
+
+    let base_idx = DocIndex::build(0, &base_norm, &scope_plan);
+    let head_idx = DocIndex::build(1, &head_norm, &scope_plan);
 
     let mut changes = Vec::new();
 

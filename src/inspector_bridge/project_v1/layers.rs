@@ -37,7 +37,9 @@ impl<'a> Projector<'a> {
             }
             let eff = expanded.effective_node.clone();
             let occ = expanded.occurrence_id.clone();
-            let src_occ = if occ.as_str() == eff.id.as_str() {
+            let src_occ = if occ.as_str() == eff.id.as_str()
+                && crate::ir::split_scoped_id(eff.id.as_str()).is_none()
+            {
                 eff.source_id
                     .as_ref()
                     .map(OccurrenceId::from_source)
@@ -61,7 +63,9 @@ impl<'a> Projector<'a> {
                 return None;
             }
             let mut eff = raw_node.clone();
-            let src_occ = if canonical_occ.as_str() == raw_node.id.as_str() {
+            let src_occ = if canonical_occ.as_str() == raw_node.id.as_str()
+                && crate::ir::split_scoped_id(raw_node.id.as_str()).is_none()
+            {
                 raw_node
                     .source_id
                     .as_ref()

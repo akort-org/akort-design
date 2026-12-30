@@ -8,6 +8,7 @@ use crate::ir::{
     VariableCollection,
 };
 use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
+use crate::linker::graph::is_synthetic_default_page;
 use crate::linker::strip_collection_prefix;
 use crate::split_io::split_import::{BudgetedEditPlan, SeenAssets, resolve_store_assets};
 use crate::split_io::{
@@ -25,6 +26,8 @@ pub(super) struct SyncBackPlanState<'a> {
     pub existing_module_paths: &'a BTreeSet<String>,
     pub deleted_paths: &'a BTreeSet<String>,
     pub new_page_paths: Vec<String>,
+    pub new_page_root_order: BTreeMap<String, Vec<String>>,
+    pub needs_root_order: bool,
     pub child_order: BTreeMap<String, Vec<String>>,
     pub diagnostics: Vec<CapabilityDiagnostic>,
 }
@@ -44,7 +47,9 @@ pub(super) fn build_sync_back_edit_plan(
         updated_modules,
         existing_module_paths,
         deleted_paths,
-        mut new_page_paths,
+        new_page_paths,
+        new_page_root_order,
+        needs_root_order,
         child_order,
         diagnostics,
     } = state;
@@ -61,7 +66,11 @@ pub(super) fn build_sync_back_edit_plan(
     let mut writes = Vec::new();
     let mut guard = ReservationHandle::empty();
     for (rel_path, module) in updated_modules {
-        if project.modules.get(rel_path) == Some(module) {
+        if project
+            .modules
+            .get(rel_path)
+            .is_some_and(|orig| module_unchanged(orig, module))
+        {
             continue;
         }
         let formatted = formatter.format_module(module)?;
@@ -111,25 +120,9 @@ pub(super) fn build_sync_back_edit_plan(
         });
     }
 
-    new_page_paths.retain(|p| !deleted_paths.contains(p));
-    let mut new_page_root_order: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for rel_path in &new_page_paths {
-        if let Some(module) = updated_modules.get(rel_path)
-            && let Some(page) = module.document.pages.first()
-            && !page.root_children.is_empty()
-        {
-            new_page_root_order.insert(
-                rel_path.clone(),
-                page.root_children
-                    .iter()
-                    .map(|id| id.as_str().to_owned())
-                    .collect(),
-            );
-        }
-    }
     let desired_color_profile = Some(edited_doc.color_profile);
     let page_root_order_changed = if project.manifest.page_root_order.is_empty() {
-        any_page_needs_root_order(updated_modules, &new_page_paths)
+        needs_root_order
     } else {
         project.manifest.page_root_order != new_page_root_order
     };
@@ -259,7 +252,92 @@ fn collect_external_roots_from_uses<'a>(
     ordered
 }
 
-fn any_page_needs_root_order(
+fn module_unchanged(original: &ParsedModule, updated: &ParsedModule) -> bool {
+    if original == updated {
+        return true;
+    }
+    let ParsedModule {
+        kind,
+        rel_path,
+        uses,
+        slots,
+        slot_fills,
+        document: orig_doc,
+        spans,
+        preservation_ref,
+        made_ids,
+    } = original;
+    if *kind != updated.kind
+        || *rel_path != updated.rel_path
+        || *uses != updated.uses
+        || *slots != updated.slots
+        || *slot_fills != updated.slot_fills
+        || *spans != updated.spans
+        || *preservation_ref != updated.preservation_ref
+        || *made_ids != updated.made_ids
+    {
+        return false;
+    }
+    let AkDesignDocument {
+        name,
+        version,
+        color_profile,
+        pages: orig_pages,
+        nodes,
+        collections,
+        styles,
+        code_connect,
+        preserved,
+        provenance,
+    } = orig_doc;
+    let upd_doc = &updated.document;
+    if *name != upd_doc.name
+        || *version != upd_doc.version
+        || *color_profile != upd_doc.color_profile
+        || *nodes != upd_doc.nodes
+        || *collections != upd_doc.collections
+        || *styles != upd_doc.styles
+        || *code_connect != upd_doc.code_connect
+        || *preserved != upd_doc.preserved
+        || *provenance != upd_doc.provenance
+    {
+        return false;
+    }
+    match updated.kind {
+        ModuleKind::Screen | ModuleKind::Component => {
+            upd_doc.pages.is_empty()
+                && orig_pages
+                    .iter()
+                    .all(|page| is_synthetic_default_page(original, page))
+        }
+        ModuleKind::Page => {
+            let orig_only_own_roots = orig_pages.iter().all(|page| {
+                page.root_children
+                    .iter()
+                    .all(|id| orig_doc.nodes.contains_key(id))
+            });
+            if !orig_only_own_roots || orig_pages.len() != upd_doc.pages.len() {
+                return false;
+            }
+            orig_pages
+                .iter()
+                .zip(&upd_doc.pages)
+                .all(|(orig_p, upd_p)| {
+                    orig_p.id == upd_p.id
+                        && orig_p.name == upd_p.name
+                        && orig_p.background == upd_p.background
+                        && orig_p.background_token == upd_p.background_token
+                        && orig_p.root_children.iter().eq(upd_p
+                            .root_children
+                            .iter()
+                            .filter(|id| upd_doc.nodes.contains_key(*id)))
+                })
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn any_page_needs_root_order(
     updated_modules: &BTreeMap<String, ParsedModule>,
     page_paths: &[String],
 ) -> bool {

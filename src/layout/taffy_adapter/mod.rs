@@ -344,7 +344,8 @@ impl<'a> LayoutContext<'a> {
         {
             return None;
         }
-        if let Some(src_id) = &node.source_id
+        if crate::ir::split_scoped_id(node.id.as_str()).is_none()
+            && let Some(src_id) = &node.source_id
             && invalidated.contains(&NodeId::new(src_id.as_str()))
         {
             return None;

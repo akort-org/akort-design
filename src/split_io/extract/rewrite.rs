@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{classify_validated_module_path, validate_extraction_dag_edge, validate_use_aliases};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, ParsedModule, SourceId, SplitProject,
-    UseDecl,
+    ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, ParsedModule, SourceId, UseDecl,
+    local_id, split_scoped_id,
 };
 use crate::split_io::token_refs::node_token_refs;
 use crate::vcs::token_refs::ref_base;
@@ -36,22 +36,25 @@ pub(super) fn validate_no_unresolved_local_dependencies(
             if uses_external_alias {
                 continue;
             }
-            let in_extracted = extracted_nodes.values().any(|n| {
+            if split_scoped_id(raw).is_some_and(|(_, path)| path != owner_rel_path) {
+                continue;
+            }
+            let matches_local_comp = |n: &NodeRecord| {
                 matches!(n.kind, NodeKind::Component | NodeKind::ComponentSet)
                     && (n.id.as_str() == raw
+                        || local_id(&n.id).as_ref() == raw
                         || n.name == raw
                         || n.source_id.as_ref().map(SourceId::as_str) == Some(raw))
-            });
+            };
+            let in_extracted = extracted_nodes.values().any(matches_local_comp);
             if in_extracted {
                 continue;
             }
-            let remaining_local_comp = owner_module.document.nodes.iter().any(|(id, n)| {
-                !extracted_nodes.contains_key(id)
-                    && matches!(n.kind, NodeKind::Component | NodeKind::ComponentSet)
-                    && (n.id.as_str() == raw
-                        || n.name == raw
-                        || n.source_id.as_ref().map(SourceId::as_str) == Some(raw))
-            });
+            let remaining_local_comp = owner_module
+                .document
+                .nodes
+                .iter()
+                .any(|(id, n)| !extracted_nodes.contains_key(id) && matches_local_comp(n));
             if remaining_local_comp {
                 return Err(DesignError::Validation(format!(
                     "cannot extract `{extracted_root_id}`: instance `{}` references local component `{comp_id}` in `{owner_rel_path}` which cannot be imported without violating module DAG/acyclicity",
@@ -141,15 +144,21 @@ fn node_segment(node: &NodeRecord) -> &str {
         .unwrap_or_else(|| node.id.as_str())
 }
 
+struct DescRelPaths {
+    by_id: String,
+    by_source: String,
+}
+
 pub(super) fn validate_enclosing_component_overrides(
-    project: &SplitProject,
+    modules: &BTreeMap<String, ParsedModule>,
     owner_rel_path: &str,
     owner_module: &ParsedModule,
     root_node: &NodeRecord,
     descendant_ids: &BTreeSet<NodeId>,
 ) -> DesignResult<()> {
-    let mut enclosing_comps: Vec<(&NodeRecord, String)> = Vec::new();
-    let mut segments_up: Vec<&str> = vec![node_segment(root_node)];
+    let mut enclosing_comps: Vec<(&NodeRecord, String, String)> = Vec::new();
+    let mut id_segments_up: Vec<&str> = vec![root_node.id.as_str()];
+    let mut src_segments_up: Vec<&str> = vec![node_segment(root_node)];
     let mut visited_anc = BTreeSet::new();
     let mut cur = root_node.parent.as_ref();
     while let Some(parent_id) = cur {
@@ -163,15 +172,22 @@ pub(super) fn validate_enclosing_component_overrides(
             parent_node.kind,
             NodeKind::Component | NodeKind::ComponentSet
         ) {
-            let rel_path = segments_up
+            let id_rel = id_segments_up
                 .iter()
                 .rev()
                 .copied()
                 .collect::<Vec<_>>()
                 .join("/");
-            enclosing_comps.push((parent_node, rel_path));
+            let src_rel = src_segments_up
+                .iter()
+                .rev()
+                .copied()
+                .collect::<Vec<_>>()
+                .join("/");
+            enclosing_comps.push((parent_node, id_rel, src_rel));
         } else {
-            segments_up.push(node_segment(parent_node));
+            id_segments_up.push(parent_node.id.as_str());
+            src_segments_up.push(node_segment(parent_node));
         }
         cur = parent_node.parent.as_ref();
     }
@@ -180,9 +196,10 @@ pub(super) fn validate_enclosing_component_overrides(
         return Ok(());
     }
 
-    let mut desc_rel_paths: BTreeMap<&NodeId, String> = BTreeMap::new();
+    let mut desc_rel_paths: BTreeMap<&NodeId, DescRelPaths> = BTreeMap::new();
     for desc_id in descendant_ids {
-        let mut parts: Vec<&str> = Vec::new();
+        let mut id_parts: Vec<&str> = Vec::new();
+        let mut src_parts: Vec<&str> = Vec::new();
         let mut step = Some(desc_id);
         let mut seen = BTreeSet::new();
         while let Some(id) = step {
@@ -190,17 +207,25 @@ pub(super) fn validate_enclosing_component_overrides(
                 break;
             }
             if let Some(node) = owner_module.document.nodes.get(id) {
-                parts.push(node_segment(node));
+                id_parts.push(node.id.as_str());
+                src_parts.push(node_segment(node));
                 step = node.parent.as_ref();
             } else {
                 break;
             }
         }
-        parts.reverse();
-        desc_rel_paths.insert(desc_id, parts.join("/"));
+        id_parts.reverse();
+        src_parts.reverse();
+        desc_rel_paths.insert(
+            desc_id,
+            DescRelPaths {
+                by_id: id_parts.join("/"),
+                by_source: src_parts.join("/"),
+            },
+        );
     }
 
-    for (mod_path, module) in &project.modules {
+    for (mod_path, module) in modules {
         for inst in module.document.nodes.values() {
             if inst.kind != NodeKind::Instance || inst.instance_overrides.is_empty() {
                 continue;
@@ -208,7 +233,7 @@ pub(super) fn validate_enclosing_component_overrides(
             let Some(comp_ref) = &inst.component_id else {
                 continue;
             };
-            for (enclosing_comp, inst_rel_path) in &enclosing_comps {
+            for (enclosing_comp, id_rel_path, src_rel_path) in &enclosing_comps {
                 if !instance_targets_component(
                     comp_ref,
                     mod_path,
@@ -218,7 +243,8 @@ pub(super) fn validate_enclosing_component_overrides(
                 ) {
                     continue;
                 }
-                let root_prefix = format!("{inst_rel_path}/");
+                let id_root_prefix = format!("{id_rel_path}/");
+                let src_root_prefix = format!("{src_rel_path}/");
                 for ov in &inst.instance_overrides {
                     if ov.target_path.starts_with("@prop:") {
                         continue;
@@ -229,7 +255,10 @@ pub(super) fn validate_enclosing_component_overrides(
                         None => (ov.target_path.as_str(), false),
                     };
 
-                    if let Some(rest) = node_target.strip_prefix(&root_prefix) {
+                    if let Some(rest) = node_target
+                        .strip_prefix(&id_root_prefix)
+                        .or_else(|| node_target.strip_prefix(&src_root_prefix))
+                    {
                         if let Some((desc_id, desc_node)) = find_matching_descendant(
                             rest,
                             owner_module,
@@ -256,7 +285,7 @@ pub(super) fn validate_enclosing_component_overrides(
                         continue;
                     }
 
-                    if matches_root_target(node_target, inst_rel_path, root_node) {
+                    if matches_root_target(node_target, id_rel_path, src_rel_path, root_node) {
                         if !is_prop_target
                             && matches!(
                                 ov.value,
@@ -280,7 +309,7 @@ pub(super) fn validate_enclosing_component_overrides(
                         &desc_rel_paths,
                     ) {
                         return Err(DesignError::Validation(format!(
-                            "cannot extract `{}`: instance `{}` in `{mod_path}` overrides descendant `{desc_id}` via unqualified target_path `{}` (must be path-qualified with `{root_prefix}...`)",
+                            "cannot extract `{}`: instance `{}` in `{mod_path}` overrides descendant `{desc_id}` via unqualified target_path `{}` (must be path-qualified with `{src_root_prefix}...`)",
                             root_node.id, inst.id, ov.target_path
                         )));
                     }
@@ -300,9 +329,14 @@ fn instance_targets_component(
     enclosing_comp: &NodeRecord,
 ) -> bool {
     let raw = comp_ref.as_str();
-    if raw == enclosing_comp.id.as_str()
-        || enclosing_comp.source_id.as_ref().map(SourceId::as_str) == Some(raw)
-        || (inst_mod_path == owner_rel_path && raw == enclosing_comp.name)
+    if raw == enclosing_comp.id.as_str() {
+        return true;
+    }
+    if inst_mod_path == owner_rel_path
+        && split_scoped_id(raw).is_none()
+        && (raw == enclosing_comp.name
+            || local_id(&enclosing_comp.id).as_ref() == raw
+            || enclosing_comp.source_id.as_ref().map(SourceId::as_str) == Some(raw))
     {
         return true;
     }
@@ -315,16 +349,24 @@ fn instance_targets_component(
     {
         return sym == enclosing_comp.id.as_str()
             || sym == enclosing_comp.name
+            || local_id(&enclosing_comp.id).as_ref() == sym
             || enclosing_comp.source_id.as_ref().map(SourceId::as_str) == Some(sym);
     }
     false
 }
 
-fn matches_root_target(target_path: &str, inst_rel_path: &str, root_node: &NodeRecord) -> bool {
-    target_path == inst_rel_path
+fn matches_root_target(
+    target_path: &str,
+    id_rel_path: &str,
+    src_rel_path: &str,
+    root_node: &NodeRecord,
+) -> bool {
+    target_path == id_rel_path
+        || target_path == src_rel_path
         || (!target_path.contains('/')
             && (target_path == node_segment(root_node)
                 || target_path == root_node.id.as_str()
+                || local_id(&root_node.id).as_ref() == target_path
                 || root_node.source_id.as_ref().map(SourceId::as_str) == Some(target_path)))
 }
 
@@ -332,22 +374,32 @@ fn find_matching_descendant<'a>(
     target: &str,
     owner_module: &'a ParsedModule,
     descendant_ids: &BTreeSet<NodeId>,
-    desc_rel_paths: &BTreeMap<&NodeId, String>,
+    desc_rel_paths: &BTreeMap<&NodeId, DescRelPaths>,
 ) -> Option<(&'a NodeId, &'a NodeRecord)> {
     let last_seg = target.rsplit('/').next().unwrap_or(target);
     for desc_id in descendant_ids {
         let Some((key, desc_node)) = owner_module.document.nodes.get_key_value(desc_id) else {
             continue;
         };
-        if desc_rel_paths.get(desc_id).map(String::as_str) == Some(target) {
+        if let Some(paths) = desc_rel_paths.get(desc_id)
+            && (paths.by_id == target || paths.by_source == target)
+        {
             return Some((key, desc_node));
         }
         let seg = node_segment(desc_node);
         let id_str = desc_node.id.as_str();
+        let local = local_id(&desc_node.id);
         let sid_str = desc_node.source_id.as_ref().map(SourceId::as_str);
-        if (!target.contains('/') && (target == seg || target == id_str || sid_str == Some(target)))
+        if (!target.contains('/')
+            && (target == seg
+                || target == id_str
+                || local.as_ref() == target
+                || sid_str == Some(target)))
             || (target.contains('/')
-                && (last_seg == seg || last_seg == id_str || sid_str == Some(last_seg)))
+                && (last_seg == seg
+                    || last_seg == id_str
+                    || local.as_ref() == last_seg
+                    || sid_str == Some(last_seg)))
         {
             return Some((key, desc_node));
         }
@@ -387,7 +439,7 @@ fn is_override_value_eligible(node: &NodeRecord, value: &OverrideValue) -> bool 
 }
 
 pub(super) fn collect_and_validate_extracted_uses(
-    project: &SplitProject,
+    modules: &BTreeMap<String, ParsedModule>,
     node_id: &NodeId,
     owner_rel_path: &str,
     owner_module: &ParsedModule,
@@ -446,23 +498,41 @@ pub(super) fn collect_and_validate_extracted_uses(
         }
     }
 
+    let mut source_id_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for module in modules.values() {
+        for node in module.document.nodes.values() {
+            if let Some(sid) = &node.source_id {
+                *source_id_counts.entry(sid.as_str()).or_insert(0) += 1;
+            }
+        }
+    }
+
     let mut out = Vec::new();
     let mut selected_aliases = BTreeSet::new();
     let mut selected_paths = BTreeSet::new();
 
     for decl in &owner_module.uses {
         let alias_used = referenced_aliases.contains(decl.alias.as_str());
-        let direct_target_used = project
-            .modules
-            .get(&decl.module_path)
-            .is_some_and(|target| {
-                referenced_comp_ids.iter().any(|comp_id| {
-                    target.document.nodes.contains_key(*comp_id)
-                        || target.document.nodes.values().any(|n| {
-                            n.source_id.as_ref().map(SourceId::as_str) == Some(comp_id.as_str())
-                        })
-                })
-            });
+        let direct_target_used = modules.get(&decl.module_path).is_some_and(|target| {
+            referenced_comp_ids.iter().any(|comp_id| {
+                if target.document.nodes.contains_key(*comp_id) {
+                    return true;
+                }
+                let raw = comp_id.as_str();
+                let is_qualified = raw
+                    .split_once("::")
+                    .or_else(|| raw.split_once('.'))
+                    .is_some_and(|(alias, _)| owner_aliases.contains(alias));
+                !is_qualified
+                    && split_scoped_id(raw).is_none()
+                    && source_id_counts.get(raw).copied() == Some(1)
+                    && target
+                        .document
+                        .nodes
+                        .values()
+                        .any(|n| n.source_id.as_ref().map(SourceId::as_str) == Some(raw))
+            })
+        });
         if (alias_used || direct_target_used) && selected_aliases.insert(decl.alias.as_str()) {
             selected_paths.insert(decl.module_path.as_str());
             out.push(decl.clone());
@@ -497,7 +567,7 @@ pub(super) fn collect_and_validate_extracted_uses(
             target_kebab_path,
             &decl.module_path,
         )?;
-        if let Some(target_mod) = project.modules.get(&decl.module_path)
+        if let Some(target_mod) = modules.get(&decl.module_path)
             && target_mod.kind != ModuleKind::SingleFile
             && target_mod.kind != path_kind
         {
@@ -512,13 +582,13 @@ pub(super) fn collect_and_validate_extracted_uses(
     }
 
     validate_use_aliases(target_kebab_path, &out)?;
-    validate_no_import_cycle(project, node_id, owner_rel_path, target_kebab_path, &out)?;
+    validate_no_import_cycle(modules, node_id, owner_rel_path, target_kebab_path, &out)?;
 
     Ok(out)
 }
 
 fn validate_no_import_cycle<'a>(
-    project: &'a SplitProject,
+    modules: &'a BTreeMap<String, ParsedModule>,
     node_id: &NodeId,
     owner_rel_path: &'a str,
     target_kebab_path: &'a str,
@@ -536,7 +606,7 @@ fn validate_no_import_cycle<'a>(
             )));
         }
         if dfs_finds_cycle_target(
-            project,
+            modules,
             dep,
             owner_rel_path,
             target_kebab_path,
@@ -553,7 +623,7 @@ fn validate_no_import_cycle<'a>(
 }
 
 fn dfs_finds_cycle_target<'a>(
-    project: &'a SplitProject,
+    modules: &'a BTreeMap<String, ParsedModule>,
     current: &'a str,
     owner_rel_path: &'a str,
     target_kebab_path: &'a str,
@@ -564,7 +634,7 @@ fn dfs_finds_cycle_target<'a>(
         return false;
     }
     stack.push(current);
-    if let Some(module) = project.modules.get(current) {
+    if let Some(module) = modules.get(current) {
         for decl in &module.uses {
             let next = decl.module_path.as_str();
             if next == owner_rel_path || next == target_kebab_path {
@@ -572,7 +642,7 @@ fn dfs_finds_cycle_target<'a>(
                 return true;
             }
             if dfs_finds_cycle_target(
-                project,
+                modules,
                 next,
                 owner_rel_path,
                 target_kebab_path,

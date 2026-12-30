@@ -1,47 +1,35 @@
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::ops::Deref;
 
 use crate::assets::WorkspaceAssetStore;
 use crate::assets::png_budget::enforce_budget_ceiling;
 use crate::error::{DesignError, DesignResult};
-use crate::fs::{JailedFs, WorkspaceFs as _};
+use crate::fs::JailedFs;
 use crate::ir::{
-    AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, LINK_TARGET_MISSING,
-    ParseMode, ThemeOverlay, ViewportSpec, absent_records, assumed_ratios,
-    check_text_fill_color_conflict, extend_diagnostics_dedup, is_file_reference,
-    link_target_missing, missing_link_targets, stored_paint_conflict,
+    AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, NodeId, ParseMode,
+    SourceSpan, ThemeOverlay, ViewportSpec, absent_records, extend_diagnostics_dedup,
 };
-use crate::kiwi::convert::{
-    RenderOnlyDocument, compile_fig_with_diagnostics, lost_thumbnails, missing_envelope,
-    moved_components, unused_in_slices,
-};
+use crate::kiwi::convert::{RenderOnlyDocument, lost_thumbnails};
 use crate::kiwi::render_scan::RenderScope;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
-use crate::linker::{LinkedProject, PeekedManifestSnapshot, sha256_hex};
+use crate::linker::{LinkedProject, PeekedManifestSnapshot};
 use crate::raster::{SvgExportOutput, export_svg_with_budget};
-use crate::scene::validate_tree_with_limits;
 
 pub(super) use super::cache::deps::{CanonicalCompile, CompileOrigin};
 use super::cache::deps::{
     Dependency, TraceIncomplete, finalize_canonical_compile, merge_dependency,
     resolve_overlay_with_dep,
 };
-use super::cache::fig_write::{
-    CacheLookupStep, FigEncoder, UnkeptFig, WrittenFig, lookup_cached_fig_step,
+use super::cache::fig_write::{UnkeptFig, WrittenFig};
+use super::filter::{
+    resolve_authored_target_input, resolve_target_node_id, validate_render_request,
 };
-use super::cache::{
-    BakeContext, bake_document, build_prepared_render_data, cache_rel_path,
-    compute_invalidation_closure, compute_project_cache_key, read_cached_diagnostics,
-    view_covers_roots, with_transient_components, write_cached_diagnostics,
-};
-use super::filter::{resolve_target_node_id, validate_render_request};
 use super::id_report::id_diagnostics;
-use super::load::{apply_effective_theme_to_doc, is_fig_path};
-use super::resolve::ignored_values;
-use super::{
-    CompileFigOptions, CompiledFig, CompiledFigBytes, DesignEngine, RenderRequest,
-    scope_cache_key_for_limits,
-};
+use super::load::is_fig_path;
+use super::{CompileFigOptions, CompiledFig, CompiledFigBytes, DesignEngine, RenderRequest};
+
+mod encode;
 
 /// Lent out only by reference, so the render-only variant stays private to rendering.
 pub(super) enum DirectRenderDoc {
@@ -86,6 +74,10 @@ pub(super) struct CompiledForRender {
     pub(super) origin: Option<Result<CompileOrigin, TraceIncomplete>>,
     /// Where the file is when the design cache could not take it.
     pub(super) unkept: Option<UnkeptFig>,
+    /// Canonical node id (or occurrence path with resolved addresses) resolved from the linked project.
+    pub(super) resolved_node_id: Option<String>,
+    /// Exact `file:line:col` spans from the linked project when tracing/inspection needs them.
+    pub(super) sources: BTreeMap<NodeId, SourceSpan>,
 }
 
 /// The cache slot of one compile, with the jail, limits and budget it runs under.
@@ -341,8 +333,11 @@ impl DesignEngine {
         let scope = RenderScope::for_targets(targets, viewport.is_some(), Some(1.0));
         let inputs = self.load_doc_assets_for_direct_render(file, overlay, scope, budget, None)?;
         let asset_store = WorkspaceAssetStore::from_asset_store(inputs.assets);
+        let resolved_node = node_id
+            .map(|raw| resolve_authored_target_input(&inputs.doc, raw))
+            .transpose()?;
         let first_page = || inputs.doc.pages.first().map(|page| page.id.as_str());
-        let target = node_id.or_else(first_page);
+        let target = resolved_node.as_deref().or_else(first_page);
         let resolved = self.resolve_linked_view_scoped(
             &inputs.doc,
             inputs.overlay.as_ref(),
@@ -350,7 +345,7 @@ impl DesignEngine {
             &inputs.limits,
             target.as_ref().map(std::slice::from_ref),
         )?;
-        let target_id = match node_id {
+        let target_id = match resolved_node.as_deref() {
             Some(raw) => resolve_target_node_id(&inputs.doc, &resolved, raw)?,
             None => inputs
                 .doc
@@ -479,16 +474,20 @@ impl DesignEngine {
     }
 
     /// Compiles `file` for rendering, also when `.akort/design-cache` cannot take the file; it then exists for this request only.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn compile_fig_artifact_for_render(
         &self,
         file: &str,
+        node_id: Option<&str>,
         overlay: Option<&ThemeOverlay>,
         viewport: Option<&ViewportSpec>,
         budget: &RequestMemoryBudget,
         peeked: &PeekedManifestSnapshot,
         trace: bool,
     ) -> DesignResult<CompiledForRender> {
-        self.compile_fig_artifact_impl_inner(file, overlay, viewport, budget, peeked, trace, true)
+        self.compile_fig_artifact_impl_inner(
+            file, node_id, overlay, viewport, budget, peeked, trace, true,
+        )
     }
 
     fn compile_fig_artifact_impl(
@@ -504,8 +503,9 @@ impl DesignEngine {
             compiled,
             origin,
             unkept,
+            ..
         } = self.compile_fig_artifact_impl_inner(
-            file, overlay, viewport, budget, peeked, trace, false,
+            file, None, overlay, viewport, budget, peeked, trace, false,
         )?;
         let written = WrittenFig {
             artifact: compiled.artifact,
@@ -519,6 +519,7 @@ impl DesignEngine {
     fn compile_fig_artifact_impl_inner(
         &self,
         file: &str,
+        node_id: Option<&str>,
         overlay: Option<&ThemeOverlay>,
         viewport: Option<&ViewportSpec>,
         budget: &RequestMemoryBudget,
@@ -533,6 +534,9 @@ impl DesignEngine {
             budget,
             traced_deps,
         } = self.load_compile_source_impl(file, overlay, budget, peeked, trace)?;
+        let resolved_node_id = node_id
+            .map(|raw| resolve_authored_target_input(&linked.document, raw))
+            .transpose()?;
         let opts = CompileFigOptions {
             eff_overlay: eff_overlay.as_ref(),
             theme_sha256: theme_sha256.as_deref(),
@@ -552,7 +556,11 @@ impl DesignEngine {
         } = linked;
         // It holds every parsed module, which the compile does not need.
         drop(graph);
-        let sources = source_index.node_to_file;
+        let sources = if trace {
+            source_index.node_to_file
+        } else {
+            BTreeMap::new()
+        };
         let WrittenFig {
             artifact,
             mut diagnostics,
@@ -562,7 +570,7 @@ impl DesignEngine {
             deps.map(|dependencies| CompileOrigin {
                 cache_key: target.cache_key.clone(),
                 dependencies,
-                sources,
+                sources: sources.clone(),
                 appended: appended.clone(),
             })
         });
@@ -574,6 +582,8 @@ impl DesignEngine {
             },
             origin,
             unkept,
+            resolved_node_id,
+            sources,
         })
     }
 
@@ -597,6 +607,29 @@ impl DesignEngine {
         peeked: &PeekedManifestSnapshot,
         persist_cache: bool,
     ) -> DesignResult<CompiledFigBytes> {
+        self.compile_fig_bytes_for_target_with_peeked(
+            file,
+            None,
+            overlay,
+            viewport,
+            budget,
+            peeked,
+            persist_cache,
+        )
+        .map(|(compiled, _)| compiled)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn compile_fig_bytes_for_target_with_peeked(
+        &self,
+        file: &str,
+        node_id: Option<&str>,
+        overlay: Option<&ThemeOverlay>,
+        viewport: Option<&ViewportSpec>,
+        budget: &RequestMemoryBudget,
+        peeked: &PeekedManifestSnapshot,
+        persist_cache: bool,
+    ) -> DesignResult<(CompiledFigBytes, Option<String>)> {
         let LoadedCompileSource {
             linked,
             eff_overlay,
@@ -604,6 +637,9 @@ impl DesignEngine {
             budget,
             ..
         } = self.load_compile_source_with_peeked(file, overlay, budget, peeked)?;
+        let resolved_node_id = node_id
+            .map(|raw| resolve_authored_target_input(&linked.document, raw))
+            .transpose()?;
         let opts = CompileFigOptions {
             eff_overlay: eff_overlay.as_ref(),
             theme_sha256: theme_sha256.as_deref(),
@@ -614,10 +650,10 @@ impl DesignEngine {
         let target = self.fig_compile_target(&linked, &opts, &budget, &peeked.effective_limits)?;
         let ids = id_diagnostics(&linked.graph);
         let mut compiled =
-            self.compile_document_to_fig_bytes(into_document(linked), &opts, &target)?;
+            self.compile_document_to_fig_bytes(encode::into_document(linked), &opts, &target)?;
         let own = ids.into_iter().chain(peeked.raised_limits.clone());
         compiled.diagnostics.extend(own);
-        Ok(compiled)
+        Ok((compiled, resolved_node_id))
     }
 
     /// Always writes the design cache; the output size is not limited by `max_fig_input_bytes`.
@@ -647,309 +683,5 @@ impl DesignEngine {
         let mut compiled = self.compile_document_to_fig_bytes(doc, &opts, &target)?;
         compiled.diagnostics.extend(id_diagnostics(&linked.graph));
         Ok(compiled)
-    }
-
-    fn fig_compile_target(
-        &self,
-        linked: &LinkedProject,
-        opts: &CompileFigOptions<'_>,
-        budget: &RequestMemoryBudget,
-        limits: &DesignLimits,
-    ) -> DesignResult<FigCompileTarget> {
-        enforce_budget_ceiling(budget)?;
-        let limits = limits.clamped_to_hard_ceilings();
-        let nodes = linked.document.nodes.values();
-        for node in nodes.filter(|node| !is_file_reference(node.id.as_str())) {
-            check_text_fill_color_conflict(&linked.document, node)
-                .map_err(DesignError::Validation)?;
-        }
-        let base_cache_key =
-            compute_project_cache_key(linked, opts.eff_overlay, opts.theme_sha256, opts.viewport)?;
-        Ok(FigCompileTarget {
-            fs: self.fs_for_limits(&limits)?,
-            cache_key: self
-                .scope_cache_key_for_fonts(scope_cache_key_for_limits(&base_cache_key, &limits)),
-            budget: Self::effective_budget(Some(budget), &limits),
-            limits,
-        })
-    }
-
-    /// A file laid out with fonts from outside must not be taken for one with the built-in fonts.
-    fn scope_cache_key_for_fonts(&self, key: String) -> String {
-        match self.shaper.font_fingerprint() {
-            Some(fonts) => sha256_hex(format!("fonts-v1:{key}:{fonts}").as_bytes()),
-            None => key,
-        }
-    }
-
-    fn compile_document_to_fig_artifact(
-        &self,
-        doc: Cow<'_, AkDesignDocument>,
-        opts: &CompileFigOptions<'_>,
-        target: &FigCompileTarget,
-    ) -> DesignResult<CompiledFig> {
-        self.write_document_as_fig(doc, opts, target, false)?
-            .into_kept()
-    }
-
-    fn write_document_as_fig(
-        &self,
-        doc: Cow<'_, AkDesignDocument>,
-        opts: &CompileFigOptions<'_>,
-        target: &FigCompileTarget,
-        may_stay_unkept: bool,
-    ) -> DesignResult<WrittenFig> {
-        if !opts.persist_cache {
-            return Err(DesignError::Internal(
-                "a `.fig` artifact is always written to the design cache, but the caller asked for no cache write"
-                    .to_owned(),
-            ));
-        }
-        let FigCompileTarget {
-            fs,
-            cache_key,
-            budget,
-            ..
-        } = target;
-
-        let unusable = match lookup_cached_fig_step(fs, cache_key, budget, may_stay_unkept)? {
-            CacheLookupStep::Hit {
-                artifact,
-                diagnostics,
-            } => {
-                return Ok(WrittenFig {
-                    artifact,
-                    diagnostics,
-                    unkept: None,
-                });
-            }
-            CacheLookupStep::Miss { unusable } => unusable,
-        };
-        let _span = crate::perf::span(crate::perf::Stage::FigEncode);
-        self.prepare_fig_encoder(doc, opts, target)?
-            .write(fs, cache_key, unusable, may_stay_unkept)
-    }
-
-    fn compile_document_to_fig_bytes(
-        &self,
-        doc: Cow<'_, AkDesignDocument>,
-        opts: &CompileFigOptions<'_>,
-        target: &FigCompileTarget,
-    ) -> DesignResult<CompiledFigBytes> {
-        let FigCompileTarget {
-            fs,
-            cache_key,
-            limits,
-            budget,
-        } = target;
-        let cache_rel = cache_rel_path(cache_key);
-        if fs.exists(&cache_rel)? {
-            match self.read_bytes_budgeted_with_limits(
-                &cache_rel,
-                limits.max_fig_input_bytes,
-                limits,
-                budget,
-            ) {
-                Ok((fig_bytes, guard)) => {
-                    let diagnostics = read_cached_diagnostics(fs, cache_key, budget)?;
-                    let artifact = CompiledFigArtifact {
-                        path: cache_rel,
-                        sha256: sha256_hex(&fig_bytes),
-                        bytes_len: fig_bytes.len(),
-                        cache_hit: true,
-                    };
-                    return Ok(CompiledFigBytes {
-                        artifact,
-                        fig_bytes,
-                        guard,
-                        diagnostics,
-                    });
-                }
-                Err(DesignError::NotFound(_)) => {}
-                Err(err) => return Err(err),
-            }
-        }
-
-        let _span = crate::perf::span(crate::perf::Stage::FigEncode);
-        let FigEncoder {
-            doc,
-            assets,
-            prepared,
-            mut diagnostics,
-            ..
-        } = self.prepare_fig_encoder(doc, opts, target)?;
-        let (fig_bytes, export_diagnostics) = compile_fig_with_diagnostics(
-            doc.as_ref(),
-            assets.as_asset_store(),
-            prepared.as_ref(),
-            budget,
-            limits,
-        )?;
-        extend_diagnostics_dedup(&mut diagnostics, export_diagnostics);
-        drop((prepared, assets, doc));
-
-        if fig_bytes.len() > limits.max_fig_input_bytes {
-            return Err(DesignError::LimitExceeded {
-                limit: "MAX_FIG_INPUT_BYTES",
-                actual: fig_bytes.len() as u64,
-                max: limits.max_fig_input_bytes as u64,
-            });
-        }
-
-        let path = if opts.persist_cache {
-            write_cached_diagnostics(fs, cache_key, &diagnostics)?;
-            fs.write_atomic(&cache_rel, &fig_bytes)?;
-            cache_rel
-        } else {
-            String::new()
-        };
-        let artifact = CompiledFigArtifact {
-            path,
-            sha256: sha256_hex(&fig_bytes),
-            bytes_len: fig_bytes.len(),
-            cache_hit: false,
-        };
-        let guard = budget.try_reserve(fig_bytes.len())?;
-        Ok(CompiledFigBytes {
-            artifact,
-            fig_bytes,
-            guard,
-            diagnostics,
-        })
-    }
-
-    /// Lays out, themes, bakes and shapes `doc`; keeps only what the encoder reads.
-    fn prepare_fig_encoder<'a>(
-        &self,
-        doc: Cow<'a, AkDesignDocument>,
-        opts: &CompileFigOptions<'_>,
-        target: &'a FigCompileTarget,
-    ) -> DesignResult<FigEncoder<'a>> {
-        let FigCompileTarget {
-            fs, limits, budget, ..
-        } = target;
-        validate_tree_with_limits(&doc, limits)?;
-        let invalidation = compute_invalidation_closure(&doc, opts.eff_overlay, opts.viewport);
-        let assets = WorkspaceAssetStore::open_referenced_lazy(fs, &doc, limits, budget)?;
-        let is_clean_preserved = invalidation.is_clean_roundtrip && doc.preserved.is_some();
-        let (source_doc, transient_roots) = if is_clean_preserved {
-            (Cow::Borrowed(&*doc), Vec::new())
-        } else {
-            with_transient_components(&doc, &invalidation)
-        };
-        let precomputed = opts
-            .precomputed_resolved
-            .filter(|view| view_covers_roots(view, &transient_roots));
-        let owned_resolved = if is_clean_preserved || precomputed.is_some() {
-            None
-        } else {
-            Some(self.resolve_linked_view_with_limits(
-                &source_doc,
-                opts.eff_overlay,
-                opts.viewport,
-                limits,
-            )?)
-        };
-        let resolved_ref = if is_clean_preserved {
-            None
-        } else {
-            precomputed.or(owned_resolved.as_ref())
-        };
-
-        let has_active_overrides = opts
-            .eff_overlay
-            .is_some_and(|ov| !ov.active_modes.is_empty() || !ov.token_overrides.is_empty());
-        let mut doc_to_compile: Cow<'_, AkDesignDocument> = if !invalidation.is_clean_roundtrip
-            && has_active_overrides
-            && let Some(resolved) = resolved_ref
-            && let Some(active_overlay) = opts.eff_overlay
-        {
-            let mut cloned = source_doc.as_ref().clone();
-            apply_effective_theme_to_doc(&mut cloned, active_overlay, resolved);
-            Cow::Owned(cloned)
-        } else {
-            Cow::Borrowed(source_doc.as_ref())
-        };
-
-        let mut diagnostics = self.shaper.font_diagnostics().to_vec();
-        let missing = missing_link_targets(&doc).into_iter();
-        diagnostics.extend(missing.map(|(target, node)| CapabilityDiagnostic {
-            code: LINK_TARGET_MISSING.to_owned(),
-            node_id: Some(node.as_str().to_owned()),
-            message: link_target_missing(target),
-        }));
-        diagnostics.extend(missing_envelope(&doc));
-        diagnostics.extend(absent_records(&doc));
-        diagnostics.extend(lost_thumbnails(
-            &doc,
-            assets.as_asset_store(),
-            budget,
-            limits,
-        )?);
-        diagnostics.extend(moved_components(&doc, budget, limits)?);
-        diagnostics.extend(unused_in_slices(&doc));
-        let texts = doc.nodes.values();
-        diagnostics.extend(texts.filter_map(|node| stored_paint_conflict(&doc, node)));
-        diagnostics.extend(assumed_ratios(&doc));
-        let texts = doc.nodes.values().filter(|node| {
-            let text = node.text.as_ref();
-            text.is_some_and(|text| text.hanging_punctuation)
-        });
-        diagnostics.extend(texts.map(|node| CapabilityDiagnostic {
-            code: "HangingPunctuationNotLaidOut".to_owned(),
-            node_id: Some(node.id.as_str().to_owned()),
-            message: "hanging punctuation is kept, but a text that is laid out again keeps its marks inside the box".to_owned(),
-        }));
-        let mut prepared = None;
-        if let Some(resolved) = resolved_ref {
-            let ctx = BakeContext {
-                source: source_doc.as_ref(),
-                resolved,
-                invalidation: &invalidation,
-                overlay: opts.eff_overlay,
-            };
-            let mut bake_diagnostics = Vec::new();
-            bake_document(&mut doc_to_compile, &ctx, &mut bake_diagnostics)?;
-            prepared = build_prepared_render_data(
-                doc_to_compile.as_ref(),
-                resolved,
-                &invalidation,
-                &self.shaper,
-                budget,
-            )?;
-            extend_diagnostics_dedup(&mut diagnostics, resolved.diagnostics.clone());
-            if let Some(prep) = prepared.as_ref() {
-                extend_diagnostics_dedup(&mut diagnostics, prep.diagnostics.clone());
-            }
-            extend_diagnostics_dedup(&mut diagnostics, bake_diagnostics);
-        } else {
-            extend_diagnostics_dedup(
-                &mut diagnostics,
-                ignored_values(&doc, opts.eff_overlay, limits),
-            );
-        }
-
-        let rebuilt =
-            into_owned_document(doc_to_compile).or_else(|| into_owned_document(source_doc));
-        Ok(FigEncoder {
-            doc: rebuilt.map_or(doc, Cow::Owned),
-            assets,
-            prepared,
-            diagnostics,
-            budget,
-            limits,
-        })
-    }
-}
-
-/// Keeps the linked document only; the parsed modules hold a second copy of every node.
-fn into_document(linked: LinkedProject) -> Cow<'static, AkDesignDocument> {
-    Cow::Owned(linked.document)
-}
-
-fn into_owned_document(doc: Cow<'_, AkDesignDocument>) -> Option<AkDesignDocument> {
-    match doc {
-        Cow::Owned(doc) => Some(doc),
-        Cow::Borrowed(_) => None,
     }
 }

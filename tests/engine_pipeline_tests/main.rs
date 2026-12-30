@@ -10,6 +10,7 @@ mod font_emoji_options;
 mod line_height;
 mod render_scope;
 mod render_session;
+mod scoped_id_resolution;
 mod source_ext;
 mod stored_layout;
 mod stored_outlines;

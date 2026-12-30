@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{ModuleKind, NodeId, NodeKind, NodeRecord, ParsedModule, VariableValue};
+use crate::ir::{
+    ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, ParsedModule, VariableValue,
+};
+use crate::split_io::UniqueSourceIndex;
 use crate::split_io::split_import::{
     build_component_name_index, merge_page_uses_preserving_ownership,
     merge_uses_preserving_aliases, page_uses_need_alias_update, resolve_component_target_module,
@@ -100,7 +103,7 @@ fn extract_external_token_alias_candidate(
 pub(super) fn wire_sync_uses(
     modules: &mut BTreeMap<String, ParsedModule>,
     node_to_module: &BTreeMap<NodeId, String>,
-    source_to_module: &BTreeMap<String, String>,
+    source_to_module: &UniqueSourceIndex,
 ) {
     let component_name_to_module = build_component_name_index(modules);
     let token_index = TokenModuleIndex::from_modules(modules);
@@ -260,6 +263,7 @@ pub(super) fn wire_sync_uses(
 
         let mut needed_paths: BTreeSet<String> = BTreeSet::new();
         let mut instance_targets: Vec<(NodeId, String, String)> = Vec::new();
+        let mut swap_targets: Vec<(NodeId, usize, String, String)> = Vec::new();
         let mut owned_component_paths: BTreeSet<String> = BTreeSet::new();
         let mut symbol_only_component_paths: BTreeSet<String> = BTreeSet::new();
 
@@ -323,6 +327,27 @@ pub(super) fn wire_sync_uses(
                 }
                 instance_targets.push((node_id.clone(), target_mod, resolved_sym));
             }
+            for (ov_idx, ov) in node.instance_overrides.iter().enumerate() {
+                if let OverrideValue::ComponentSwap(comp_id) = &ov.value
+                    && let Some((target_mod, resolved_sym)) = resolve_component_target_module(
+                        comp_id,
+                        module,
+                        node_to_module,
+                        source_to_module,
+                        &component_name_to_module,
+                    )
+                    && target_mod != rel_path
+                {
+                    needed_paths.insert(target_mod.clone());
+                    if module.kind == ModuleKind::Page
+                        && module_kinds.get(&target_mod) == Some(&ModuleKind::Component)
+                        && !owned_component_paths.contains(&target_mod)
+                    {
+                        symbol_only_component_paths.insert(target_mod.clone());
+                    }
+                    swap_targets.push((node_id.clone(), ov_idx, target_mod, resolved_sym));
+                }
+            }
             for child_id in &node.children {
                 if let Some(target_mod) = node_to_module.get(child_id)
                     && target_mod != &rel_path
@@ -374,6 +399,15 @@ pub(super) fn wire_sync_uses(
                 if let Some(alias) = path_to_alias.get(&target_mod)
                     && let Some(node) = module_mut.document.nodes.get_mut(&inst_id)
                     && let Some(comp_id) = &mut node.component_id
+                {
+                    *comp_id = NodeId::new(format!("{alias}.{resolved_sym}"));
+                }
+            }
+            for (inst_id, ov_idx, target_mod, resolved_sym) in swap_targets {
+                if let Some(alias) = path_to_alias.get(&target_mod)
+                    && let Some(node) = module_mut.document.nodes.get_mut(&inst_id)
+                    && let Some(ov) = node.instance_overrides.get_mut(ov_idx)
+                    && let OverrideValue::ComponentSwap(comp_id) = &mut ov.value
                 {
                     *comp_id = NodeId::new(format!("{alias}.{resolved_sym}"));
                 }

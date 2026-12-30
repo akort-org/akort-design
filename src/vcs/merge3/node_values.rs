@@ -2,7 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::{NodeId, NodeRecord, Paint, PaintKind, PatternWords, Stroke, Transform2D};
+use crate::ir::{
+    NodeId, NodeRecord, PATTERN_SOURCE, Paint, PaintKind, PropertyValue, Stroke, Transform2D,
+};
 use crate::layout::is_stated_matrix;
 
 /// Gives the source of each pattern among `paints` the id that `name` has for it.
@@ -11,16 +13,12 @@ fn rename_sources<'p>(
     name: impl Fn(&NodeId) -> Option<NodeId>,
 ) {
     for paint in paints {
-        let PaintKind::Pattern { raw } = &mut paint.kind else {
-            continue;
-        };
-        let words = PatternWords::from_raw(raw);
-        let id = words
-            .as_ref()
-            .and_then(|own| name(&NodeId::new(own.source.as_str())));
-        if let Some((mut words, id)) = words.zip(id) {
-            words.source = id.0;
-            *raw = words.into_raw();
+        if let PaintKind::Pattern { raw } = &mut paint.kind
+            && let Some(PropertyValue::Object(fields)) = &mut raw.metadata
+            && let Some(PropertyValue::String(source)) = fields.get_mut(PATTERN_SOURCE)
+            && let Some(id) = name(&NodeId::new(source.as_str()))
+        {
+            *source = id.0;
         }
     }
 }

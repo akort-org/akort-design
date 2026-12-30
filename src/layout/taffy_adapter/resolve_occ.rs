@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, ColorRgba, EllipseArc, InstanceOverride, LayerOverride,
     MAX_BLUR_RADIUS, NodeId, NodeKind, NodeRecord, OccurrenceId, OverrideValue, Paint, PaintKind,
-    ResolvedStyleSnapshot, ResolvedView, SizingMode, SourceId, Stroke, TextAutoResize, TextData,
-    TextStyle,
+    ResolvedStyleSnapshot, ResolvedView, SizingMode, Stroke, TextAutoResize, TextData, TextStyle,
 };
 use crate::scene::tree::is_stroke_style_key;
 
@@ -67,12 +66,8 @@ fn resolve_node_id_for_occurrence(doc: &AkDesignDocument, occ: &OccurrenceId) ->
     if doc.nodes.contains_key(&seg_id) {
         return seg_id;
     }
-    if let Some(found) = doc
-        .nodes
-        .values()
-        .find(|n| n.source_id.as_ref().is_some_and(|s| s.as_str() == seg))
-    {
-        return found.id.clone();
+    if let crate::ir::FoundNode::One(found) = doc.find_node(seg) {
+        return found;
     }
     seg_id
 }
@@ -98,9 +93,10 @@ fn lookup_raw_node<'a>(
     if let Some(node) = doc.nodes.get(&seg_id) {
         return Some(node);
     }
-    doc.nodes
-        .values()
-        .find(|n| n.source_id.as_ref().is_some_and(|s| s.as_str() == seg))
+    match doc.find_node(seg) {
+        crate::ir::FoundNode::One(id) => doc.nodes.get(&id),
+        _ => None,
+    }
 }
 
 pub fn resolve_root_occurrence<'a>(
@@ -109,18 +105,23 @@ pub fn resolve_root_occurrence<'a>(
     root_id: &NodeId,
 ) -> Option<ResolvedOccurrence<'a>> {
     let direct = OccurrenceId::new(root_id.as_str());
-    let by_source = doc
-        .nodes
-        .get(root_id)
-        .and_then(|n| n.source_id.as_ref())
-        .map(OccurrenceId::from_source);
+    let by_source = (crate::ir::split_scoped_id(root_id.as_str()).is_none())
+        .then(|| {
+            doc.nodes
+                .get(root_id)
+                .and_then(|n| n.source_id.as_ref())
+                .map(OccurrenceId::from_source)
+        })
+        .flatten();
 
     let chosen_occ = if resolved.instances.contains_key(&direct) {
         direct
-    } else if let Some(src_occ) = by_source
-        .as_ref()
-        .filter(|occ| resolved.instances.contains_key(*occ))
-    {
+    } else if let Some(src_occ) = by_source.as_ref().filter(|occ| {
+        resolved
+            .instances
+            .get(*occ)
+            .is_some_and(|inst| inst.source_node_id == *root_id)
+    }) {
         src_occ.clone()
     } else if let Some((occ_id, _)) = resolved
         .instances
@@ -146,7 +147,9 @@ fn resolve_child_occurrence(
     child_id: &NodeId,
 ) -> OccurrenceId {
     let scoped_id = parent_occ.child(child_id.as_str());
-    let child_src = doc.nodes.get(child_id).and_then(|n| n.source_id.as_ref());
+    let child_src = (crate::ir::split_scoped_id(child_id.as_str()).is_none())
+        .then(|| doc.nodes.get(child_id).and_then(|n| n.source_id.as_ref()))
+        .flatten();
     let scoped_src = child_src.map(|src| parent_occ.child(src.as_str()));
     let flat_id = OccurrenceId::new(child_id.as_str());
     let flat_src = child_src.map(OccurrenceId::from_source);
@@ -446,9 +449,7 @@ impl<'a> ScopedTarget<'a> {
 }
 
 fn source_segment(node: &NodeRecord) -> &str {
-    node.source_id
-        .as_ref()
-        .map_or(node.id.as_str(), SourceId::as_str)
+    crate::ir::scoped_id::unscoped_source_segment(node)
 }
 
 fn font_layer(ov: &InstanceOverride) -> Option<&LayerOverride> {
@@ -584,11 +585,13 @@ pub(crate) fn binding_fallback_keys(
             fallback_keys.push(candidate);
         }
     };
+    let allow_source_fallback = crate::ir::split_scoped_id(node.id.as_str()).is_none()
+        && source_node_id.is_none_or(|sid| crate::ir::split_scoped_id(sid.as_str()).is_none());
     push_unique(OccurrenceId::new(node.id.as_str()));
     if let Some(src_node_id) = source_node_id {
         push_unique(OccurrenceId::new(src_node_id.as_str()));
     }
-    if let Some(src_id) = &node.source_id {
+    if allow_source_fallback && let Some(src_id) = &node.source_id {
         push_unique(OccurrenceId::from_source(src_id));
     }
     if let Some((prefix, _)) = occ_id.as_str().rsplit_once('/') {
@@ -599,7 +602,7 @@ pub(crate) fn binding_fallback_keys(
                 src_node_id.as_str()
             )));
         }
-        if let Some(src_id) = &node.source_id {
+        if allow_source_fallback && let Some(src_id) = &node.source_id {
             push_unique(OccurrenceId::new(format!("{prefix}/{}", src_id.as_str())));
         }
     }

@@ -2,9 +2,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;
-use crate::ir::SourceId;
+use crate::ir::NodeId;
 use crate::kiwi::convert::internal_components::{MasterKind, semantic_id_from_nc};
-use crate::kiwi::convert::utf::disambiguate_source_id;
+use crate::kiwi::convert::semantic_id::{SemanticId, assign_semantic_id};
 use crate::kiwi::schema_table::{alloc_exact_vec_budgeted, decode_selected_exact, push_budgeted};
 use crate::kiwi::wire::reserve_additional;
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
@@ -32,7 +32,7 @@ const MAP_ENTRY_BYTES: usize = 96;
 #[derive(Debug)]
 pub(super) struct Identities {
     /// `semantic_id` as stored in the plugin data, by record.
-    pub(super) raw_ids: BTreeMap<u32, SourceId>,
+    pub(super) raw_ids: BTreeMap<u32, SemanticId>,
     /// In record order.
     pub(super) masters: Vec<(u32, MasterKind)>,
     pub(super) reservation: MemoryReservation,
@@ -86,7 +86,7 @@ impl Skeleton {
             }
         }
 
-        let mut visible_masters: BTreeMap<(MasterKind, &SourceId), u32> = BTreeMap::new();
+        let mut visible_masters: BTreeMap<(MasterKind, &SemanticId), u32> = BTreeMap::new();
         for &(record, kind) in &identities.masters {
             if places[record as usize] == Place::Visible
                 && let Some(id) = identities.raw_ids.get(&record)
@@ -119,9 +119,8 @@ impl Skeleton {
             self.mark(record, place, &mut places, budget)?;
         }
 
-        // A `SourceId` starts with a letter, so it never equals the GUID a node without one is named after.
-        let no_node_ids = BTreeSet::new();
-        let mut used: BTreeSet<SourceId> = BTreeSet::new();
+        // A `SemanticId` starts with a letter, so it never equals the GUID a node without one is named after.
+        let mut used: BTreeSet<NodeId> = BTreeSet::new();
         let mut semantic_ids = BTreeMap::new();
         for want_unplaced in [false, true] {
             for (&record, raw) in &identities.raw_ids {
@@ -132,15 +131,10 @@ impl Skeleton {
                     continue;
                 }
                 let guid = self.node(record).guid;
-                let id = if used.contains(raw) {
-                    disambiguate_source_id(raw, guid, &used, &no_node_ids)
-                } else {
-                    raw.clone()
-                };
-                let bytes = MAP_ENTRY_BYTES + id.capacity();
+                let id = assign_semantic_id(raw, guid, &mut used);
+                let bytes = MAP_ENTRY_BYTES + id.heap_bytes();
                 reserve_additional(budget, &mut scratch, bytes)?;
                 reserve_additional(budget, &mut self.reservation, bytes)?;
-                used.insert(id.clone());
                 semantic_ids.insert(guid, id);
             }
         }
@@ -183,7 +177,7 @@ impl SkeletonBuilder<'_> {
                 &limits,
             )?;
             if let Some(id) = semantic_id_from_nc(&nc) {
-                let bytes = MAP_ENTRY_BYTES + id.capacity();
+                let bytes = MAP_ENTRY_BYTES + id.heap_bytes();
                 reserve_additional(budget, &mut identities.reservation, bytes)?;
                 identities.raw_ids.insert(node.record_order, id);
             }

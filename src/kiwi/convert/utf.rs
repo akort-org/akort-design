@@ -1,11 +1,11 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use sha2::{Digest, Sha256};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    BlendMode, ColorRgba, CornerRadii, InstanceOverride, MaskKind, NodeId, NodeKind, NodeRecord,
-    OverrideValue, PaintKind, PluginDataRecord, PreservedFigData, SourceId, StrokeAlign, StrokeCap,
+    BlendMode, ColorRgba, CornerRadii, InstanceOverride, MaskKind, NodeKind, NodeRecord,
+    OverrideValue, PaintKind, PluginDataRecord, PreservedFigData, StrokeAlign, StrokeCap,
     StrokeJoin, Transform2D, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiFieldType, KiwiSchema, KiwiValue};
@@ -14,6 +14,7 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::blob_table::{push_budgeted_vec, reserve_kiwi_entry};
 use super::paints::{resolve_export_image_wire_key, resolve_imported_image_hash};
+use super::semantic_id::{desired_semantic_id_plugin, semantic_id_plugin_unchanged};
 use super::wire_images::WireImages;
 use super::{
     AKORT_FLIP_KEY, AKORT_ICON_NAME_KEY, AKORT_IMAGE_ASSET_KEY, AKORT_NODE_KIND_KEY,
@@ -340,24 +341,6 @@ pub(super) fn field_was_present_with_raw(
     raw_nc
         .and_then(KiwiValue::as_object)
         .is_some_and(|obj| obj.contains_key(field))
-}
-
-pub(crate) fn disambiguate_source_id(
-    base: &SourceId,
-    guid: WireGuid,
-    used_source_ids: &BTreeSet<SourceId>,
-    used_node_ids: &BTreeSet<NodeId>,
-) -> SourceId {
-    let stem = format!("{}-g{}-{}", base.as_str(), guid.session_id, guid.local_id);
-    let mut candidate = SourceId::new_unchecked(stem.clone());
-    let mut suffix = 2_u32;
-    while used_source_ids.contains(&candidate)
-        || used_node_ids.contains(&NodeId::from(candidate.clone()))
-    {
-        candidate = SourceId::new_unchecked(format!("{stem}-{suffix}"));
-        suffix = suffix.saturating_add(1);
-    }
-    candidate
 }
 
 pub(crate) fn plugin_data_from_nc(nc: &KiwiValue) -> Vec<PluginDataRecord> {
@@ -831,7 +814,7 @@ fn plan_managed_akort_key(
 ) -> ManagedPluginPlan {
     let prev = read_akort_plugin(existing, key);
     let unchanged = match (key, prev) {
-        (AKORT_SEMANTIC_ID_KEY, Some(p)) => node.source_id == SourceId::new(p).ok(),
+        (AKORT_SEMANTIC_ID_KEY, Some(p)) => semantic_id_plugin_unchanged(node, p),
         (AKORT_NODE_KIND_KEY, Some(p)) => match p {
             "icon" => node.kind == NodeKind::Icon,
             "image" => node.kind == NodeKind::Image,
@@ -856,7 +839,7 @@ fn plan_managed_akort_key(
         return ManagedPluginPlan::KeepOriginal;
     }
     let desired = match key {
-        AKORT_SEMANTIC_ID_KEY => node.source_id.as_ref().map(|sid| sid.as_str().to_owned()),
+        AKORT_SEMANTIC_ID_KEY => desired_semantic_id_plugin(node).map(str::to_owned),
         AKORT_NODE_KIND_KEY => match node.kind {
             NodeKind::Icon => Some("icon".to_owned()),
             NodeKind::Image => Some("image".to_owned()),

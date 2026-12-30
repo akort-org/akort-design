@@ -11,6 +11,7 @@
 //! [`crate::error::DesignError::LimitExceeded`] or [`crate::error::DesignError::Validation`].
 
 pub mod merge3;
+pub(crate) mod scoped;
 pub mod semantic_diff;
 pub(crate) mod token_refs;
 
@@ -24,7 +25,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ir::{
     AkDesignDocument, DocumentColorProfile, NodeId, NodeRecord, PaintKind, SourceId, VariableValue,
-    authored_ref, normalize_f32,
+    authored_ref, node_address, normalize_f32, split_scoped_id,
 };
 
 /// Stable identity key used to match nodes across document revisions in diffs and 3-way merges.
@@ -50,7 +51,10 @@ impl fmt::Display for MergeEntityKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Source(id) => write!(f, "source:{}", id.as_str()),
-            Self::RawNode(id) => write!(f, "node:{}", id.as_str()),
+            Self::RawNode(id) => match split_scoped_id(id.as_str()) {
+                Some((local, rel_path)) => write!(f, "{}", node_address(&rel_path, &local)),
+                None => write!(f, "node:{}", id.as_str()),
+            },
         }
     }
 }
@@ -91,6 +95,13 @@ fn format_color_profile(profile: DocumentColorProfile) -> &'static str {
     }
 }
 
+fn textconv_node_label(node: &NodeRecord) -> String {
+    match split_scoped_id(node.id.as_str()) {
+        Some((local, rel_path)) => node_address(&rel_path, &local),
+        None => stable_node_key(node).to_string(),
+    }
+}
+
 fn write_node_tree(
     out: &mut String,
     doc: &AkDesignDocument,
@@ -104,11 +115,7 @@ fn write_node_tree(
         return;
     };
     if !visited.insert(node_id.clone()) {
-        let _ = writeln!(
-            out,
-            "{indent}- <cycle id={:?}>",
-            stable_node_key(node).to_string()
-        );
+        let _ = writeln!(out, "{indent}- <cycle id={:?}>", textconv_node_label(node));
         return;
     }
 
@@ -121,7 +128,7 @@ fn write_node_tree(
         out,
         "{indent}- {kind_label} {:?} id={:?} {}x{}",
         node.name,
-        stable_node_key(node).to_string(),
+        textconv_node_label(node),
         format_f32_compact(node.width),
         format_f32_compact(node.height)
     );
@@ -132,7 +139,11 @@ fn write_node_tree(
         let _ = write!(out, " opacity={}", format_f32_compact(node.opacity));
     }
     if let Some(comp_id) = &node.component_id {
-        let _ = write!(out, " component={:?}", comp_id.as_str());
+        let _ = write!(
+            out,
+            " component={:?}",
+            scoped::display_scoped_id(comp_id.as_str()).as_ref()
+        );
     }
     if let Some(first_fill) = node.fills.iter().find(|p| p.visible) {
         match &first_fill.kind {
@@ -231,8 +242,12 @@ pub fn format_textconv_summary(doc: &AkDesignDocument) -> String {
         for (key, entry) in &doc.code_connect {
             let _ = writeln!(
                 out,
-                "code_connect {key:?} node={:?} component={:?} source={:?} label={:?}",
-                entry.node_id, entry.component_name, entry.source, entry.label
+                "code_connect {:?} node={:?} component={:?} source={:?} label={:?}",
+                scoped::display_scoped_id(key).as_ref(),
+                scoped::display_scoped_id(&entry.node_id).as_ref(),
+                entry.component_name,
+                entry.source,
+                entry.label
             );
         }
     }
@@ -241,7 +256,12 @@ pub fn format_textconv_summary(doc: &AkDesignDocument) -> String {
     if !doc.pages.is_empty() {
         out.push_str("\n[pages]\n");
         for page in &doc.pages {
-            let _ = write!(out, "page {:?} id={:?}", page.name, page.id.as_str());
+            let _ = write!(
+                out,
+                "page {:?} id={:?}",
+                page.name,
+                scoped::display_scoped_id(page.id.as_str()).as_ref()
+            );
             if let Some(token) = &page.background_token {
                 let _ = write!(out, " background={}", authored_ref(token));
             } else if let Some(bg) = &page.background {

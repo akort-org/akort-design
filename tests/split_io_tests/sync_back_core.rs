@@ -246,12 +246,12 @@ fn sync_back_rejects_post_merge_invariant_violations() {
         Err(DesignError::Validation(_))
     ));
 
-    // 3. Duplicate SourceId across nodes.
+    // 3. Duplicate SourceId within one module is refused (different files may share local SourceIds).
     let mut dup_source_doc = doc.clone();
     dup_source_doc
         .nodes
-        .get_mut(&NodeId::new("screen.settings"))
-        .expect("settings")
+        .get_mut(&NodeId::new("screen.home.hero"))
+        .expect("home hero")
         .source_id = Some(SourceId::new("screen.home").expect("sid"));
     assert!(matches!(
         sync_back(&dup_source_doc, &project, &digests, &formatter),

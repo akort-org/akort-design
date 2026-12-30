@@ -213,14 +213,16 @@ pub(super) fn emit_diagnostics_of(
         if d.code == "DisplayListCacheStale" {
             match d.node_id.as_deref() {
                 Some(node_id) => {
-                    eprintln!("{source}note: [{}] ({node_id}): {}", d.code, d.message);
+                    let display_id = akort_design::ir::scoped_id::human_node_id(node_id);
+                    eprintln!("{source}note: [{}] ({display_id}): {}", d.code, d.message);
                 }
                 None => eprintln!("{source}note: [{}]: {}", d.code, d.message),
             }
         } else {
             match d.node_id.as_deref() {
                 Some(node_id) => {
-                    eprintln!("{source}warning[{}] ({node_id}): {}", d.code, d.message);
+                    let display_id = akort_design::ir::scoped_id::human_node_id(node_id);
+                    eprintln!("{source}warning[{}] ({display_id}): {}", d.code, d.message);
                 }
                 None => eprintln!("{source}warning[{}]: {}", d.code, d.message),
             }

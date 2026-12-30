@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, DiagnosticList, InstanceOverride, NodeId, NodeKind, NodeRecord,
-    OverrideValue as OV, WireGuid, override_property_missing,
+    OverrideValue as OV, SourceId, WireGuid, override_property_missing, split_scoped_id,
 };
 use crate::kiwi::convert::component_props_merge::unwritable_prop_layer;
 use crate::kiwi::wire::reserve_additional;
@@ -47,8 +47,12 @@ impl PropNames {
         let mut swappable: BTreeMap<String, Vec<&NodeId>> = BTreeMap::new();
         for (id, node) in &doc.nodes {
             if node.kind == NodeKind::Instance {
-                let source = node.source_id.as_ref().map(|source| source.as_str());
-                let source = source.filter(|source| *source != id.as_str());
+                let source = node
+                    .source_id
+                    .as_ref()
+                    .filter(|_| split_scoped_id(id.as_str()).is_none())
+                    .map(SourceId::as_str)
+                    .filter(|source| *source != id.as_str());
                 for name in source.into_iter().chain([id.as_str()]) {
                     charge(name.len() + id.0.len())?;
                     let same = out.instances.entry(name.to_owned()).or_default();

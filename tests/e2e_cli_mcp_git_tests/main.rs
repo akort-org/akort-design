@@ -17,6 +17,7 @@ mod page_token_warning;
 mod png_compression;
 mod render_batch;
 mod reuse_lints;
+mod scoped_ids;
 #[cfg(feature = "gpu")]
 #[path = "../support/skip.rs"]
 mod skip;

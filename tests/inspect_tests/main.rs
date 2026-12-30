@@ -5,6 +5,7 @@ mod elements_and_geometry;
 mod gpu;
 mod hit_rows;
 mod review_regressions;
+mod scoped_id_roundtrip;
 mod unproven_hits;
 
 use std::fs;

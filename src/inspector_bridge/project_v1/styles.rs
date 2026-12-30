@@ -404,6 +404,9 @@ impl<'a> Projector<'a> {
                     .filter(|path| is_valid_asset_path(path))
             })
             .or_else(|| {
+                if crate::ir::split_scoped_id(node.id.as_str()).is_some() {
+                    return None;
+                }
                 let sid = node.source_id.as_ref()?;
                 let key = NodeId::new(sid.as_str());
                 self.opts

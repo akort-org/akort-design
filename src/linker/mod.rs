@@ -11,6 +11,7 @@
 pub mod graph;
 pub mod link;
 pub mod manifest;
+pub(crate) mod scope;
 
 pub use graph::{
     LoadedModule, ProjectGraph, classify_module_path, load_project_graph,

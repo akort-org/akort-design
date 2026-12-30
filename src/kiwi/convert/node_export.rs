@@ -47,6 +47,7 @@ use super::raw_match::{
     canonicalize_node_for_raw_match, children_raw_positions_valid, raw_parent_pos,
     set_parent_index_on_nc, text_shaping_matches_raw_nc,
 };
+use super::semantic_id::raw_semantic_id_matches;
 use super::stated_look;
 use super::stroke_looks;
 use super::text::export_node_text_and_derived;
@@ -634,6 +635,7 @@ fn export_one_node(
         && layout_ok
         && let Some((raw_nc, _)) = raw_pair.as_ref()
         && !names_refused_image(raw_nc)
+        && raw_semantic_id_matches(node, raw_nc)
     {
         let mut proj = project(raw_nc, s.blobs)?;
         let mut cur = node.clone();

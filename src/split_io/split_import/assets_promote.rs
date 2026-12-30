@@ -13,8 +13,8 @@ use crate::ir::{
     AkDesignDocument, AssetSnapshot, AssetSourceHandle, AssetStore, AssetStream, BlendMode,
     ColorRgba, Effect, EffectKind, FilePrecondition, LimitsProfile, ModuleKind, NodeId, NodeRecord,
     OverrideValue, Paint, PaintKind, ParsedModule, PlannedFileWrite, PlannedStreamSource,
-    PreservedFigData, ProjectLimitsConfig, SharedStyleKind, SourceId, clear_place, normalize_f32,
-    stand_in,
+    PreservedFigData, ProjectLimitsConfig, SharedStyleKind, SourceId, clear_place, local_id,
+    normalize_f32, split_scoped_id, stand_in,
 };
 use crate::limits::{
     DesignLimits, MAX_IMAGE_ENCODED_BYTES, MemoryReservation, RequestMemoryBudget,
@@ -22,7 +22,7 @@ use crate::limits::{
 };
 use crate::linker::sha256_hex;
 use crate::source_path::ensure_free_of_twin;
-use crate::split_io::{disambiguate_source_id, precondition_for};
+use crate::split_io::{UniqueSourceIndex, disambiguate_source_id, precondition_for};
 
 const STREAMED_ASSET_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
 
@@ -441,7 +441,7 @@ pub(crate) fn apply_promoted_components(
     promoted_components: &BTreeMap<NodeId, NodeId>,
     modules: &mut BTreeMap<String, ParsedModule>,
     node_to_module: &mut BTreeMap<NodeId, String>,
-    source_to_module: &mut BTreeMap<String, String>,
+    source_to_module: &mut UniqueSourceIndex,
 ) {
     if promoted_components.is_empty() {
         return;
@@ -456,12 +456,16 @@ pub(crate) fn apply_promoted_components(
         .iter()
         .flat_map(|(id, n)| {
             std::iter::once(id.as_str().to_owned())
+                .chain(split_scoped_id(id.as_str()).map(|(local, _)| local.into_owned()))
                 .chain(n.source_id.as_ref().map(|s| s.as_str().to_owned()))
         })
         .collect();
     for m in modules.values() {
         for (id, n) in &m.document.nodes {
             used_ids.insert(id.as_str().to_owned());
+            if let Some((local, _)) = split_scoped_id(id.as_str()) {
+                used_ids.insert(local.into_owned());
+            }
             if let Some(sid) = &n.source_id {
                 used_ids.insert(sid.as_str().to_owned());
             }
@@ -481,14 +485,13 @@ pub(crate) fn apply_promoted_components(
                 let Some(orig_comp) = doc.nodes.get(comp_id) else {
                     continue;
                 };
+                let local_comp_id = local_id(&orig_comp.id);
                 let base = orig_comp
                     .source_id
                     .as_ref()
                     .map(SourceId::as_str)
                     .filter(|s| !s.is_empty())
-                    .or_else(|| {
-                        (!orig_comp.id.as_str().is_empty()).then_some(orig_comp.id.as_str())
-                    })
+                    .or_else(|| (!local_comp_id.is_empty()).then_some(local_comp_id.as_ref()))
                     .unwrap_or(orig_comp.name.as_str());
                 let inst_source_id =
                     disambiguate_source_id(&format!("{base}.instance"), &mut used_ids);

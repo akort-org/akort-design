@@ -10,6 +10,7 @@
 //! or [`crate::error::DesignError::Validation`].
 
 pub mod baselines;
+mod baselines_reconcile;
 pub mod envelope;
 pub mod extract;
 mod gitignore;
@@ -211,6 +212,29 @@ pub(crate) fn node_uses_tokens_or_styles(node: &NodeRecord) -> bool {
     !node.pinned_modes.is_empty()
         || !node.style_refs.is_empty()
         || !token_refs::node_token_refs(node).is_empty()
+}
+
+/// Maps a `SourceId` string to its owning module path ONLY when that `SourceId` is globally unique across the project.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct UniqueSourceIndex {
+    entries: BTreeMap<String, Option<String>>,
+}
+
+impl UniqueSourceIndex {
+    pub(crate) fn insert(&mut self, source_id: String, module_path: String) {
+        match self.entries.get_mut(&source_id) {
+            None => {
+                self.entries.insert(source_id, Some(module_path));
+            }
+            Some(slot) => {
+                *slot = None;
+            }
+        }
+    }
+
+    pub(crate) fn get(&self, source_id: &str) -> Option<&String> {
+        self.entries.get(source_id).and_then(Option::as_ref)
+    }
 }
 
 /// Where an import puts all collections and styles.

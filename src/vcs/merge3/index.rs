@@ -5,7 +5,7 @@ use crate::ir::{
     VariableCollection, VariableDef, VariableValue,
 };
 use crate::vcs::MergeEntityKey;
-use crate::vcs::semantic_diff::disambiguated_node_key;
+use crate::vcs::scoped::ScopeKeyPlan;
 use crate::vcs::token_refs::ref_base;
 
 use super::node_fields::node_semantically_equal;
@@ -47,11 +47,15 @@ pub(super) struct MergeDocIndex<'a> {
 }
 
 impl<'a> MergeDocIndex<'a> {
-    pub(super) fn build(doc: &'a AkDesignDocument, ambiguous_source_ids: &BTreeSet<&str>) -> Self {
+    pub(super) fn build(
+        doc_idx: usize,
+        doc: &'a AkDesignDocument,
+        scope_plan: &ScopeKeyPlan,
+    ) -> Self {
         let mut by_key = BTreeMap::new();
         let mut key_of_id = BTreeMap::new();
         for (id, node) in &doc.nodes {
-            let key = disambiguated_node_key(id, node, ambiguous_source_ids);
+            let key = scope_plan.disambiguated_node_key(doc_idx, doc, id, node);
             key_of_id.insert(id, key.clone());
             by_key.insert(key, node);
         }

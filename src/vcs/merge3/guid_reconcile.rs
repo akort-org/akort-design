@@ -727,12 +727,17 @@ fn collect_all_known_wire_guids(docs: [&AkDesignDocument; 3]) -> BTreeSet<WireGu
     guids
 }
 
-fn lookup_branch_wire_guid(doc: &AkDesignDocument, node: Option<&NodeRecord>) -> Option<WireGuid> {
+fn lookup_branch_wire_guid(
+    doc: &AkDesignDocument,
+    node: Option<&NodeRecord>,
+    canon_to_orig: &BTreeMap<NodeId, NodeId>,
+) -> Option<WireGuid> {
     let n = node?;
+    let orig_id = canon_to_orig.get(&n.id).unwrap_or(&n.id);
     n.wire_guid.or_else(|| {
         doc.preserved
             .as_deref()
-            .and_then(|p| p.source_to_wire.get(&n.id).copied())
+            .and_then(|p| p.source_to_wire.get(orig_id).copied())
     })
 }
 
@@ -746,6 +751,7 @@ pub(super) fn reconcile_wire_guids(
     base_idx: &MergeDocIndex<'_>,
     ours_idx: &MergeDocIndex<'_>,
     theirs_idx: &MergeDocIndex<'_>,
+    [base_canon_to_orig, ours_canon_to_orig, theirs_canon_to_orig]: [&BTreeMap<NodeId, NodeId>; 3],
 ) -> (WireGuidReconcilePlan, BTreeMap<NodeId, SurvivingEntityMeta>) {
     let mut all_known_guids = collect_all_known_wire_guids([base_n, ours_n, theirs_n]);
     let mut used_guids: BTreeSet<WireGuid> = BTreeSet::new();
@@ -777,18 +783,18 @@ pub(super) fn reconcile_wire_guids(
     for page in ordered_pages {
         let in_ours = ours_page_ids.contains(&page.id);
         let in_theirs = theirs_page_ids.contains(&page.id);
-        let b_pg = base_n
-            .preserved
-            .as_deref()
-            .and_then(|p| p.source_to_wire.get(&page.id).copied());
-        let o_pg = ours_n
-            .preserved
-            .as_deref()
-            .and_then(|p| p.source_to_wire.get(&page.id).copied());
-        let t_pg = theirs_n
-            .preserved
-            .as_deref()
-            .and_then(|p| p.source_to_wire.get(&page.id).copied());
+        let b_pg = base_n.preserved.as_deref().and_then(|p| {
+            let orig = base_canon_to_orig.get(&page.id).unwrap_or(&page.id);
+            p.source_to_wire.get(orig).copied()
+        });
+        let o_pg = ours_n.preserved.as_deref().and_then(|p| {
+            let orig = ours_canon_to_orig.get(&page.id).unwrap_or(&page.id);
+            p.source_to_wire.get(orig).copied()
+        });
+        let t_pg = theirs_n.preserved.as_deref().and_then(|p| {
+            let orig = theirs_canon_to_orig.get(&page.id).unwrap_or(&page.id);
+            p.source_to_wire.get(orig).copied()
+        });
 
         let candidate_guid = if in_ours {
             o_pg.or(t_pg).or(b_pg)
@@ -858,9 +864,9 @@ pub(super) fn reconcile_wire_guids(
         let b_node = base_idx.by_key.get(&key).copied();
         let o_node = ours_idx.by_key.get(&key).copied();
         let t_node = theirs_idx.by_key.get(&key).copied();
-        let b_guid = lookup_branch_wire_guid(base_n, b_node);
-        let o_guid = lookup_branch_wire_guid(ours_n, o_node);
-        let t_guid = lookup_branch_wire_guid(theirs_n, t_node);
+        let b_guid = lookup_branch_wire_guid(base_n, b_node, base_canon_to_orig);
+        let o_guid = lookup_branch_wire_guid(ours_n, o_node, ours_canon_to_orig);
+        let t_guid = lookup_branch_wire_guid(theirs_n, t_node, theirs_canon_to_orig);
 
         let final_guid = if entry.record.kind == NodeKind::Canvas
             && let Some(&page_guid) = plan.page_guids.get(&entry.record.id)
@@ -913,14 +919,17 @@ pub(super) fn reconcile_wire_guids(
             }
         }
 
+        let orig_node_id = |node: Option<&NodeRecord>, inv: &BTreeMap<NodeId, NodeId>| {
+            node.map(|n| inv.get(&n.id).unwrap_or(&n.id).clone())
+        };
         surviving_meta.insert(
             entry.record.id.clone(),
             SurvivingEntityMeta {
                 origin: entry.origin,
                 wire_guid: final_guid,
-                ours_old_id: o_node.map(|n| n.id.clone()),
-                theirs_old_id: t_node.map(|n| n.id.clone()),
-                base_old_id: b_node.map(|n| n.id.clone()),
+                ours_old_id: orig_node_id(o_node, ours_canon_to_orig),
+                theirs_old_id: orig_node_id(t_node, theirs_canon_to_orig),
+                base_old_id: orig_node_id(b_node, base_canon_to_orig),
             },
         );
     }

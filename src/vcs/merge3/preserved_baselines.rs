@@ -8,7 +8,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::hash::sha256_hex;
 use crate::ir::{
     CompactWireStore, DerivedSymbolText, DerivedTextData, NodeId, PluginDataRecord,
-    PreservedFigData, ProjectProvenance, RawBlobRef, RawWireField, WireGuid,
+    PreservedFigData, RawBlobRef, RawWireField, WireGuid,
 };
 use crate::kiwi::convert::settled_level;
 use crate::kiwi::schema_table::{
@@ -26,58 +26,6 @@ use super::guid_reconcile::{
 };
 use super::index::EntityOrigin;
 use super::preserved_wire::{BlobBranch, PreservedMergeContext};
-
-fn remap_provenance(
-    prov: &ProjectProvenance,
-    remap: &BTreeMap<NodeId, NodeId>,
-    surviving_node_ids: &BTreeSet<NodeId>,
-) -> ProjectProvenance {
-    let mut node_sources = BTreeMap::new();
-    for (id, span) in &prov.node_sources {
-        let mapped = remap.get(id).cloned().unwrap_or_else(|| id.clone());
-        if surviving_node_ids.contains(&mapped) {
-            node_sources.insert(mapped, span.clone());
-        }
-    }
-    ProjectProvenance {
-        root_manifest: prov.root_manifest.clone(),
-        module_files: prov.module_files.clone(),
-        node_sources,
-    }
-}
-
-pub(super) fn merge_provenance(
-    base: &Option<ProjectProvenance>,
-    ours: &Option<ProjectProvenance>,
-    theirs: &Option<ProjectProvenance>,
-    ours_remap: &BTreeMap<NodeId, NodeId>,
-    theirs_remap: &BTreeMap<NodeId, NodeId>,
-    surviving_node_ids: &BTreeSet<NodeId>,
-) -> Option<ProjectProvenance> {
-    if ours == theirs || theirs == base {
-        return ours
-            .as_ref()
-            .map(|p| remap_provenance(p, ours_remap, surviving_node_ids));
-    }
-    if ours == base {
-        return theirs
-            .as_ref()
-            .map(|p| remap_provenance(p, theirs_remap, surviving_node_ids));
-    }
-    match (ours, theirs) {
-        (Some(o), Some(t)) => {
-            let mut merged = remap_provenance(t, theirs_remap, surviving_node_ids);
-            let o_remapped = remap_provenance(o, ours_remap, surviving_node_ids);
-            merged.root_manifest = o_remapped.root_manifest.or(merged.root_manifest);
-            merged.module_files.extend(o_remapped.module_files);
-            merged.node_sources.extend(o_remapped.node_sources);
-            Some(merged)
-        }
-        (Some(o), None) => Some(remap_provenance(o, ours_remap, surviving_node_ids)),
-        (None, Some(t)) => Some(remap_provenance(t, theirs_remap, surviving_node_ids)),
-        (None, None) => None,
-    }
-}
 
 pub(super) fn merge_preserved_map<K: Clone + Ord, V: Clone + PartialEq>(
     base: Option<&BTreeMap<K, V>>,

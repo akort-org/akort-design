@@ -4,8 +4,10 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, Effect, InstanceOverride, NodeId, NodeKind, NodeRecord, OverrideValue,
     PageMeta, PaintKind, SharedStyle, VariableValue, absent_style, absent_token, is_absent,
+    local_id,
 };
 use crate::limits::DesignLimits;
+use crate::vcs::scoped::node_file;
 use crate::vcs::token_refs::{layer_effects, ref_base, shown_alias, shown_ref};
 
 use super::index::{
@@ -580,6 +582,47 @@ pub fn validate_document_invariants(doc: &AkDesignDocument) -> DesignResult<()> 
     validate_document_invariants_with_limits(doc, &DesignLimits::default())
 }
 
+enum SeenIdOwners {
+    UnknownFile,
+    Files(BTreeSet<String>),
+}
+
+/// Enforces per-file uniqueness of a local identifier: allows reuse across distinct known files and rejects same-file or unknown-file duplicates.
+fn record_unique_per_file(
+    seen: &mut BTreeMap<String, SeenIdOwners>,
+    local: &str,
+    file: Option<&str>,
+    kind_label: &str,
+    plural_label: &str,
+) -> DesignResult<()> {
+    match seen.get_mut(local) {
+        None => {
+            let owners = match file {
+                Some(path) => SeenIdOwners::Files(BTreeSet::from([path.to_owned()])),
+                None => SeenIdOwners::UnknownFile,
+            };
+            seen.insert(local.to_owned(), owners);
+            Ok(())
+        }
+        Some(SeenIdOwners::UnknownFile) => Err(DesignError::Validation(format!(
+            "duplicate {kind_label} `{local}` across multiple {plural_label}"
+        ))),
+        Some(SeenIdOwners::Files(files)) => match file {
+            None => Err(DesignError::Validation(format!(
+                "duplicate {kind_label} `{local}` across multiple {plural_label}"
+            ))),
+            Some(path) => {
+                if !files.insert(path.to_owned()) {
+                    return Err(DesignError::Validation(format!(
+                        "duplicate {kind_label} `{local}` within file `{path}`"
+                    )));
+                }
+                Ok(())
+            }
+        },
+    }
+}
+
 /// Validates all document invariants under `limits` clamped to hard ceilings.
 ///
 /// # Errors
@@ -589,7 +632,7 @@ pub fn validate_document_invariants_with_limits(
     limits: &DesignLimits,
 ) -> DesignResult<()> {
     let limits = limits.clamped_to_hard_ceilings();
-    let mut seen_source_ids: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_source_ids: BTreeMap<String, SeenIdOwners> = BTreeMap::new();
     for (map_key, node) in &doc.nodes {
         if map_key != &node.id {
             return Err(DesignError::Validation(format!(
@@ -602,16 +645,20 @@ pub fn validate_document_invariants_with_limits(
                 "node has an empty NodeId".to_owned(),
             ));
         }
-        if let Some(source_id) = &node.source_id
-            && !seen_source_ids.insert(source_id.as_str())
-        {
-            return Err(DesignError::Validation(format!(
-                "duplicate SourceId `{source_id}` across multiple nodes"
-            )));
+        if let Some(source_id) = &node.source_id {
+            let file = node_file(doc, &node.id);
+            record_unique_per_file(
+                &mut seen_source_ids,
+                source_id.as_str(),
+                file.as_deref(),
+                "SourceId",
+                "nodes",
+            )?;
         }
     }
 
     let mut page_by_id: BTreeMap<&NodeId, &PageMeta> = BTreeMap::new();
+    let mut seen_page_locals: BTreeMap<String, SeenIdOwners> = BTreeMap::new();
     for page in &doc.pages {
         if page.id.as_str().is_empty() {
             return Err(DesignError::Validation(
@@ -624,6 +671,15 @@ pub fn validate_document_invariants_with_limits(
                 page.id
             )));
         }
+        let local = local_id(&page.id);
+        let file = node_file(doc, &page.id);
+        record_unique_per_file(
+            &mut seen_page_locals,
+            local.as_ref(),
+            file.as_deref(),
+            "PageMeta id",
+            "pages",
+        )?;
     }
 
     check_parent_cycles(doc)?;

@@ -4,7 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
-use crate::ir::{AkDesignDocument, NodeId, NodeKind, OccurrenceId, ParseMode, ParsedModule};
+use crate::ir::{
+    AkDesignDocument, NodeId, NodeKind, OccurrenceId, ParseMode, ParsedModule, scoped_id,
+};
 use crate::lang::formatter::{Formatted, format_checked};
 use crate::limits::DesignLimits;
 use crate::linker::{LoadedModule, ProjectGraph, link_project_with_limits, sha256_hex};
@@ -109,13 +111,21 @@ fn drawn_otherwise(
         return Ok(BTreeSet::new());
     };
     let new = link(new)?;
+    // An id that other files use too has another name in the linked document.
+    let linked_id = |id: &NodeId| {
+        let scoped = scoped_id(id.as_str(), rel_path);
+        let is_linked = old.nodes.contains_key(&scoped);
+        if is_linked { scoped } else { id.clone() }
+    };
+    let changed_there: BTreeSet<NodeId> = changed.iter().map(linked_id).collect();
     let mut moved = BTreeSet::new();
-    for id in changed {
-        let Ok(before) = drawn_order(&old, id, changed, limits) else {
+    for own in changed {
+        let id = &linked_id(own);
+        let Ok(before) = drawn_order(&old, id, &changed_there, limits) else {
             continue;
         };
-        if before != drawn_order(&new, id, changed, limits)? {
-            moved.insert(id.clone());
+        if before != drawn_order(&new, id, &changed_there, limits)? {
+            moved.insert(own.clone());
         }
     }
     Ok(moved)

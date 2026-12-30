@@ -7,10 +7,12 @@ use crate::ir::{
     ProjectLimitsConfig, ProjectManifest,
 };
 use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
+use crate::linker::scope::{doc_has_scoped_ids, localize_modules};
 use crate::linker::single_file_sidecar_path;
 use crate::source_path::{SOURCE_EXT, is_source_path};
+use crate::split_io::envelope::serialize_fig_envelope_sidecar_remapped;
 use crate::split_io::{
-    TOKENS_MODULE, check_source_size_with_limit, disambiguate_filename,
+    TOKENS_MODULE, UniqueSourceIndex, check_source_size_with_limit, disambiguate_filename,
     serialize_fig_envelope_sidecar,
 };
 use crate::traits::DesignFormatter;
@@ -108,7 +110,32 @@ pub fn plan_single_file_import_with_budget(
     };
     let _summary = validate_document_budgets_with_limits(doc, limits)?;
 
-    let formatted = formatter.format(doc);
+    let localized = if doc_has_scoped_ids(doc) {
+        let mut single = BTreeMap::from([(
+            source.clone(),
+            ParsedModule {
+                kind: ModuleKind::SingleFile,
+                rel_path: source.clone(),
+                document: doc.clone(),
+                ..ParsedModule::default()
+            },
+        )]);
+        let report = localize_modules(&mut single);
+        let localized_doc = single
+            .remove(&source)
+            .map(|module| module.document)
+            .ok_or_else(|| {
+                DesignError::Validation("missing localized single-file module".to_owned())
+            })?;
+        let id_remap = report.old_to_new_ids();
+        let diagnostics = report.to_diagnostics();
+        Some((localized_doc, id_remap, diagnostics))
+    } else {
+        None
+    };
+
+    let effective_doc = localized.as_ref().map_or(doc, |(d, _, _)| d);
+    let formatted = formatter.format(effective_doc);
     check_source_size_with_limit(
         formatted.len(),
         limits.max_source_bytes,
@@ -122,8 +149,12 @@ pub fn plan_single_file_import_with_budget(
     planned.ensure_free_of_twin(&envelope)?;
 
     if let Some(preserved) = doc.preserved.as_deref() {
-        let (sidecar_bytes, sidecar_reservation) =
-            serialize_fig_envelope_sidecar(preserved, doc, budget)?;
+        let (sidecar_bytes, sidecar_reservation) = match &localized {
+            Some((localized_doc, id_remap, _)) => {
+                serialize_fig_envelope_sidecar_remapped(preserved, localized_doc, id_remap, budget)?
+            }
+            None => serialize_fig_envelope_sidecar(preserved, doc, budget)?,
+        };
         planned.push_reserved_write(envelope, sidecar_bytes, sidecar_reservation)?;
     }
 
@@ -132,6 +163,7 @@ pub fn plan_single_file_import_with_budget(
         mut writes, guard, ..
     } = planned;
     writes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    let diagnostics = localized.map_or_else(Vec::new, |(_, _, diags)| diags);
 
     Ok(BudgetedEditPlan {
         plan: EditPlan {
@@ -140,7 +172,7 @@ pub fn plan_single_file_import_with_budget(
             deletes: Vec::new(),
         },
         guard,
-        diagnostics: Vec::new(),
+        diagnostics,
     })
 }
 
@@ -241,7 +273,7 @@ pub fn split_import_with_budget(
         modules,
         claimed: BTreeSet::new(),
         node_to_module: BTreeMap::new(),
-        source_to_module: BTreeMap::new(),
+        source_to_module: UniqueSourceIndex::default(),
     };
     extract_root_modules(
         &mut state,
@@ -385,21 +417,52 @@ pub fn split_import_with_budget(
 
     wire_module_uses(&mut modules, &node_to_module, &source_to_module, has_tokens);
 
-    let mut page_root_order: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (rel_path, module) in &modules {
-        if module.kind == ModuleKind::Page
-            && let Some(page) = module.document.pages.first()
-            && !page.root_children.is_empty()
-        {
-            page_root_order.insert(
-                rel_path.clone(),
-                page.root_children
+    let raw_page_root_order: BTreeMap<String, Vec<String>> = modules
+        .iter()
+        .filter_map(|(rel_path, module)| {
+            if module.kind == ModuleKind::Page
+                && let Some(page) = module.document.pages.first()
+                && !page.root_children.is_empty()
+            {
+                Some((
+                    rel_path.clone(),
+                    page.root_children
+                        .iter()
+                        .map(|id| id.as_str().to_owned())
+                        .collect(),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let raw_child_order = child_order_around(doc, &promoted_section_components);
+    let localize_report = localize_modules(&mut modules);
+    let page_root_order: BTreeMap<String, Vec<String>> = raw_page_root_order
+        .into_iter()
+        .map(|(rel_path, items)| {
+            (
+                rel_path,
+                items
                     .iter()
-                    .map(|id| id.as_str().to_owned())
+                    .map(|id| localize_report.format_manifest_id(id))
                     .collect(),
-            );
-        }
-    }
+            )
+        })
+        .collect();
+    let child_order: BTreeMap<String, Vec<String>> = raw_child_order
+        .into_iter()
+        .map(|(parent_id, items)| {
+            (
+                localize_report.format_manifest_id(&parent_id),
+                items
+                    .iter()
+                    .map(|id| localize_report.format_manifest_id(id))
+                    .collect(),
+            )
+        })
+        .collect();
+    let diagnostics = localize_report.to_diagnostics();
 
     let planned_min_files = 1usize
         .saturating_add(modules.len())
@@ -422,7 +485,7 @@ pub fn split_import_with_budget(
         color_profile: Some(doc.color_profile),
         pages: page_paths.clone(),
         page_root_order,
-        child_order: child_order_around(doc, &promoted_section_components),
+        child_order,
         ..Default::default()
     };
     let manifest_toml = toml::to_string_pretty(&manifest)
@@ -553,7 +616,7 @@ pub fn split_import_with_budget(
             deletes: Vec::new(),
         },
         guard,
-        diagnostics: Vec::new(),
+        diagnostics,
     })
 }
 
@@ -561,7 +624,7 @@ struct SplitBuildState {
     modules: BTreeMap<String, ParsedModule>,
     claimed: BTreeSet<NodeId>,
     node_to_module: BTreeMap<NodeId, String>,
-    source_to_module: BTreeMap<String, String>,
+    source_to_module: UniqueSourceIndex,
 }
 
 fn extract_root_modules(

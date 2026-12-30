@@ -3,6 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use base64::Engine as _;
 
 use crate::error::{DesignError, DesignResult};
+use crate::ir::scoped_id::{
+    FoundNode, OccSegment, ambiguous_node_message, node_address, parse_occurrence_path,
+    resolve_target_in_doc_or_view,
+};
 use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, McpContentBlock, NodeId, OccurrenceId, ResolvedView,
     SplitProject, ThemeOverlay, ViewportSpec,
@@ -68,27 +72,65 @@ pub(super) fn enforce_frame_surface_limits(
     Ok(())
 }
 
+/// Resolves a user-supplied node, page, or occurrence id before view expansion or `.fig` compile.
+pub(crate) fn resolve_authored_target_input(
+    doc: &AkDesignDocument,
+    raw_id: &str,
+) -> DesignResult<String> {
+    match doc.find_node(raw_id) {
+        FoundNode::One(id) => Ok(id.as_str().to_owned()),
+        FoundNode::Many(addrs) => Err(DesignError::InvalidParams(ambiguous_node_message(
+            raw_id, &addrs,
+        ))),
+        FoundNode::None => {
+            let Some(segments) = parse_occurrence_path(doc, raw_id) else {
+                return Ok(raw_id.to_owned());
+            };
+            if !segments
+                .iter()
+                .any(|seg| matches!(seg, OccSegment::Address { .. }))
+            {
+                return Ok(raw_id.to_owned());
+            }
+            let mut out = Vec::with_capacity(segments.len());
+            for seg in segments {
+                match seg {
+                    OccSegment::Address { file, local } => {
+                        let addr = node_address(file, local);
+                        match doc.find_node(&addr) {
+                            FoundNode::One(id) => out.push(id.as_str().to_owned()),
+                            FoundNode::Many(addrs) => {
+                                return Err(DesignError::InvalidParams(ambiguous_node_message(
+                                    &addr, &addrs,
+                                )));
+                            }
+                            FoundNode::None => {
+                                return Err(DesignError::NotFound(format!(
+                                    "node `{raw_id}` not found"
+                                )));
+                            }
+                        }
+                    }
+                    OccSegment::Plain(s) => out.push(s.to_owned()),
+                }
+            }
+            Ok(out.join("/"))
+        }
+    }
+}
+
 pub(crate) fn resolve_target_node_id(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
     raw_id: &str,
 ) -> DesignResult<NodeId> {
-    let direct = NodeId::new(raw_id);
-    if doc.nodes.contains_key(&direct) || doc.pages.iter().any(|p| p.id == direct) {
-        return Ok(direct);
+    match resolve_target_in_doc_or_view(doc, resolved, raw_id) {
+        FoundNode::One(id) => Ok(id),
+        FoundNode::Many(addrs) => Err(DesignError::InvalidParams(ambiguous_node_message(
+            raw_id, &addrs,
+        ))),
+        FoundNode::None => Err(DesignError::NotFound(format!("node `{raw_id}` not found"))),
     }
-    if let Some((id, _)) = doc.nodes.iter().find(|(_, node)| {
-        node.source_id
-            .as_ref()
-            .is_some_and(|sid| sid.as_str() == raw_id)
-    }) {
-        return Ok(id.clone());
-    }
-    let occ = OccurrenceId::new(raw_id);
-    if resolved.instances.contains_key(&occ) || resolved.layout.contains_key(&occ) {
-        return Ok(NodeId::new(raw_id));
-    }
-    Err(DesignError::NotFound(format!("node `{raw_id}` not found")))
 }
 
 pub(super) fn resolve_metadata_root_id(
@@ -96,43 +138,30 @@ pub(super) fn resolve_metadata_root_id(
     resolved: &ResolvedView,
     raw_id: &str,
 ) -> DesignResult<NodeId> {
-    let direct = NodeId::new(raw_id);
-    if doc.nodes.contains_key(&direct) || doc.pages.iter().any(|p| p.id == direct) {
-        return Ok(direct);
+    match resolve_target_in_doc_or_view(doc, resolved, raw_id) {
+        FoundNode::One(id) => {
+            if doc.nodes.contains_key(&id) || doc.pages.iter().any(|p| p.id == id) {
+                return Ok(id);
+            }
+            let occ = OccurrenceId::new(id.as_str());
+            if let Some(inst) = resolved.instances.get(&occ) {
+                return Ok(inst.source_node_id.clone());
+            }
+            Err(DesignError::NotFound(format!(
+                "root node or page `{raw_id}` not found"
+            )))
+        }
+        FoundNode::Many(addrs) => Err(DesignError::InvalidParams(ambiguous_node_message(
+            raw_id, &addrs,
+        ))),
+        FoundNode::None => Err(DesignError::NotFound(format!(
+            "root node or page `{raw_id}` not found"
+        ))),
     }
-    if let Some((id, _)) = doc.nodes.iter().find(|(_, node)| {
-        node.source_id
-            .as_ref()
-            .is_some_and(|sid| sid.as_str() == raw_id)
-    }) {
-        return Ok(id.clone());
-    }
-    let occ = OccurrenceId::new(raw_id);
-    if let Some(inst) = resolved.instances.get(&occ) {
-        return Ok(inst.source_node_id.clone());
-    }
-    Err(DesignError::NotFound(format!(
-        "root node or page `{raw_id}` not found"
-    )))
 }
 
-pub(super) fn resolve_split_project_node_id(project: &SplitProject, raw_id: &str) -> NodeId {
-    let direct = NodeId::new(raw_id);
-    for module in project.modules.values() {
-        if module.document.nodes.contains_key(&direct) {
-            return direct;
-        }
-    }
-    for module in project.modules.values() {
-        if let Some((id, _)) = module.document.nodes.iter().find(|(_, node)| {
-            node.source_id
-                .as_ref()
-                .is_some_and(|sid| sid.as_str() == raw_id)
-        }) {
-            return id.clone();
-        }
-    }
-    direct
+pub(super) fn resolve_split_project_node_id(_project: &SplitProject, raw_id: &str) -> NodeId {
+    NodeId::new(raw_id)
 }
 
 pub(super) fn draw_target_from_rasterizer(
@@ -278,7 +307,7 @@ pub(super) fn lint_scope(
         for child in children.filter(|child| doc.nodes.contains_key(*child)) {
             add_subtree(child)?;
         }
-        collect_overlap_scope_occurrence_ids(doc, resolved, raw_id)?
+        collect_overlap_scope_occurrence_ids(doc, resolved, target_id.as_str())?
     } else if doc.nodes.contains_key(&target_id) {
         add_subtree(&target_id)?;
         let instances = resolved.instances.iter();
@@ -286,7 +315,7 @@ pub(super) fn lint_scope(
         with_descendants(resolved, shown.map(|(occ, _)| occ.clone()).collect())
     } else {
         // An occurrence such as `screen/card/title`, which is no node of the document.
-        with_descendants(resolved, vec![OccurrenceId::new(raw_id)])
+        with_descendants(resolved, vec![OccurrenceId::new(target_id.as_str())])
     };
     Ok(LintScope { occurrences, nodes })
 }
@@ -316,11 +345,9 @@ pub(super) fn collect_overlap_scope_occurrence_ids(
     resolved: &ResolvedView,
     raw_id: &str,
 ) -> DesignResult<BTreeSet<String>> {
+    let target_id = resolve_target_node_id(doc, resolved, raw_id)?;
     let mut root_occs: Vec<OccurrenceId> = Vec::new();
-    let direct_occ = OccurrenceId::new(raw_id);
-    if resolved.instances.contains_key(&direct_occ) {
-        root_occs.push(direct_occ);
-    } else if let Some(page) = doc.pages.iter().find(|p| p.id.as_str() == raw_id) {
+    if let Some(page) = doc.pages.iter().find(|p| p.id == target_id) {
         let mut seen = BTreeSet::new();
         for child in &page.root_children {
             let occ = OccurrenceId::new(child.as_str());
@@ -332,52 +359,31 @@ pub(super) fn collect_overlap_scope_occurrence_ids(
             if inst
                 .parent
                 .as_ref()
-                .is_some_and(|pid| pid.as_str() == raw_id)
+                .is_some_and(|pid| pid.as_str() == page.id.as_str())
                 && seen.insert(occ_id.clone())
             {
                 root_occs.push(occ_id.clone());
             }
         }
-    } else if let Some((authored_id, _)) =
-        doc.nodes.get_key_value(&NodeId::new(raw_id)).or_else(|| {
-            doc.nodes.iter().find(|(_, node)| {
-                node.source_id
-                    .as_ref()
-                    .is_some_and(|sid| sid.as_str() == raw_id)
-            })
-        })
-    {
-        let authored_occ = OccurrenceId::new(authored_id.as_str());
+    } else if doc.nodes.contains_key(&target_id) {
+        let authored_occ = OccurrenceId::new(target_id.as_str());
         if resolved.instances.contains_key(&authored_occ) {
             root_occs.push(authored_occ);
         } else {
             for (occ_id, inst) in &resolved.instances {
-                if occ_id.as_str() == authored_id.as_str()
-                    || inst
-                        .effective_node
-                        .source_id
-                        .as_ref()
-                        .is_some_and(|sid| sid.as_str() == raw_id)
-                {
+                if inst.source_node_id == target_id {
                     root_occs.push(occ_id.clone());
                 }
             }
         }
     } else {
-        for (occ_id, inst) in &resolved.instances {
-            if inst
-                .effective_node
-                .source_id
-                .as_ref()
-                .is_some_and(|sid| sid.as_str() == raw_id)
-            {
-                root_occs.push(occ_id.clone());
-            }
+        let direct_occ = OccurrenceId::new(target_id.as_str());
+        if resolved.instances.contains_key(&direct_occ) {
+            root_occs.push(direct_occ);
         }
     }
 
     if root_occs.is_empty() {
-        resolve_target_node_id(doc, resolved, raw_id)?;
         return Ok(BTreeSet::new());
     }
 

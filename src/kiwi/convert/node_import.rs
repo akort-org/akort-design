@@ -5,8 +5,8 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BlendMode, BooleanOp, Constraints, CornerRadii, Effect, EllipseArc, ImportDiagnostics,
     InstanceOverride, MaskKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind,
-    PluginDataRecord, SourceId, Stroke, StrokeWeights, UnpaintedStrokeStyle, VariableBindings,
-    VectorData, WireGuid,
+    PluginDataRecord, Stroke, StrokeWeights, UnpaintedStrokeStyle, VariableBindings, VectorData,
+    WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::wire::reserve_additional;
@@ -31,6 +31,7 @@ use super::layer_kinds::kind_from_wire;
 use super::layout::{constraint_from_wire, import_node_layout_and_grid};
 use super::override_paths::OverridePathIndex;
 use super::paints::{effect_for, paint_from_kiwi, resolve_imported_image_hash};
+use super::semantic_id::SemanticId;
 use super::text::{links, lists, report_decoration_paints, text_data_from_nc_with_styles};
 use super::utf::{
     blend_mode_from_wire, guid_from_kiwi, is_known_stroke_cap, is_unset_guid, matrix_from_kiwi,
@@ -190,7 +191,7 @@ pub(super) fn project_node_record_from_nc(
 ) -> DesignResult<NodeRecord> {
     let plugins = plugin_data_from_nc(nc);
     let source_id =
-        read_akort_plugin(&plugins, AKORT_SEMANTIC_ID_KEY).and_then(|s| SourceId::new(s).ok());
+        read_akort_plugin(&plugins, AKORT_SEMANTIC_ID_KEY).and_then(SemanticId::parse_source_id);
     let raw_type = nc
         .field("type")
         .and_then(KiwiValue::as_str)

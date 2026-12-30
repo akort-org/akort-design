@@ -89,6 +89,11 @@ pub enum EditRefusal {
     },
     /// The project does not link with the change. All edits of a call are linked together, so it is reported for the first one, whichever caused it.
     BreaksProject(String),
+    /// A bare node id matches several files; pass its `path#id` address or scoped id.
+    AmbiguousNode {
+        node: String,
+        addresses: Vec<String>,
+    },
     /// A comment stands inside the value that would be replaced.
     CommentInsideValue,
 }
@@ -112,6 +117,9 @@ impl fmt::Display for EditRefusal {
                 write!(f, "token has several declarations: {}", files.join(", "))
             }
             Self::BreaksProject(msg) => write!(f, "edit breaks project linking: {msg}"),
+            Self::AmbiguousNode { node, addresses } => f.write_str(
+                &crate::ir::scoped_id::ambiguous_node_message(node, addresses),
+            ),
             Self::CommentInsideValue => f.write_str("a comment stands inside the value to replace"),
         }
     }

@@ -32,6 +32,8 @@ const SHORT_SECTION_LINES: usize = 30;
 const CONTEXT_LINES: usize = 2;
 /// Lines shown from the top of a long section whose heading matches.
 const HEADING_CONTEXT_LINES: usize = 12;
+/// Reserved in each piece of a section for the lines that close and reopen a code block cut in two.
+const CUT_FENCE_LINES: usize = 3;
 /// Header, blank line and a share of the closing notes for each section.
 const SECTION_FRAME_LINES: usize = 3;
 
@@ -241,6 +243,12 @@ pub struct SearchHit {
     pub section: &'static str,
     pub line: usize,
     pub text: String,
+    /// The text starts inside a code block.
+    #[serde(skip)]
+    opens_in_code: bool,
+    /// The text ends inside a code block.
+    #[serde(skip)]
+    ends_in_code: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -300,22 +308,26 @@ struct DocFile {
     lines: Vec<&'static str>,
     /// Levels 1 to 3, outside code fences.
     headings: Vec<Heading>,
+    /// Code blocks, with both fences.
+    fences: Vec<Range<usize>>,
 }
 
 impl DocFile {
     fn parse(name: &'static str, text: &'static str) -> Self {
         let lines: Vec<&'static str> = text.lines().collect();
         let mut headings = Vec::new();
-        let mut fence: Option<&'static str> = None;
+        let mut fences = Vec::new();
+        let mut fence: Option<(usize, &'static str)> = None;
         for (line, raw) in lines.iter().copied().enumerate() {
             let trimmed = raw.trim();
             let mark = fence_mark(trimmed);
-            if let Some(open) = fence {
+            if let Some((start, open)) = fence {
                 if mark == trimmed && mark.starts_with(open) {
+                    fences.push(start..line + 1);
                     fence = None;
                 }
             } else if !mark.is_empty() {
-                fence = Some(mark);
+                fence = Some((line, mark));
             } else {
                 let title = raw.trim_start_matches('#');
                 let level = raw.len() - title.len();
@@ -332,7 +344,14 @@ impl DocFile {
             name,
             lines,
             headings,
+            fences,
         }
+    }
+
+    /// Whether a cut in front of `line` goes through a code block.
+    fn cuts_code(&self, line: usize) -> bool {
+        let is_cut = |fence: &Range<usize>| fence.start < line && line < fence.end;
+        self.fences.iter().any(is_cut)
     }
 
     /// From heading `at` to the next one of a level up to `level`, without blank lines at the end.
@@ -552,11 +571,14 @@ fn search(files: &[DocFile], within: &[Unit], query: &str) -> DesignResult<DocsR
     for own in &found {
         let (ranges, omitted) = excerpt(own, cap);
         omitted_lines += omitted;
+        let file = &files[own.piece.file];
         hits.extend(ranges.into_iter().map(|lines| SearchHit {
             topic: own.topic,
             section: own.section,
             line: lines.start + 1,
-            text: files[own.piece.file].lines[lines].join("\n"),
+            opens_in_code: file.cuts_code(lines.start),
+            ends_in_code: file.cuts_code(lines.end),
+            text: file.lines[lines].join("\n"),
         }));
     }
     let mut more: Vec<&'static str> = Vec::new();
@@ -615,14 +637,14 @@ fn find_matches(files: &[DocFile], within: &[Unit], needle: &str) -> DesignResul
     Ok(found)
 }
 
-/// The lines to show of a section, at most `cap` with one line per gap, and how many matching lines are left out.
+/// The lines to show of a section, at most `cap` with the lines for gaps and cut code blocks, and how many matching lines are left out.
 fn excerpt(own: &Match, cap: usize) -> (Vec<Range<usize>>, usize) {
     let all = own.piece.lines.clone();
     if all.len() <= cap.min(SHORT_SECTION_LINES) {
         return (vec![all], 0);
     }
     let mut ranges: Vec<Range<usize>> = Vec::new();
-    let mut room = cap;
+    let mut room = cap.saturating_sub(CUT_FENCE_LINES);
     for &line in &own.matching {
         let after = if line == all.start {
             HEADING_CONTEXT_LINES
@@ -638,7 +660,11 @@ fn excerpt(own: &Match, cap: usize) -> (Vec<Range<usize>>, usize) {
                 room -= added;
             }
             last => {
-                let gap = usize::from(last.is_some());
+                let gap = if last.is_some() {
+                    1 + CUT_FENCE_LINES
+                } else {
+                    0
+                };
                 if room <= gap {
                     break;
                 }
@@ -714,7 +740,13 @@ impl DocsResponse {
                 let (topic, section, line) = (hit.topic, hit.section, hit.line);
                 let _ = writeln!(out, "{gap}===== {topic}: {section} (line {line}) =====");
             }
+            if hit.opens_in_code {
+                out.push_str("```akd-fragment\n");
+            }
             let _ = writeln!(out, "{}", hit.text);
+            if hit.ends_in_code {
+                out.push_str("...\n```\n");
+            }
             last = Some(hit);
         }
         if *omitted_lines > 0 {

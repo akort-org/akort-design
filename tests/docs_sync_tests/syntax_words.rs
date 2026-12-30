@@ -145,3 +145,42 @@ fn an_undocumented_word_is_reported_with_its_file() {
     assert_eq!(missing(&words, doc), ["`brand-new` (parser.rs)"]);
     assert_eq!(missing(&words, "Say `width`.\n").len(), 2);
 }
+
+/// Names in brackets behind a word: "`row` (`horizontal`)" or "`clip` (alias `clips`)".
+fn stated_aliases(doc: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    for line in markdown::parse(doc).prose {
+        for (at, _) in line.match_indices("` (") {
+            let rest = &line[at + 3..];
+            let inside = rest.split(')').next().unwrap_or("");
+            let inside = inside.strip_prefix("aliases ").unwrap_or(inside);
+            let inside = inside.strip_prefix("alias ").unwrap_or(inside);
+            let names = inside.split([',', ';']).map_while(|name| {
+                let name = name.trim().strip_prefix('`')?;
+                name.split_once('`').map(|(name, _)| name)
+            });
+            let is_name = |name: &&str| {
+                name.starts_with(|c: char| c.is_ascii_lowercase())
+                    && name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            };
+            found.extend(names.filter(is_name).map(str::to_owned));
+        }
+    }
+    found
+}
+
+#[test]
+fn every_stated_alias_is_a_word_of_the_parser() {
+    let words = all_words();
+    let aliases = stated_aliases(&read_doc("language.md"));
+    assert!(aliases.len() >= 25, "only {aliases:?}");
+    let wrong: Vec<&String> = aliases
+        .iter()
+        .filter(|name| !words.contains_key(*name))
+        .collect();
+    assert!(wrong.is_empty(), "the parser does not know {wrong:?}");
+    let line = "| `cap` (`x-cap`) | `a` (alias `b`; CSS `c`), `d` (CSS `e`), `f` (`g`, `h`) |\n";
+    assert_eq!(stated_aliases(line), ["x-cap", "b", "g", "h"]);
+}

@@ -208,6 +208,8 @@ fn a_broad_search_is_capped_and_says_so() {
         let found = search(&[], query);
         let lines = found.text.lines().count();
         assert!(lines <= 150, "`{query}`: {lines} lines");
+        // Panics on a code block that is not closed.
+        markdown::parse(&found.text);
         assert!(found.shown <= 5 && found.shown <= found.total, "`{query}`");
         let rest = found.total - found.shown;
         assert_eq!(rest > 0, !found.more.is_empty(), "`{query}`");
@@ -220,6 +222,8 @@ fn a_broad_search_is_capped_and_says_so() {
             assert!(found.text.contains(&note), "`{query}`: {}", found.text);
         }
     }
+    let cut = search(&[], "card with auto-layout").text;
+    assert!(cut.contains("...\n```\n"), "{cut}");
     let broad = search(&[], "e");
     assert!(broad.shown == 5 && broad.total > 5, "{}", broad.text);
 }

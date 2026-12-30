@@ -496,4 +496,4 @@ In text output the same codes appear in CamelCase, as in `error[ParseError]: ...
 | `diff_pixels` | `target` (PNG) | `nodeId`, `scale`, `threshold`, `ignoreAa` |
 | `diff_design` | `base` (design) | `nodeId`, `visual` |
 
-A failed call returns `isError: true` with the same error codes as the command line. Unknown parameters are refused.
+A failed call returns `isError: true` with the same error codes as the command line. A call with unknown or malformed parameters gives the JSON-RPC error `-32602` instead of a result.

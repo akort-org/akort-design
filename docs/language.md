@@ -2,6 +2,8 @@
 
 Specification of version 1.2.0. An `.akd` file is a static description of a design, without expressions or loops. All words are lowercase; there is no `Canvas`, `Rect` or `BooleanOp`.
 
+In the tables, a name in brackets, as in `row` (`horizontal`), is an alias that also works. A name marked CSS or Figma is only a comparison and is an error in a file.
+
 Fences: `akd` marks a complete file, `akd-fragment` a part that goes inside a design or a node.
 
 ## File header
@@ -104,7 +106,7 @@ height = 844
 | `[limits]` | see [Limits](#limits) | |
 | `[parity]` | `targets` for the `parity` command | |
 | `page_root_order`, `child_order` | layer order, written by import | |
-| `default_mode`, `rules.strict_ids`, `rules.forbid_placeholder_names`, `rules.max_matrix` | read, but without effect on `check` and `render` in 1.2.0 | |
+| `default_mode`, `rules.strict_ids`, `rules.forbid_placeholder_names`, `rules.max_matrix` | read, but without effect on `check` and `render` in 1.2.0; `max_matrix = 0` is an error | |
 
 Unknown keys are ignored without a message, except in `[limits]`, where they are errors.
 
@@ -317,10 +319,10 @@ The directive is `stroke <paint> key=value ...`. The paint is any paint of `akor
 |---|---|---|
 | `weight` (alias `width`) | px | 1 |
 | `align` | `inside`, `center`, `outside` | `inside` |
-| `cap` (`stroke-linecap`) | `none` (`butt`), `round`, `square`, `line-arrow`, `triangle-arrow`, `triangle-filled`, `diamond`, `circle` | `none` |
-| `join` (`stroke-linejoin`) | `miter`, `bevel`, `round` | `miter` |
+| `cap` (CSS `stroke-linecap`) | `none` (CSS `butt`), `round`, `square`, `line-arrow`, `triangle-arrow`, `triangle-filled`, `diamond`, `circle` | `none` |
+| `join` (CSS `stroke-linejoin`) | `miter`, `bevel`, `round` | `miter` |
 | `miter` | miter limit | 4 |
-| `dash` (`stroke-dasharray`) | `[on, off, ...]` in px | solid |
+| `dash` (CSS `stroke-dasharray`) | `[on, off, ...]` in px | solid |
 
 A `line` draws its stroke on its upper side, whatever `align` says. For a stroke centred on a line use a `vector` with `align=center`. Arrow heads at one end only: `vertex` rows, see `akort-design docs nodes`.
 
@@ -491,10 +493,10 @@ On a text, `fill=` and `color=` mean the same paint: use one. Different values a
 ### Text box: align, auto-resize, truncate
 | Attribute | Value | Default |
 |---|---|---|
-| `align` (`text-align`) | `left`, `center`, `right`, `justified` (`justify`) | `left` |
-| `align-v` (`vertical-align`) | `top`, `center`, `bottom` | `top` |
+| `align` (CSS `text-align`) | `left`, `center`, `right`, `justified` (`justify`) | `left` |
+| `align-v` (CSS `vertical-align`) | `top`, `center`, `bottom` | `top` |
 | `auto-resize` | see below | `none` |
-| `max-lines` (`line-clamp`) | whole number; later lines are not drawn, with an ellipsis only if `auto-resize` truncates | |
+| `max-lines` (CSS `line-clamp`) | whole number; later lines are not drawn, with an ellipsis only if `auto-resize` truncates | |
 | `paragraph-spacing`, `paragraph-indent` | px | 0 |
 | `hanging-punctuation` | bool; kept, not laid out anew | false |
 
@@ -503,7 +505,7 @@ On a text, `fill=` and `color=` mean the same paint: use one. Different values a
 | `none` | fixed `w` and `h`; a text that states neither takes the size of its content |
 | `width-and-height` | grows with the text, one line per paragraph |
 | `height` | fixed `w`, wraps, grows downwards |
-| `truncate` | fixed box, cut with an ellipsis (`text-overflow: ellipsis`) |
+| `truncate` | fixed box, cut with an ellipsis (CSS `text-overflow: ellipsis`) |
 | `height-truncate`, `width-and-height-truncate` | grow up to `max-lines`, `max-w` or `max-h`, then an ellipsis |
 
 A paragraph in an auto layout is `w=fill auto-resize=height`.
@@ -511,7 +513,7 @@ A paragraph in an auto layout is `w=fill auto-resize=height`.
 ### Underline and strikethrough
 | Attribute | Value | Default |
 |---|---|---|
-| `decoration` (`text-decoration`) | `none`, `underline`, `strikethrough` | `none` |
+| `decoration` (CSS `text-decoration`) | `none`, `underline`, `strikethrough` | `none` |
 | `decoration-style` | `solid`, `dotted`, `wavy` | `solid` |
 | `decoration-color` | colour | the text's |
 | `decoration-thickness`, `underline-offset` | px as a bare number, or `10%` of the size | from the font |
@@ -572,7 +574,7 @@ vector "Arrow" id="arrow" w=100 h=40 path="M 0 0 L 50 40 L 100 0" {
 `vertex <n>` counts from 0; `first` and `last` work too. Attributes: `cap`, `join` (words of `akort-design docs strokes`) and `radius`, at least 0. The `path` must be in the header. One row per vertex.
 
 ### Boolean operations
-`boolean "Ring" id="ring" op=subtract w=40 h=40 fill=#111827 { two or more shapes }`. `op` is `union` (default), `subtract` (the first shape minus the later ones), `intersect` or `exclude`. The result uses the fill and stroke of the `boolean`; those of the shapes inside are not drawn.
+`boolean "Ring" id="ring" op=subtract w=40 h=40 fill=#111827 { shapes }`. `op` is `union` (default), `subtract` (the first shape minus the later ones), `intersect` or `exclude`. The result uses the fill and stroke of the `boolean`; those of the shapes inside are not drawn.
 
 ### Geometry written by import
 Import writes these to keep a `.fig` exact. Do not write them by hand; delete them when you change `path`.
@@ -642,7 +644,7 @@ Scopes, which say where Figma offers the variable: `all`, `text-content`, `corne
 
 `fill`, `stroke`, `color`, `color-token`, `opacity`, `radius`, `stroke-width`, `w`, `h`, `size`, `min-w`, `max-w`, `min-h`, `max-h`, `gap`, `row-gap`, `p`, `px`, `py`, `pt`, `pr`, `pb`, `pl`, and paints and gradient stops in a body.
 
-All others take literals, among them `x`, `y`, `weight`, `line-height`, `padding`, `rotation`, colours of effects and the background of a page. An unknown token is an error, a token of the wrong type has no effect and no message.
+All others take literals, among them `x`, `y`, `weight`, `line-height`, `padding`, `rotation`, colours of effects and the background of a page. An unknown token is an error. So is a token of another type where a colour is needed (`must resolve to Color`). Elsewhere, as in `w` or `gap`, a token of the wrong type has no effect and no message.
 
 ### Bind other fields
 `bind <field> $token` in the body. Fields that no attribute covers need quotes if they contain brackets:
@@ -800,7 +802,7 @@ design "Dialog" version=1 {
 }
 ```
 
-In the component, `slot "body" { ... }` holds the default content. In the instance it replaces that content; `slot "body"` without braces empties it. `slot="body"` on a child of the instance does the same as the block. An unknown slot, or one filled twice, is an error.
+In the component, `slot "body" { ... }` holds the default content. In the instance it replaces that content; `slot "body"` without braces empties it. `slot="body"` on a child of the instance does the same as the block. Several children may name the same slot this way. An unknown slot, or two `slot` blocks for one slot in the same instance, is an error.
 
 ## Guides, exports and annotations
 Nothing here changes what is drawn.

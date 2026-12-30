@@ -456,7 +456,7 @@ An edge has at most 16,384 pixels, and `--large-file` does not change that. Use 
 limit exceeded for MAX_MATRIX: actual 24 > max 16
 ```
 
-`--matrix` or `--all-modes` gives more results than allowed. Raise it with `--max-matrix 24`, or fix some modes with `--mode`.
+`--matrix` or `--all-modes` gives more results than allowed. Raise the limit with `--max-matrix 24`, or leave out `--matrix` and `--all-modes` and pick one mode with `--mode`. Together with `--all-modes`, `--mode` does not lower the number.
 
 ### warning ManifestLimitsRaised
 

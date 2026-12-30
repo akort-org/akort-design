@@ -15,6 +15,10 @@ mod png_compression;
 mod render_batch;
 mod source_ext;
 mod sync_back;
+mod token_alpha;
+#[allow(dead_code)]
+#[path = "../support/token_alpha.rs"]
+mod token_alpha_fixtures;
 mod watch;
 
 use std::collections::BTreeMap;

@@ -277,7 +277,7 @@ You can use the same paints after `fill` and `stroke`, and in styles.
 
 | Attribute of every paint | Value | Default |
 |---|---|---|
-| `opacity` | 0 to 1; **ignored on a `$token` color**, which uses its own alpha (with a warning) | 1 |
+| `opacity` | 0 to 1; **ignored on a plain `$token` color**, which uses its own alpha (with a warning), but multiplied with the alpha of `$token/20%` | 1 |
 | `visible` | bool | true |
 | `blend` | blend mode, see [below](#blend-modes-and-masks) | `normal` |
 
@@ -392,7 +392,7 @@ Effects are directives in a node's body or in an `effect` style; there is no sho
 | texture | `texture` |
 | glass, liquid glass | `glass` |
 
-Every effect also accepts `visible` (bool, default true) and `blend` (a blend mode, default `normal`). Effect colors must be literals; `$token` isn't accepted.
+Every effect also accepts `visible` (bool, default true) and `blend` (a blend mode, default `normal`). `shadow` and `inner-shadow` take a color token, with or without an [alpha](#fade-a-color-with-tokenalpha); the colors of `noise` and `glass` must be literals.
 
 ### Drop shadow and inner shadow
 `shadow x=0 y=4 blur=12 spread=0 color=#00000026`
@@ -402,7 +402,8 @@ Every effect also accepts `visible` (bool, default true) and `blend` (a blend mo
 | `x`, `y` | offset in px | 0 |
 | `blur` (alias `radius`) | px, up to 16384 | 0 |
 | `spread` | px | 0 |
-| `color` | color with alpha | opaque black |
+| `color` | color with alpha, `$token`, or `$token/<alpha>` | opaque black |
+| `color-token` | `$token` or `"token"`, for names that `$` can't spell; wins over a literal `color` | |
 | `behind` | bool, for `shadow`: show the shadow through a transparent node | false |
 
 `inner-shadow` accepts the same attributes, but `behind` has no effect on it.
@@ -653,9 +654,40 @@ Scopes control where Figma offers the variable: `all`, `text-content`, `corner-r
 ### Use a token with $ref
 Write `fill=$surface`, `$Theme.surface` to name the collection, or `$t.surface` with an import alias (see `akort-design docs header`). These attributes accept a `$token`:
 
-`fill`, `stroke`, `color`, `color-token`, `opacity`, `radius`, `stroke-width`, `w`, `h`, `size`, `min-w`, `max-w`, `min-h`, `max-h`, `gap`, `row-gap`, `p`, `px`, `py`, `pt`, `pr`, `pb`, `pl`, plus paints and gradient stops in a body.
+`fill`, `stroke`, `color`, `color-token`, `opacity`, `radius`, `stroke-width`, `w`, `h`, `size`, `min-w`, `max-w`, `min-h`, `max-h`, `gap`, `row-gap`, `p`, `px`, `py`, `pt`, `pr`, `pb`, `pl`, plus `bg` on a page, and paints, gradient stops, and the `color` of a `shadow` or `inner-shadow` in a body.
 
-All other attributes take literal values, including `x`, `y`, `weight`, `line-height`, `padding`, `rotation`, effect colors, and page backgrounds. An unknown token is an error, and so is a non-color token where a color is needed (`must resolve to Color`). Elsewhere, such as in `w` or `gap`, a token whose type is wrong in any mode has no effect: `check` fails with `token-type-mismatch`, and `render` warns with `TokenTypeMismatch`.
+All other attributes take literal values, including `x`, `y`, `weight`, `line-height`, `padding`, `rotation`, and the colors of `noise` and `glass`. An unknown token is an error, and so is a non-color token where a color is needed (`must resolve to Color`). Elsewhere, such as in `w` or `gap`, a token whose type is wrong in any mode has no effect: `check` fails with `token-type-mismatch`, and `render` warns with `TokenTypeMismatch`.
+
+### Fade a color with $token/<alpha>
+```akd
+design "Faded" version=1 {
+  tokens "Theme" modes=[light, dark] {
+    color bg    = #ffffff dark=#111318
+    color ink   = #17251d dark=#000000
+    color brand = #166534 dark=#4ade80
+    color line  = $brand/12.5%
+  }
+  page "Home" id="home" bg=$bg {
+    artboard "Hero" id="hero" w=320 h=160 fill=$bg {
+      rect "Glow" id="hero.glow" x=24 y=24 w=272 h=112 radius=16 {
+        fill linear($brand 0, $brand/0 1)
+        stroke $line weight=1
+        shadow y=8 blur=24 color=$ink/20%
+      }
+    }
+  }
+}
+```
+
+Write the alpha right after the name, without spaces: a percentage such as `$ink/20%` or `$ink/12.5%`, or a number from 0 to 1 such as `$ink/0.2`. `/1` means 100%, not 1%. `fmt` always writes a percentage. A value out of range, such as `$ink/20` or `$ink/120%`, is an error.
+
+- The alpha multiplies the token's own alpha: if `ink` is `#00000080`, `$ink/50%` has an alpha of about 25%. The color still follows the mode, the theme, and `--mode`.
+- It works wherever a color token does: `fill`, `stroke`, text, `span`, and icon colors, gradient stops, `shadow` and `inner-shadow`, instance overrides, page backgrounds, and the value of another color token. Everywhere else, such as in `p` or `opacity`, it is an error. Literal colors take no `/<alpha>`; write `#17251d33` instead.
+- `opacity` on the same paint multiplies as well: `fill $ink/20% opacity=0.5` is `$ink/10%`.
+
+Figma can't fade a variable, so the `.fig` holds a generated variable for each token and alpha, with a value for every mode: `$brand/20%` becomes `brand-alpha-20`, and `$brand/12.5%` becomes `brand-alpha-12_5`. Import turns it back into the token with its alpha, unless someone changed the variable in Figma. In a node, it is written in the quoted form, `token="Theme/brand{20%}"`, which means the same as `$brand/20%`.
+
+A page background that uses a token is a plain color in the `.fig`. It no longer follows the variable there, and `build` warns with `PageBackgroundTokenNotExported`.
 
 ### Bind other fields
 To bind a field that has no attribute, write `bind <field> $token` in the body. Put the field in quotes if it contains brackets:

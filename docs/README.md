@@ -159,7 +159,7 @@ rect "Box" id="box" w=80 h=80 {            // paints stack back to front
   fill radial(#ffffff 0, #ffffff00 1) opacity=0.5
   fill image "assets/<sha256>.png" scale=fill    // or fit, crop, tile
   stroke $line weight=2 align=inside dash=[4, 4]
-  shadow y=8 blur=24 spread=-4 color=#00000033   // hex or rgba(), no $token
+  shadow y=8 blur=24 spread=-4 color=$ink/20%    // $token/alpha: any color
   inner-shadow y=1 blur=2 color=#ffffff80
   blur radius=8
   backdrop-blur radius=24                  // needs a translucent fill

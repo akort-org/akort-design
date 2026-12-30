@@ -261,7 +261,7 @@ frame "Stats" id="stats" w=400 h=200
 `gap` sets the space between columns, and `row-gap` the space between rows.
 
 ### Constraints (pinning)
-Constraints control how a child outside auto layout responds when its parent is resized in an instance. Set `constraints-h=` and `constraints-v=`, or both with `constraints=[h, v]`. Values: `min` (left or top, the default), `center`, `max` (right or bottom), `stretch` (both sides), `scale`.
+Constraints control how a child outside auto layout responds when its parent is resized in an instance. Set `constraints-h=` and `constraints-v=`, or both with `constraints=[h, v]`. Values: `min` (left or top, the default), `center`, `max` (right or bottom), `stretch` (both sides), `scale`. A `boolean` follows its own constraints, and the shapes inside always scale with it, whatever they state; for one that should grow with the instance, write `constraints=[scale, scale]`, or `check` warns with `boolean-not-scaled` when it covers the whole component.
 
 ## Fills
 ```akd-fragment
@@ -606,7 +606,7 @@ vector "Arrow" id="arrow" w=100 h=40 path="M 0 0 L 50 40 L 100 0" {
 `vertex <n>` counts from 0; `first` and `last` also work. Attributes: `cap` and `join` (same values as in `akort-design docs strokes`), and `radius`, at least 0. The `path` must be in the header. Use one row per vertex.
 
 ### Boolean operations
-`boolean "Ring" id="ring" op=subtract w=40 h=40 fill=#111827 { shapes }`. `op` is `union` (default), `subtract` (the first shape minus the later ones), `intersect`, or `exclude`. The result uses the fill and stroke of the `boolean` itself; those of the shapes inside aren't drawn.
+`boolean "Ring" id="ring" op=subtract w=40 h=40 fill=#111827 { shapes }`. `op` is `union` (default), `subtract` (the first shape minus the later ones), `intersect`, or `exclude`. The result uses the fill and stroke of the `boolean` itself; those of the shapes inside aren't drawn. When the `boolean` is resized, by its [constraints](#constraints-pinning) or by `w=fill` (which starts from the extent of the shapes), its shapes scale in proportion, while corner radii, stroke weights, and font sizes stay.
 
 ### Geometry written by import
 Import writes these attributes to reproduce a `.fig` exactly. Don't write them by hand, and delete them if you change `path`.

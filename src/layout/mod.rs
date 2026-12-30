@@ -24,4 +24,6 @@ pub use taffy_adapter::{
     ResolvedOccurrence, TaffyLayoutEngine, compute_world_transforms, materialize_node_bindings,
     resolve_occurrence, resolve_root_occurrence,
 };
-pub(crate) use taffy_adapter::{allow_style_slot, binding_fallback_keys, matching_overrides};
+pub(crate) use taffy_adapter::{
+    allow_style_slot, binding_fallback_keys, is_resized, matching_overrides, unresized_size,
+};

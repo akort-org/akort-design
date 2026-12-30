@@ -20,10 +20,11 @@ pub(crate) enum IgnoredKind {
     GradientInterpolationNotDrawn,
     GlassNotDrawn,
     GlassNotChecked,
+    BooleanNotScaled,
 }
 
 impl IgnoredKind {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 10] = [
         Self::OverrideTargetNotFound,
         Self::OverrideTargetNotShown,
         Self::OverridePropertyMissing,
@@ -33,6 +34,7 @@ impl IgnoredKind {
         Self::GradientInterpolationNotDrawn,
         Self::GlassNotDrawn,
         Self::GlassNotChecked,
+        Self::BooleanNotScaled,
     ];
 
     pub(crate) fn code(self) -> &'static str {
@@ -46,6 +48,7 @@ impl IgnoredKind {
             Self::GradientInterpolationNotDrawn => "GradientInterpolationNotDrawn",
             Self::GlassNotDrawn => "GlassNotDrawn",
             Self::GlassNotChecked => "GlassNotChecked",
+            Self::BooleanNotScaled => "BooleanNotScaled",
         }
     }
 
@@ -88,6 +91,9 @@ impl IgnoredKind {
             }
             Self::GradientInterpolationNotDrawn => {
                 "gradient(s) keep their colour interpolation for the .fig file, but are drawn without it"
+            }
+            Self::BooleanNotScaled => {
+                "boolean(s) keep their size while the layer around them is resized"
             }
             Self::GlassNotChecked => "layer(s) could not be checked for glass that is not drawn",
             Self::GlassNotDrawn => {

@@ -11,6 +11,12 @@ mod blend_cells;
 #[cfg(feature = "gpu")]
 mod blends_gradients;
 #[cfg(feature = "gpu")]
+#[allow(dead_code)]
+#[path = "../support/boolean_scaling.rs"]
+mod boolean_cases;
+#[cfg(feature = "gpu")]
+mod boolean_scaling;
+#[cfg(feature = "gpu")]
 mod closed_form;
 #[cfg(feature = "gpu")]
 mod constant_gradients;

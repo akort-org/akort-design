@@ -5,7 +5,7 @@ use crate::ir::{
 };
 
 use super::{
-    LintConfig, RULE_GLASS_NOT_CHECKED, RULE_GLASS_NOT_DRAWN,
+    LintConfig, RULE_BOOLEAN_NOT_SCALED, RULE_GLASS_NOT_CHECKED, RULE_GLASS_NOT_DRAWN,
     RULE_GRADIENT_INTERPOLATION_NOT_DRAWN, RULE_OVERRIDE_PROPERTY_MISSING,
     RULE_OVERRIDE_TARGET_NOT_FOUND, RULE_OVERRIDE_TARGET_NOT_SHOWN, RULE_OVERRIDES_NOT_CHECKED,
     RULE_TOKEN_TYPE_MISMATCH, RULE_UNKNOWN_BIND_FIELD, make_issue,
@@ -22,6 +22,7 @@ fn rule_of(kind: IgnoredKind) -> &'static str {
         IgnoredKind::GradientInterpolationNotDrawn => RULE_GRADIENT_INTERPOLATION_NOT_DRAWN,
         IgnoredKind::GlassNotChecked => RULE_GLASS_NOT_CHECKED,
         IgnoredKind::GlassNotDrawn => RULE_GLASS_NOT_DRAWN,
+        IgnoredKind::BooleanNotScaled => RULE_BOOLEAN_NOT_SCALED,
     }
 }
 

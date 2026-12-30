@@ -8,9 +8,11 @@ mod transforms;
 pub use resolve_occ::{
     ResolvedOccurrence, materialize_node_bindings, resolve_occurrence, resolve_root_occurrence,
 };
-pub(crate) use resolve_occ::{allow_style_slot, binding_fallback_keys, matching_overrides};
-pub(crate) use transforms::compute_world_transforms_of_roots;
+pub(crate) use resolve_occ::{
+    allow_style_slot, binding_fallback_keys, matching_overrides, unresized_size,
+};
 pub use transforms::{compute_world_transforms, compute_world_transforms_with_limits};
+pub(crate) use transforms::{compute_world_transforms_of_roots, is_resized};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -143,6 +145,7 @@ pub(crate) fn compute_layout_of_roots(
             forced_w: viewport_override.map(|(w, _)| w),
             forced_h: viewport_override.map(|(_, h)| h),
             ignore_min_max: viewport_override.is_some(),
+            in_boolean: false,
             depth: 0,
         };
         let _ = ctx.layout_standalone_node(&root_occ.occ_id, &root_occ.source_id, placement)?;
@@ -161,6 +164,8 @@ struct NodePlacement {
     forced_w: Option<f32>,
     forced_h: Option<f32>,
     ignore_min_max: bool,
+    /// Whether a boolean combines this node, directly or through groups.
+    in_boolean: bool,
     depth: usize,
 }
 
@@ -171,6 +176,8 @@ struct ParentFrame {
     orig_h: f32,
     new_w: f32,
     new_h: f32,
+    /// Whether children scale with the frame whatever they state, as the parts of a boolean do.
+    scales_children: bool,
     depth: usize,
 }
 
@@ -247,38 +254,6 @@ struct LayoutContext<'a> {
 }
 
 impl<'a> LayoutContext<'a> {
-    pub(super) fn parent_frame_orig_size(
-        &self,
-        occ_id: &OccurrenceId,
-        node: &NodeRecord,
-    ) -> (f32, f32) {
-        if node.kind == NodeKind::Instance {
-            let comp_id = self
-                .resolved
-                .instances
-                .get(occ_id)
-                .and_then(|inst| inst.component_id.as_ref())
-                .or(node.component_id.as_ref());
-            if let Some(comp) = comp_id
-                .and_then(|cid| self.doc.nodes.get(cid))
-                .filter(|c| c.kind == NodeKind::Component)
-            {
-                let orig_w = if comp.width.is_finite() && comp.width > 0.0 {
-                    comp.width
-                } else {
-                    node.width
-                };
-                let orig_h = if comp.height.is_finite() && comp.height > 0.0 {
-                    comp.height
-                } else {
-                    node.height
-                };
-                return (orig_w, orig_h);
-            }
-        }
-        (node.width, node.height)
-    }
-
     pub(super) fn preserved_text_dims(
         &mut self,
         occ_id: &OccurrenceId,
@@ -747,13 +722,15 @@ impl<'a> LayoutContext<'a> {
                 let bounds = self.extract_taffy_node(taffy, child_meta, world_ts, position)?;
                 child_render_bounds.push(bounds);
             }
-            let (orig_w, orig_h) = self.parent_frame_orig_size(&meta.occ_id, node);
+            let (orig_w, orig_h) =
+                unresized_size(self.doc, self.resolved, &meta.occ_id, node, (width, height));
             let parent_frame = ParentFrame {
                 world_ts,
                 orig_w,
                 orig_h,
                 new_w: width,
                 new_h: height,
+                scales_children: node.kind == NodeKind::BooleanOperation,
                 depth: meta.depth + 1,
             };
             if !meta.manual_children.is_empty() {

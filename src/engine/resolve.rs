@@ -21,6 +21,7 @@ use crate::variables::resolve::{
 
 use super::cache::stale_stored_text_nodes;
 use super::undrawn_glass::report_undrawn_glass;
+use super::unscaled_boolean::report_unscaled_booleans;
 use crate::ir::extend_diagnostics_dedup;
 
 /// The page roots to resolve; a page without an entry is left out, `None` stands for all its roots.
@@ -139,6 +140,11 @@ pub(crate) fn resolve_scoped_view(
             )?;
             resolved.layout.extend(layout);
             resolved.world_transforms.extend(transforms);
+        }
+        if !IgnoredInput::is_reported_by_compile(doc) {
+            let mut found = IgnoredInput::new(doc);
+            report_unscaled_booleans(doc, &resolved, &mut found);
+            extend_diagnostics_dedup(&mut resolved.diagnostics, found.into_diagnostics());
         }
     }
 

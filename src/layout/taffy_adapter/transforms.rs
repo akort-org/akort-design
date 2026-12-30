@@ -4,7 +4,9 @@ use taffy::geometry::Size;
 use taffy::style::{AvailableSpace, Style};
 use taffy::{Baselines, LayoutInput, LayoutOutput, compute_leaf_layout};
 
-use super::resolve_occ::{ResolvedOccurrence, resolve_occurrence, resolve_root_occurrence};
+use super::resolve_occ::{
+    ResolvedOccurrence, resolve_occurrence, resolve_root_occurrence, unresized_size,
+};
 use super::style_map::{is_auto_layout, measure_standalone_text};
 use super::{
     LayoutContext, LeafContext, NodePlacement, ParentFrame, PreservedTextDims, TextLeafContext,
@@ -12,6 +14,7 @@ use super::{
 
 pub(super) const PRESERVED_WIDTH_TOLERANCE: f32 = 1.0;
 const HUG_WIDTH_CEIL_EPSILON: f32 = 1e-3;
+const RESIZE_EPSILON: f32 = 1e-4;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, ConstraintAxis, Constraints, LayoutBox, NodeId, NodeKind, NodeRecord,
@@ -199,13 +202,16 @@ impl<'a> LayoutContext<'a> {
             build_local_transform2d(placement.local_x, placement.local_y, width, height, node);
         let world_ts = compose_transform2d(placement.parent_world_ts, local_ts);
 
-        let (orig_w, orig_h) = self.parent_frame_orig_size(occ_id, node);
+        let (orig_w, orig_h) =
+            unresized_size(self.doc, self.resolved, occ_id, node, (width, height));
         let parent_frame = ParentFrame {
             world_ts,
             orig_w,
             orig_h,
             new_w: width,
             new_h: height,
+            scales_children: node.kind == NodeKind::BooleanOperation
+                || (placement.in_boolean && node.kind == NodeKind::Group),
             depth: placement.depth + 1,
         };
         let child_render_bounds = self.layout_constrained_children(children, parent_frame)?;
@@ -278,8 +284,8 @@ impl<'a> LayoutContext<'a> {
         parent: ParentFrame,
     ) -> DesignResult<Vec<(f32, f32, f32, f32)>> {
         let mut child_render_bounds = Vec::with_capacity(children.len());
-        let resized_h = parent.orig_w > 0.0 && (parent.new_w - parent.orig_w).abs() > 1e-4;
-        let resized_v = parent.orig_h > 0.0 && (parent.new_h - parent.orig_h).abs() > 1e-4;
+        let resized_h = is_resized(parent.orig_w, parent.new_w);
+        let resized_v = is_resized(parent.orig_h, parent.new_h);
 
         for (child_occ, child_src) in children {
             let Some(child_resolved) =
@@ -291,7 +297,13 @@ impl<'a> LayoutContext<'a> {
             if !child_node.visible {
                 continue;
             }
-            let eff_constraints = self.effective_constraints(&child_resolved, parent.depth)?;
+            let mut eff_constraints = self.effective_constraints(&child_resolved, parent.depth)?;
+            if parent.scales_children && resized_h {
+                eff_constraints.horizontal = ConstraintAxis::Scale;
+            }
+            if parent.scales_children && resized_v {
+                eff_constraints.vertical = ConstraintAxis::Scale;
+            }
             let (mut cx, mut cy, cw, ch) = apply_constraints(
                 sanitize_coord(child_node.transform.m02),
                 sanitize_coord(child_node.transform.m12),
@@ -372,6 +384,7 @@ impl<'a> LayoutContext<'a> {
                     forced_w,
                     forced_h,
                     ignore_min_max: false,
+                    in_boolean: parent.scales_children,
                     depth: parent.depth,
                 },
             )?;
@@ -380,6 +393,11 @@ impl<'a> LayoutContext<'a> {
 
         Ok(child_render_bounds)
     }
+}
+
+/// Whether layout changed a side of a frame, so that its children follow their constraints.
+pub(crate) fn is_resized(unresized: f32, laid_out: f32) -> bool {
+    unresized > 0.0 && (laid_out - unresized).abs() > RESIZE_EPSILON
 }
 
 pub(super) fn sanitize_non_neg(v: f32) -> f32 {

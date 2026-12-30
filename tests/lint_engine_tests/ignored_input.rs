@@ -16,7 +16,8 @@ const GRADIENT: (&str, &str) = (
 );
 const PROP: (&str, &str) = ("OverridePropertyMissing", "override-property-missing");
 const GLASS: (&str, &str) = ("GlassNotDrawn", "glass-not-drawn");
-const ALL: [(&str, &str); 7] = [PROP, TARGET, HIDDEN, FIELD, TOKEN, GRADIENT, GLASS];
+const BOOLEAN: (&str, &str) = ("BooleanNotScaled", "boolean-not-scaled");
+const ALL: [(&str, &str); 8] = [PROP, TARGET, HIDDEN, FIELD, TOKEN, GRADIENT, GLASS, BOOLEAN];
 
 const TOKENS: &str = r#"tokens "T" modes=[light, dark] {
     float half = 0.5
@@ -600,4 +601,81 @@ fn imported_files_get_no_errors() {
             "{name}: {issues:#?}"
         );
     }
+}
+
+/// A 40x40 component with `content`, shown at `size`.
+fn resized(content: &str, size: &str) -> String {
+    let component = format!("component \"I\" id=\"i\" x=300 w=40 h=40 {{ {content} }}");
+    let instance = format!("instance \"x\" id=\"s.x\" component=\"i\" {size}");
+    design(&component, &instance)
+}
+
+#[test]
+fn a_boolean_that_stays_small_in_a_resized_instance_is_reported() {
+    let ring = |attrs: &str, leaf: &str| {
+        format!(
+            "boolean \"Ring\" id=\"ring\" op=subtract fill=#000000 {attrs} {{ ellipse \"o\" id=\"o\" w=16 h=16 {leaf} }}"
+        )
+    };
+    let full = ring("w=40 h=40", "");
+    assert_eq!(
+        only(&resized(&full, "w=80 h=80"), BOOLEAN, "ring"),
+        "boolean `Ring` keeps its size while `x` is resized, so its shapes do not scale; add `constraints=[scale, scale]` to the boolean to scale it"
+    );
+    let wide = only(&resized(&full, "w=80 h=40"), BOOLEAN, "ring");
+    assert!(wide.contains("keeps its width"), "{wide}");
+    assert!(wide.contains("`constraints-h=scale`"), "{wide}");
+    let grouped = format!("group \"G\" id=\"g\" w=40 h=40 {{ {full} }}");
+    let grouped = only(&resized(&grouped, "w=80 h=80"), BOOLEAN, "ring");
+    assert!(
+        grouped.contains("every other layer of its group"),
+        "{grouped}"
+    );
+
+    let small = "x=10 y=10 w=16 h=16";
+    for stated in ["constraints=[stretch, stretch]", "constraints-h=stretch"] {
+        let source = resized(&ring(small, stated), "w=80 h=80");
+        let found = only(&source, BOOLEAN, "ring");
+        assert!(
+            found.contains("the constraints of `o` inside it"),
+            "{found}"
+        );
+    }
+
+    let quiet = [
+        resized(&ring(small, ""), "w=80 h=80"),
+        resized(&full, "w=40 h=40"),
+        resized(
+            &ring("w=40 h=40 constraints=[scale, scale]", ""),
+            "w=80 h=80",
+        ),
+        resized(
+            &ring("w=40 h=40 constraints=[stretch, stretch]", ""),
+            "w=80 h=80",
+        ),
+        resized(
+            &ring("w=40 h=40 constraints=[center, center]", ""),
+            "w=80 h=80",
+        ),
+        resized(&ring(small, "constraints=[scale, scale]"), "w=80 h=80"),
+        resized(&ring("w=40 h=40 visible=false", ""), "w=80 h=80"),
+    ];
+    for source in quiet {
+        assert_eq!(reported(&source), [], "{source}");
+    }
+}
+
+#[test]
+fn a_text_that_cannot_scale_in_a_resized_boolean_is_reported() {
+    let source = |attrs: &str| {
+        let content = format!(
+            "boolean \"Cut\" id=\"cut\" op=subtract w=40 h=40 fill=#000000 {attrs} {{ rect \"r\" id=\"r\" w=40 h=40\n text \"Hi\" id=\"t\" size=14 }}"
+        );
+        resized(&content, "w=80 h=80")
+    };
+    let found = only(&source("constraints=[scale, scale]"), BOOLEAN, "cut");
+    assert!(
+        found.contains("its text `t` keeps its font size"),
+        "{found}"
+    );
 }

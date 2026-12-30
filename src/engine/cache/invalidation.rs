@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::ir::{
-    AkDesignDocument, ConstraintAxis, NodeId, NodeKind, OverrideValue, PreservedFigData,
-    SizingMode, ThemeOverlay, ViewportSpec, WireGuid,
+    AkDesignDocument, ConstraintAxis, Constraints, NodeId, NodeKind, NodeRecord, OverrideValue,
+    PreservedFigData, SizingMode, ThemeOverlay, ViewportSpec, WireGuid,
 };
 use crate::kiwi::schema_table::{
     KiwiSchema, KiwiValue, decode_binary_schema_with_limits, try_default_fig_schema,
@@ -19,6 +19,27 @@ use super::{
     is_auto_layout, is_non_default_mode, match_token_in_doc, node_references_invalidated_resource,
     propagate_variable_aliases, reference_name, style_references_invalidated_token,
 };
+
+/// Whether `node` is a boolean that layout can resize, or a boolean or group inside one: its children scale with it.
+fn scales_children(doc: &AkDesignDocument, node: &NodeRecord) -> bool {
+    let parent_of = |node: &NodeRecord| doc.nodes.get(node.parent.as_ref()?);
+    let is_part =
+        |node: &&NodeRecord| matches!(node.kind, NodeKind::BooleanOperation | NodeKind::Group);
+    let mut in_boolean = false;
+    let mut layers = std::iter::successors(Some(node), |node| parent_of(node))
+        .take(doc.nodes.len())
+        .take_while(is_part);
+    // A group counts only below a boolean, so the search goes on from it.
+    layers.any(|layer| {
+        in_boolean |= layer.kind == NodeKind::BooleanOperation;
+        in_boolean
+            && (layer.layout_sizing_h == SizingMode::Fill
+                || layer.layout_sizing_v == SizingMode::Fill
+                || layer.layout_grow > 0.0
+                || layer.constraints != Constraints::default()
+                || parent_of(layer).is_some_and(is_auto_layout))
+    })
+}
 
 pub fn compute_invalidation_closure(
     doc: &AkDesignDocument,
@@ -285,9 +306,11 @@ pub fn compute_invalidation_closure(
                 enqueue_node(cid, doc, &mut invalidated_nodes, &mut queue);
             }
         } else {
+            let is_scaled = scales_children(doc, node);
             for cid in &node.children {
                 if let Some(child) = doc.nodes.get(cid)
-                    && (child.layout_sizing_h == SizingMode::Fill
+                    && (is_scaled
+                        || child.layout_sizing_h == SizingMode::Fill
                         || child.layout_sizing_v == SizingMode::Fill
                         || child.constraints.horizontal != ConstraintAxis::Min
                         || child.constraints.vertical != ConstraintAxis::Min)

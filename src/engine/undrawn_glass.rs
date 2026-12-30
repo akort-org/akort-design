@@ -170,7 +170,7 @@ fn may_state_glass(doc: &AkDesignDocument, node: &NodeRecord) -> bool {
 }
 
 /// Whether the layer and everything around it are visible, with their bindings applied.
-fn is_shown(doc: &AkDesignDocument, view: &ResolvedView, occ_id: &OccurrenceId) -> bool {
+pub(super) fn is_shown(doc: &AkDesignDocument, view: &ResolvedView, occ_id: &OccurrenceId) -> bool {
     let layers = std::iter::successors(view.instances.get_key_value(occ_id), |(_, layer)| {
         view.instances.get_key_value(layer.parent.as_ref()?)
     });

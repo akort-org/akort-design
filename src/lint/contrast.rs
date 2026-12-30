@@ -392,6 +392,26 @@ fn collect_ancestors_and_backdrop<'a>(
     (ancestors, page_backdrop(doc, resolved, root_source))
 }
 
+/// `node` as the renderers draw it, with the tokens and shared styles of its occurrence applied.
+fn drawn_node<'a>(
+    occ_id: &OccurrenceId,
+    node: &'a NodeRecord,
+    resolved: &ResolvedView,
+) -> Cow<'a, NodeRecord> {
+    let inst = resolved.instances.get(occ_id);
+    materialize_node_bindings(node, occ_id, inst.map(|own| &own.source_node_id), resolved)
+}
+
+/// The opacity that a layer is drawn with, zero for a hidden one.
+fn drawn_opacity(occ_id: &OccurrenceId, node: &NodeRecord, resolved: &ResolvedView) -> f32 {
+    let drawn = drawn_node(occ_id, node, resolved);
+    if drawn.visible {
+        drawn.opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 pub fn has_visible_ancestor_chain(
     occ_id: &OccurrenceId,
     doc: &AkDesignDocument,
@@ -400,7 +420,7 @@ pub fn has_visible_ancestor_chain(
     let (ancestors, _) = collect_ancestors_and_backdrop(occ_id, doc, resolved);
     ancestors
         .iter()
-        .all(|(_, anc_node)| anc_node.visible && anc_node.opacity > 0.0)
+        .all(|(occ, node)| drawn_opacity(occ, node, resolved) > 0.0)
 }
 
 /// Text of a component definition that paints nothing behind it: only an instance knows its backdrop.
@@ -474,11 +494,7 @@ pub fn resolve_effective_text_pair(
 
     // Composite innermost-to-outermost to match isolated group opacity rendering.
     for (anc_occ, anc_node) in &ancestors {
-        let op = if anc_node.visible {
-            anc_node.opacity.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let op = drawn_opacity(anc_occ, anc_node, resolved);
         if let Some(fill) = resolve_node_fill_stack(anc_occ, anc_node, resolved) {
             fg_layer = composite_over(fg_layer, fill);
             bg_layer = composite_over(bg_layer, fill);
@@ -504,11 +520,7 @@ pub fn resolve_effective_background(
     let mut bg_layer = ColorRgba::new(0.0, 0.0, 0.0, 0.0);
 
     for (anc_occ, anc_node) in &ancestors {
-        let op = if anc_node.visible {
-            anc_node.opacity.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let op = drawn_opacity(anc_occ, anc_node, resolved);
         if let Some(fill) = resolve_node_fill_stack(anc_occ, anc_node, resolved) {
             bg_layer = composite_over(bg_layer, fill);
         }
@@ -526,12 +538,8 @@ struct PaintedText<'a> {
 
 impl<'a> PaintedText<'a> {
     fn new(occ_id: &OccurrenceId, node: &'a NodeRecord, resolved: &'a ResolvedView) -> Self {
-        let source_id = resolved
-            .instances
-            .get(occ_id)
-            .map(|inst| &inst.source_node_id);
         Self {
-            node: materialize_node_bindings(node, occ_id, source_id, resolved),
+            node: drawn_node(occ_id, node, resolved),
             resolved,
         }
     }

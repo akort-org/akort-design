@@ -12,6 +12,7 @@ mod reuse;
 mod rules_contrast;
 mod rules_contrast_bound_size;
 mod rules_contrast_components;
+mod rules_contrast_drawn;
 mod rules_contrast_layers;
 mod scoped_lint;
 #[path = "../fixtures/shadow_document.rs"]

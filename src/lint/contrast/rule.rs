@@ -7,7 +7,7 @@ use crate::ir::{
     AkDesignDocument, ColorRgba, ExpandedInstance, LintIssue, LintSeverity, NodeKind, OccurrenceId,
     ProjectSourceIndex, ResolvedView, TextData, TextStyle,
 };
-use crate::layout::{materialize_node_bindings, resolve_occurrence};
+use crate::layout::resolve_occurrence;
 use crate::lint::LintScope;
 use crate::lint::rules::{RULE_WCAG_CONTRAST, has_uncovered_text, make_issue, run_covers_text};
 use crate::raster::display_list::record_text::ink_bounds::text_ink_bounds;
@@ -19,7 +19,7 @@ use super::look::{SLIVER, ink_item};
 use super::scene::{Scene, composited, masked};
 use super::shape::{Edges, Shape, intersect, is_upright, world_edges};
 use super::{
-    OPAQUE_WHITE, collect_ancestors_and_backdrop, contrast_ratio, has_unknown_backdrop,
+    OPAQUE_WHITE, collect_ancestors_and_backdrop, contrast_ratio, drawn_node, has_unknown_backdrop,
     has_visible_ancestor_chain, is_large_text, required_contrast_ratio, resolve_run_foreground,
     resolve_text_foreground, unknown_text_paint,
 };
@@ -179,9 +179,8 @@ pub(crate) fn contrast_issues(
     let rule = ContrastRule::new(doc, resolved);
     let mut issues = Vec::new();
     for (occ_id, inst) in &resolved.instances {
-        let node = &inst.effective_node;
         let is_covered = || scope.is_none_or(|s| s.covers(occ_id, inst.source_node_id.as_str()));
-        if node.kind == NodeKind::Text && node.visible && is_covered() {
+        if is_covered() {
             rule.check(occ_id, inst, source_index, &mut issues);
         }
     }
@@ -202,6 +201,7 @@ impl<'a> ContrastRule<'a> {
             .get_or_init(|| Scene::new(self.doc, self.resolved))
     }
 
+    /// Judges `inst` if it is a text that is drawn, whatever is stored beside its tokens.
     pub(crate) fn check(
         &self,
         occ_id: &OccurrenceId,
@@ -210,8 +210,13 @@ impl<'a> ContrastRule<'a> {
         issues: &mut Vec<LintIssue>,
     ) {
         let node = &inst.effective_node;
-        let Some(text) = &node.text else { return };
-        if node.opacity <= 0.0
+        if node.kind != NodeKind::Text {
+            return;
+        }
+        let drawn = drawn_node(occ_id, node, self.resolved);
+        let Some(text) = &drawn.text else { return };
+        if !drawn.visible
+            || drawn.opacity <= 0.0
             || text.content.trim().is_empty()
             || !has_visible_ancestor_chain(occ_id, self.doc, self.resolved)
         {
@@ -327,15 +332,11 @@ impl<'a> ContrastRule<'a> {
         )
     }
 
-    /// The colours of a text: that of the node where a letter shows it, and that of each run.
+    /// The colours of the drawn `text`: that of the node where a letter shows it, and that of each run.
     fn parts(&self, occ_id: &OccurrenceId, inst: &ExpandedInstance, text: &TextData) -> Vec<Part> {
         let node = &inst.effective_node;
-        // As layout draws it: a token or a shared style may set the size and the weight.
-        let source = Some(&inst.source_node_id);
-        let drawn = materialize_node_bindings(node, occ_id, source, self.resolved);
-        let drawn = drawn.text.as_ref().unwrap_or(text);
         let part = |label: Option<(usize, usize, usize)>, color, style: &TextStyle| {
-            let default = &drawn.default_style;
+            let default = &text.default_style;
             let is_sized = label.is_none() || style.font_size > 0.0;
             let has_weight = label.is_none() || style.font.weight > 0;
             Part {
@@ -348,14 +349,13 @@ impl<'a> ContrastRule<'a> {
         let own = has_uncovered_text(&text.content, &text.runs, true)
             .then(|| resolve_text_foreground(occ_id, node, self.resolved))
             .flatten()
-            .map(|color| part(None, color, &drawn.default_style));
+            .map(|color| part(None, color, &text.default_style));
         let runs = text.runs.iter().enumerate();
         let runs = runs
             .filter(|(_, run)| run_covers_text(&text.content, run, true))
             .filter_map(|(at, run)| {
                 let color = resolve_run_foreground(occ_id, node, at, run, self.resolved)?;
-                let style = drawn.runs.get(at).map_or(&run.style, |own| &own.style);
-                Some(part(Some((at, run.start, run.end)), color, style))
+                Some(part(Some((at, run.start, run.end)), color, &run.style))
             });
         own.into_iter().chain(runs).collect()
     }

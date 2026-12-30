@@ -95,6 +95,11 @@ pub(crate) fn run_rules(
             ));
         }
 
+        // A token may show what is stored hidden, so this rule looks at the drawn values itself.
+        if config.is_rule_enabled(RULE_WCAG_CONTRAST) {
+            contrast_rule.check(occ_id, inst, source_index, &mut issues);
+        }
+
         if !node.visible {
             continue;
         }
@@ -396,10 +401,6 @@ pub(crate) fn run_rules(
                     ),
                     Some(format!("Bind `style_refs.text` to `{style_key}`")),
                 ));
-            }
-
-            if config.is_rule_enabled(RULE_WCAG_CONTRAST) {
-                contrast_rule.check(occ_id, inst, source_index, &mut issues);
             }
         }
     }

@@ -17,9 +17,18 @@ impl Fence {
     }
 
     pub(crate) fn file(&self) -> Option<&str> {
+        self.attribute("file=")
+    }
+
+    /// The rule whose error a design shows on purpose, as in `akd expect-error=wcag-contrast`.
+    pub(crate) fn expected_error(&self) -> Option<&str> {
+        self.attribute("expect-error=")
+    }
+
+    fn attribute(&self, prefix: &str) -> Option<&str> {
         self.info
             .split_whitespace()
-            .find_map(|word| word.strip_prefix("file="))
+            .find_map(|word| word.strip_prefix(prefix))
     }
 }
 

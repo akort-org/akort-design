@@ -15,6 +15,8 @@ struct Project {
     /// Place in the documentation.
     at: String,
     files: BTreeMap<String, String>,
+    /// The rule whose error the design has to show.
+    expected_error: Option<String>,
 }
 
 /// Each block alone, and the blocks with `file=` of one section together.
@@ -32,12 +34,18 @@ fn projects(doc: &str, text: &str) -> Vec<Project> {
             ("akd", None) => alone.push(Project {
                 at: format!("{doc}:{line}"),
                 files: BTreeMap::from([("design.akd".to_owned(), body.clone())]),
+                expected_error: fence.expected_error().map(str::to_owned),
             }),
             ("akd" | "toml", Some(file)) => {
                 let project = sections.entry(section.clone()).or_insert_with(|| Project {
                     at: format!("{doc}:{line} \"{section}\""),
                     files: BTreeMap::new(),
+                    expected_error: None,
                 });
+                assert!(
+                    fence.expected_error().is_none(),
+                    "{doc}:{line}: `expect-error=` is only read on a block without `file=`"
+                );
                 let old = project.files.insert(file.to_owned(), body.clone());
                 assert!(old.is_none(), "{doc}:{line}: `{file}` twice in `{section}`");
             }
@@ -89,8 +97,16 @@ impl Project {
                 Ok(report) => {
                     let issues = report.validation.issues.iter().chain(&report.lint.issues);
                     let errors = issues.filter(|issue| issue.severity == LintSeverity::Error);
-                    let before = errors.map(|issue| add(issue.message.clone())).count();
-                    if before == 0 && !report.passed {
+                    let expected = self.expected_error.as_deref();
+                    let (shown, other): (Vec<_>, Vec<_>) =
+                        errors.partition(|issue| Some(issue.rule.as_str()) == expected);
+                    for issue in &other {
+                        add(issue.message.clone());
+                    }
+                    if let Some(rule) = expected.filter(|_| shown.is_empty()) {
+                        add(format!("expected an error of `{rule}`, but there is none"));
+                    }
+                    if shown.is_empty() && other.is_empty() && !report.passed {
                         add("the check did not pass".to_owned());
                     }
                 }
@@ -136,6 +152,25 @@ fn a_broken_design_is_reported_and_a_fragment_is_not() {
         problems[0].starts_with("x.md:2 design.akd: "),
         "{problems:?}"
     );
+}
+
+#[test]
+fn an_expected_error_has_to_occur_and_excuses_no_other() {
+    let design = |color: &str| {
+        format!(
+            "design \"X\" version=1 {{\n  artboard \"A\" id=\"a\" w=100 h=40 fill=#ffffff {{\n    \
+             text \"Hello\" id=\"a.t\" x=8 y=8 w=84 h=24 size=16 color={color}\n  }}\n}}\n"
+        )
+    };
+    let problems = |rule: &str, color: &str| {
+        let text = format!("```akd expect-error={rule}\n{}```\n", design(color));
+        projects("x.md", &text)[0].problems()
+    };
+    assert_eq!(problems("wcag-contrast", "#eeeeee"), Vec::<String>::new());
+    let missing = problems("wcag-contrast", "#000000");
+    assert!(missing[0].contains("expected an error"), "{missing:?}");
+    let other = problems("no-zero-size", "#eeeeee");
+    assert!(other[0].contains("contrast ratio"), "{other:?}");
 }
 
 #[test]

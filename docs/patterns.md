@@ -381,7 +381,7 @@ design "Night charge" version=1 {
 
 Save this as `bug.akd`. The blue button looks washed out, even though its fill is correct.
 
-```akd
+```akd expect-error=wcag-contrast
 design "Checkout" version=1 {
   artboard "Checkout" id="checkout" w=360 h=200 fill=#ffffff {
     text "Total $48.00" id="total" x=24 y=24 w=312 h=32
@@ -426,7 +426,7 @@ akort-design inspect-at bug.akd --x 60 --y 144 --depth all --json
 akort-design inspect-at bug.akd --x 60 --y 144 --depth all -o hits
 ```
 
-- `lint` also catches this problem: it reports that `Fade` and `Pay button` overlap.
+- `lint` also catches this problem: it reports that `Pay now` is hard to read (`wcag-contrast`), and that `Fade` and `Pay button` overlap.
 - `--json` returns every value in a form that scripts and agents can parse.
 - `-o hits` saves an image of the area around the point, plus one image per hit.
 - Without `--depth all`, only the topmost hit is listed.

@@ -815,7 +815,7 @@ fn compile_message(
     emit_doc_node(&wctx, doc_guid, &mut pending, &mut emitted_guids)?;
     let keep_page_pos = preserved.zip(wire_reader.as_ref()).is_some_and(|(p, r)| {
         let s = &p.wire_store;
-        pages_raw_positions_valid(schema, r, s, &effective_pages, doc_guid, &page_to_g)
+        pages_raw_positions_valid(schema, r, s, effective_pages, doc_guid, &page_to_g)
     });
     let export_ctx = NodeExportCtx {
         doc,

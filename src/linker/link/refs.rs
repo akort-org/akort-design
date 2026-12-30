@@ -4,7 +4,8 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BindingField, BindingKeyTarget, Effect, LayoutGuide, ModuleKind, NodeId, NodeKind, NodeRecord,
     OverrideValue, Paint, PaintKind, TextStyle, TokenAlpha, VariableCollection, VariableType,
-    authored_ref, binding_key, is_file_reference, join_ref, split_ref, was_imported,
+    authored_ref, binding_key, is_file_reference, join_ref, local_id, split_ref, split_scoped_id,
+    was_imported,
 };
 use crate::linker::graph::ProjectGraph;
 use crate::variables::resolve::bound_paint_slot;
@@ -392,6 +393,11 @@ pub(super) fn resolve_component_target(
     graph: &ProjectGraph,
     alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> DesignResult<(String, NodeId)> {
+    if let Some((_, target_path)) = split_scoped_id(raw_ref) {
+        let comp_id = find_component_in_module(&target_path, raw_ref, graph, raw_ref, module_path)?;
+        return Ok((target_path, comp_id));
+    }
+
     if let Some((alias, target)) = raw_ref.split_once("::") {
         let target_path = alias_tables
             .get(module_path)
@@ -448,6 +454,16 @@ pub(super) fn try_find_component_in_module(
     let nodes = &module.parsed.document.nodes;
 
     if let Some(node) = nodes.get(&NodeId::new(target)) {
+        if !matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet) {
+            return Err(DesignError::Link(format!(
+                "component target `{target}` in `{target_path}` is {:?}, expected Component or ComponentSet",
+                node.kind
+            )));
+        }
+        return Ok(Some(node.id.clone()));
+    }
+
+    if let Some(node) = nodes.values().find(|n| local_id(&n.id) == target) {
         if !matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet) {
             return Err(DesignError::Link(format!(
                 "component target `{target}` in `{target_path}` is {:?}, expected Component or ComponentSet",

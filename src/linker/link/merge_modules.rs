@@ -5,6 +5,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     ModuleKind, NodeId, NodeKind, NodeRecord, PageMeta, SharedStyle, SourceSpan,
     VariableCollection, VariableType, VariableValue, authored_ref, join_ref, split_ref,
+    split_scoped_id,
 };
 use crate::linker::graph::{LoadedModule, ProjectGraph, is_synthetic_default_page};
 use crate::linker::manifest::MANIFEST_FILE;
@@ -446,10 +447,15 @@ fn reorder_page_root_children(
                     .get(id.as_str())
                     .copied()
                     .or_else(|| {
-                        nodes
-                            .get(&id)
-                            .and_then(|n| n.source_id.as_ref())
-                            .and_then(|sid| rank.get(sid.as_str()).copied())
+                        split_scoped_id(id.as_str())
+                            .is_none()
+                            .then(|| {
+                                nodes
+                                    .get(&id)
+                                    .and_then(|n| n.source_id.as_ref())
+                                    .and_then(|sid| rank.get(sid.as_str()).copied())
+                            })
+                            .flatten()
                     })
                     .unwrap_or(usize::MAX);
                 (r, orig_idx, id)
@@ -513,6 +519,12 @@ fn collect_page_instanced_component_modules(
             continue;
         };
         let raw = comp_id.as_str();
+        if let Some((_, target_path)) = split_scoped_id(raw) {
+            if used_component_paths.contains(&target_path.as_str()) {
+                instanced_targets.insert(target_path);
+            }
+            continue;
+        }
         if let Some((prefix, _)) = raw.split_once("::")
             && let Some(target_path) = mod_aliases.and_then(|m| m.get(prefix))
         {

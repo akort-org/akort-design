@@ -18,6 +18,7 @@ use crate::kiwi::convert::settle_older_texts;
 use crate::layout::check_stated_matrix;
 use crate::limits::DesignLimits;
 use crate::linker::graph::{LoadedModule, ProjectGraph};
+use crate::linker::scope::scope_loaded_modules;
 use crate::raster::vector_outline::round_authored_vector;
 
 pub(crate) use refs::strip_collection_prefix;
@@ -208,8 +209,47 @@ pub fn link_project_with_limits(
 ) -> DesignResult<LinkedProject> {
     let _span = crate::perf::span(crate::perf::Stage::LinkGraph);
     let limits = limits.clamped_to_hard_ceilings();
+    let scoped = scope_loaded_modules(
+        &graph.modules,
+        &graph.manifest.manifest,
+        graph.preservation.as_deref(),
+    )?;
+    let scoped_graph = scoped.map(|mut scoped| {
+        let mut scoped_modules = BTreeMap::new();
+        for (rel_path, orig) in &graph.modules {
+            let parsed = scoped
+                .modules
+                .remove(rel_path)
+                .unwrap_or_else(|| orig.parsed.clone());
+            scoped_modules.insert(
+                rel_path.clone(),
+                LoadedModule {
+                    rel_path: orig.rel_path.clone(),
+                    kind: orig.kind,
+                    sha256: orig.sha256.clone(),
+                    byte_len: orig.byte_len,
+                    parsed,
+                },
+            );
+        }
+        let mut scoped_manifest = graph.manifest.clone();
+        scoped_manifest.manifest = scoped.manifest;
+        ProjectGraph {
+            manifest: scoped_manifest,
+            entrypoint: graph.entrypoint.clone(),
+            modules: scoped_modules,
+            topo_order: graph.topo_order.clone(),
+            preservation: graph.preservation.clone(),
+            sidecar_digests: BTreeMap::new(),
+            asset_digests: BTreeMap::new(),
+            total_files: graph.total_files,
+            total_bytes: graph.total_bytes,
+        }
+    });
+    let link_graph = scoped_graph.as_ref().unwrap_or(&graph);
+
     let mut alias_tables: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    for (rel_path, module) in &graph.modules {
+    for (rel_path, module) in &link_graph.modules {
         let mut map = BTreeMap::new();
         for use_decl in &module.parsed.uses {
             map.insert(use_decl.alias.clone(), use_decl.module_path.clone());
@@ -220,31 +260,31 @@ pub fn link_project_with_limits(
     let mut merged_collections: BTreeMap<String, VariableCollection> = BTreeMap::new();
     let mut merged_styles: BTreeMap<String, SharedStyle> = BTreeMap::new();
 
-    for rel_path in &graph.topo_order {
-        let Some(module) = graph.modules.get(rel_path) else {
+    for rel_path in &link_graph.topo_order {
+        let Some(module) = link_graph.modules.get(rel_path) else {
             continue;
         };
         merge_modules::merge_module_collections(
             rel_path,
             &module.parsed.document.collections,
-            &graph,
+            link_graph,
             &alias_tables,
             &mut merged_collections,
         )?;
         merge_modules::merge_module_styles(
             rel_path,
             &module.parsed.document.styles,
-            &graph,
+            link_graph,
             &alias_tables,
             &mut merged_styles,
         )?;
     }
 
-    let primary_modules = merge_modules::collect_primary_modules(&graph);
+    let primary_modules = merge_modules::collect_primary_modules(link_graph);
 
     let (mut nodes, mut node_to_file, component_files, packed_modules) = {
         let mut state = LinkerState {
-            graph: &graph,
+            graph: link_graph,
             alias_tables: &alias_tables,
             nodes: BTreeMap::new(),
             node_owners: BTreeMap::new(),
@@ -347,26 +387,29 @@ pub fn link_project_with_limits(
     };
 
     let mut pages = merge_modules::assemble_pages(
-        &graph,
+        link_graph,
         &alias_tables,
         &primary_modules,
         &packed_modules,
         &nodes,
         &mut node_to_file,
     )?;
-    let child_order = &graph.manifest.manifest.child_order;
+    let child_order = &link_graph.manifest.manifest.child_order;
     places::place_nested_components(child_order, &mut nodes, &mut pages);
 
-    for rel_path in &graph.topo_order {
+    for rel_path in &link_graph.topo_order {
         if !packed_modules.contains(rel_path) && !primary_modules.contains(rel_path) {
             continue;
         }
-        if let Some(module) = graph.modules.get(rel_path) {
+        if let Some(module) = link_graph.modules.get(rel_path) {
             for (k, v) in &module.parsed.document.code_connect {
                 code_connect.insert(k.clone(), v.clone());
             }
         }
     }
+
+    let levels = older_nodes(&link_graph.modules, graph.preservation.as_ref());
+    drop(scoped_graph);
 
     let mut all_files: BTreeSet<String> = BTreeSet::new();
     if let Some(manifest_path) = &graph.manifest.manifest_path {
@@ -410,7 +453,6 @@ pub fn link_project_with_limits(
         preserved: graph.preservation.take(),
         provenance: Some(provenance),
     };
-    let levels = older_nodes(&graph.modules, document.preserved.as_ref());
     let module_levels = document.preserved.as_ref();
     let module_levels = module_levels.and_then(|own| own.module_text_levels().cloned());
     settle_older_texts(&mut document, &levels, &limits)?;

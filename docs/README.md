@@ -199,8 +199,8 @@ Component names are PascalCase. To use a variant from a `component-set`, pass th
 ### Commands
 
 ```sh
-akort-design check a.akd                   # errors and lint summary
-akort-design lint a.akd                    # every lint finding
+akort-design check a.akd                   # errors and lint findings
+akort-design lint a.akd --all              # every lint finding, style hints included
 akort-design render a.akd --node card -s 2 -o card.png
 akort-design render a.akd --mode Theme=dark -o dark.png
 akort-design inspect-at a.akd --x 40 --y 80 --depth all

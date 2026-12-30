@@ -13,14 +13,14 @@ use crate::ir::{
 use crate::linker::LinkedProject;
 use crate::lint::rules::{
     LintConfig, RULE_CONSISTENT_RADIUS, RULE_CONSISTENT_SPACING, RULE_CONSISTENT_TYPOGRAPHY,
-    RULE_NO_DETACHED_OPACITY, RULE_NO_HARDCODED_COLORS, RULE_PIXEL_PERFECT, collect_color_tokens,
-    collect_radius_tokens, collect_spacing_tokens, find_matching_color_token,
-    find_matching_text_style, has_binding, has_text_color_binding,
+    RULE_NO_DETACHED_OPACITY, RULE_NO_HARDCODED_COLORS, RULE_PIXEL_PERFECT, StyleChecker,
+    collect_color_tokens, find_matching_color_token, find_matching_text_style, has_binding,
+    has_text_color_binding,
 };
 
 pub use apply::{apply_fix_plan, apply_fix_plan_to_modules};
 
-use apply::{plan_pixel_fixes, plan_radius_fixes, plan_spacing_fixes};
+use apply::push_style_fix;
 
 pub(super) fn push_float_op_if_changed(
     ops: &mut Vec<LintFixOp>,
@@ -410,8 +410,6 @@ fn generate_fix_plan_inner(
     module_scope: Option<ModuleScope<'_>>,
 ) -> LintFixPlan {
     let color_tokens = collect_color_tokens(resolved);
-    let radius_tokens = collect_radius_tokens(doc, resolved);
-    let spacing_tokens = collect_spacing_tokens(doc, resolved);
     let text_styles: Vec<(&str, &SharedStyle, &TextStyle)> = doc
         .styles
         .iter()
@@ -425,6 +423,7 @@ fn generate_fix_plan_inner(
         .collect();
 
     let mut ops = Vec::new();
+    let mut style_findings = None;
     let mut visited_rule_node: BTreeSet<(String, String)> = BTreeSet::new();
 
     for issue in issues {
@@ -451,30 +450,16 @@ fn generate_fix_plan_inner(
                     &mut ops,
                 );
             }
-            RULE_PIXEL_PERFECT => {
-                plan_pixel_fixes(doc, &node_id, node, &mut ops);
-            }
-            RULE_CONSISTENT_RADIUS => {
-                plan_radius_fixes(
-                    doc,
-                    &node_id,
-                    node,
-                    &radius_tokens,
-                    config,
-                    module_scope,
-                    &mut ops,
-                );
-            }
-            RULE_CONSISTENT_SPACING => {
-                plan_spacing_fixes(
-                    doc,
-                    &node_id,
-                    node,
-                    &spacing_tokens,
-                    config,
-                    module_scope,
-                    &mut ops,
-                );
+            RULE_PIXEL_PERFECT | RULE_CONSISTENT_RADIUS | RULE_CONSISTENT_SPACING => {
+                let findings = style_findings
+                    .get_or_insert_with(|| StyleChecker::new(doc, resolved, config).check_all());
+                let fixes = findings
+                    .iter()
+                    .filter(|finding| finding.rule == issue.rule && finding.node_id == node_id)
+                    .flat_map(|finding| &finding.fixes);
+                for fix in fixes {
+                    push_style_fix(doc, &node_id, fix, module_scope, &mut ops);
+                }
             }
             RULE_CONSISTENT_TYPOGRAPHY => {
                 if !node.style_refs.contains_key("text")

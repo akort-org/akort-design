@@ -32,7 +32,7 @@ use crate::args::{ParsedCmd, ThemeFlags, invalid_param, print_json};
 use crate::io_util::write_file_atomic;
 use crate::resolve_workspace_and_file;
 
-use check_summary::{lint_command, warning_summary};
+use check_summary::{findings_report, lint_command};
 use json_out::{
     BuildJsonOutput, CheckJsonOutput, ExtractJsonOutput, FmtCheckJsonOutput, FmtWriteJsonOutput,
     LintFixJsonOutput, TokensFileJsonOutput, TokensInlineJsonOutput, emit_diagnostics_of,
@@ -105,10 +105,8 @@ fn run_check(cmd: &ParsedCmd) -> DesignResult<u8> {
             "OK `{rel}`: 0 errors, {} warnings, {} info",
             r.lint.warning_count, r.lint.info_count
         );
-        if r.lint.warning_count > 0 {
-            let lint = lint_command(cmd.root.as_deref(), cmd.large_file, cmd.pos(0));
-            print!("{}", warning_summary(&r.lint.issues, &lint));
-        }
+        let lint = lint_command(cmd, None);
+        print!("{}", findings_report(&r.lint.issues, false, &lint));
     }
     Ok(0)
 }
@@ -414,12 +412,11 @@ fn run_lint(cmd: &ParsedCmd) -> DesignResult<u8> {
     if cmd.json {
         print_json(&r)?;
     } else {
-        for i in &r.issues {
-            println!("[{}] {:?}: {}", i.rule, i.severity, i.message);
-        }
+        let command = lint_command(cmd, cmd.opt("--preset"));
+        print!("{}", findings_report(&r.issues, cmd.has("--all"), &command));
         println!(
-            "Lint `{rel}`: {} error(s), {} warning(s)",
-            r.error_count, r.warning_count
+            "Lint `{rel}`: {} error(s), {} warning(s), {} info",
+            r.error_count, r.warning_count, r.info_count
         );
     }
     Ok(if r.error_count > 0 { 1 } else { 0 })

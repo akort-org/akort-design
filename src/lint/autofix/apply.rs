@@ -1,122 +1,45 @@
 use std::collections::BTreeMap;
 
-use crate::ir::binding::BindingField;
 use crate::ir::{
-    AkDesignDocument, FixReplacement, LayoutMode, LintFixOp, LintFixPlan, NodeId, NodeRecord,
-    PaintKind, ParsedModule, ProjectSourceIndex, is_valid_spacing_grid, normalize_f32,
+    AkDesignDocument, FixReplacement, LintFixOp, LintFixPlan, NodeId, NodeRecord, PaintKind,
+    ParsedModule, ProjectSourceIndex, normalize_f32,
 };
-use crate::lint::rules::{
-    FloatTokenCandidates, LintConfig, has_binding, is_fractional, is_on_grid, nearest_grid_value,
-    nearest_scale_value, parent_controls_child_position, radius_fields_for, spacing_fields_for,
-};
+use crate::lint::rules::StyleFix;
 
 use super::{ModuleScope, push_float_op_if_changed, rewrite_token_for_node};
 
-pub(super) fn plan_pixel_fixes(
+/// Plans one fix of a style finding on the node that states the value.
+pub(super) fn push_style_fix(
     doc: &AkDesignDocument,
     node_id: &NodeId,
-    node: &NodeRecord,
-    ops: &mut Vec<LintFixOp>,
-) {
-    // Only snap local authored coordinates (never write world LayoutBox.x/y into local transform),
-    // and omit positional fixes when the parent's auto-layout places the child.
-    let parent = node.parent.as_ref().and_then(|pid| doc.nodes.get(pid));
-    if !parent_controls_child_position(node, parent) {
-        if is_fractional(node.transform.m02) {
-            push_float_op_if_changed(
-                ops,
-                node_id,
-                "transform.m02",
-                node.transform.m02,
-                node.transform.m02.round(),
-            );
-        }
-        if is_fractional(node.transform.m12) {
-            push_float_op_if_changed(
-                ops,
-                node_id,
-                "transform.m12",
-                node.transform.m12,
-                node.transform.m12.round(),
-            );
-        }
-    }
-
-    // A bound size comes from its token, so snapping the literal would change nothing.
-    if is_fractional(node.width) && !has_binding(node, BindingField::Width) {
-        push_float_op_if_changed(ops, node_id, "width", node.width, node.width.round());
-    }
-
-    if is_fractional(node.height) && !has_binding(node, BindingField::Height) {
-        push_float_op_if_changed(ops, node_id, "height", node.height, node.height.round());
-    }
-}
-
-pub(super) fn plan_radius_fixes(
-    doc: &AkDesignDocument,
-    node_id: &NodeId,
-    node: &NodeRecord,
-    radius_tokens: &FloatTokenCandidates,
-    config: &LintConfig,
+    fix: &StyleFix,
     module_scope: Option<ModuleScope<'_>>,
     ops: &mut Vec<LintFixOp>,
 ) {
-    for (spec, val) in radius_fields_for(&node.corner_radii) {
-        if val <= 0.0 || has_binding(node, spec.field) {
-            continue;
-        }
-        if let Some((tok_name, tok_val)) = radius_tokens.find(val, config.radius_match_tolerance)
-            && let Some(rewritten) = rewrite_token_for_node(doc, node_id, tok_name, module_scope)
-        {
-            ops.push(LintFixOp {
-                node_id: node_id.clone(),
-                property: format!("variable_bindings.fields.{}", spec.bind_key),
-                replacement: FixReplacement::String(rewritten),
-            });
-            push_float_op_if_changed(ops, node_id, spec.field_prop, val, tok_val);
-        } else if !config
-            .radius_scale
-            .iter()
-            .any(|&s| (val - s).abs() <= config.radius_match_tolerance)
-            && let Some(nearest) = nearest_scale_value(val, &config.radius_scale)
-        {
-            push_float_op_if_changed(ops, node_id, spec.field_prop, val, nearest);
-        }
-    }
-}
-
-pub(super) fn plan_spacing_fixes(
-    doc: &AkDesignDocument,
-    node_id: &NodeId,
-    node: &NodeRecord,
-    spacing_tokens: &FloatTokenCandidates,
-    config: &LintConfig,
-    module_scope: Option<ModuleScope<'_>>,
-    ops: &mut Vec<LintFixOp>,
-) {
-    let Some(al) = &node.auto_layout else {
-        return;
-    };
-    let spacing_grid = config.effective_spacing_grid(None);
-    if al.mode == LayoutMode::None || !is_valid_spacing_grid(spacing_grid) {
-        return;
-    }
-    for (spec, val) in spacing_fields_for(al) {
-        if val <= 0.0 || has_binding(node, spec.field) || is_on_grid(val, spacing_grid, 1e-2) {
-            continue;
-        }
-        if let Some((tok_name, tok_val)) = spacing_tokens.find(val, 1e-2)
-            && let Some(rewritten) = rewrite_token_for_node(doc, node_id, tok_name, module_scope)
-        {
-            ops.push(LintFixOp {
-                node_id: node_id.clone(),
-                property: format!("variable_bindings.fields.{}", spec.bind_key),
-                replacement: FixReplacement::String(rewritten),
-            });
-            push_float_op_if_changed(ops, node_id, spec.field_prop, val, tok_val);
-        } else {
-            let snapped = nearest_grid_value(val, spacing_grid);
-            push_float_op_if_changed(ops, node_id, spec.field_prop, val, snapped);
+    match fix {
+        StyleFix::Set {
+            property,
+            current,
+            target,
+        } => push_float_op_if_changed(ops, node_id, property, *current, *target),
+        StyleFix::Bind {
+            bind_key,
+            property,
+            current,
+            token,
+            token_value,
+            otherwise,
+        } => {
+            if let Some(rewritten) = rewrite_token_for_node(doc, node_id, token, module_scope) {
+                ops.push(LintFixOp {
+                    node_id: node_id.clone(),
+                    property: format!("variable_bindings.fields.{bind_key}"),
+                    replacement: FixReplacement::String(rewritten),
+                });
+                push_float_op_if_changed(ops, node_id, property, *current, *token_value);
+            } else if let Some(target) = otherwise {
+                push_float_op_if_changed(ops, node_id, property, *current, *target);
+            }
         }
     }
 }

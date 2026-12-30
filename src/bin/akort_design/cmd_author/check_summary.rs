@@ -2,121 +2,208 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use akort_design::ir::{LintIssue, LintSeverity};
+use akort_design::lint::is_style_rule;
 
+use crate::args::ParsedCmd;
 use crate::io_util::shell_quote;
 
-const MAX_RULES: usize = 8;
+const EXAMPLES_PER_RULE: usize = 2;
 
-/// The warnings among `issues` per rule, most frequent first, and the command that lists them.
-pub(super) fn warning_summary(issues: &[LintIssue], lint_command: &str) -> String {
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    let warnings = issues
+/// Correctness findings in full, then the style hints: per rule, or one by one with `show_all`.
+pub(super) fn findings_report(issues: &[LintIssue], show_all: bool, all_command: &str) -> String {
+    // A style finding that fails the run, as with `--preset strict`, is never only counted.
+    let (hints, findings): (Vec<&LintIssue>, Vec<&LintIssue>) = issues
         .iter()
-        .filter(|issue| issue.severity == LintSeverity::Warning);
-    for issue in warnings {
-        *counts.entry(&issue.rule).or_default() += 1;
-    }
-    let mut rules: Vec<(&str, usize)> = counts.into_iter().collect();
-    // Stable, so equal counts keep the name order of the map.
-    rules.sort_by_key(|&(_, count)| std::cmp::Reverse(count));
-    let (shown, rest) = rules.split_at(rules.len().min(MAX_RULES));
-
+        .partition(|issue| is_style_rule(&issue.rule) && issue.severity != LintSeverity::Error);
     let mut out = String::new();
-    for (rule, count) in shown {
-        let _ = writeln!(out, "  {count:>5}  {rule}");
+    for issue in findings {
+        write_issue(&mut out, issue);
     }
-    if !rest.is_empty() {
-        let left: usize = rest.iter().map(|&(_, count)| count).sum();
-        let _ = writeln!(
-            out,
-            "  ... and {} more rule(s) ({left} warnings)",
-            rest.len()
-        );
+    if hints.is_empty() {
+        return out;
     }
-    // `lint` does not read `min_duplicate_nodes` and the overlap limits of the manifest.
-    let _ = writeln!(
-        out,
-        "Run `{lint_command}` for details (it uses the default duplicate and overlap limits, not those of akdesign.toml)"
-    );
+    if show_all {
+        for issue in hints {
+            write_issue(&mut out, issue);
+        }
+        return out;
+    }
+
+    let mut by_rule: BTreeMap<&str, Vec<&LintIssue>> = BTreeMap::new();
+    for issue in &hints {
+        by_rule.entry(&issue.rule).or_default().push(issue);
+    }
+    let mut rules: Vec<(&str, Vec<&LintIssue>)> = by_rule.into_iter().collect();
+    // Stable, so equal counts keep the name order of the map.
+    rules.sort_by_key(|(_, issues)| std::cmp::Reverse(issues.len()));
+    let _ = writeln!(out, "Style hints: {}", hints.len());
+    for (rule, issues) in rules {
+        let _ = writeln!(out, "  {:>5}  {rule}", issues.len());
+        for issue in issues.iter().take(EXAMPLES_PER_RULE) {
+            let _ = writeln!(out, "         {}{}", issue.message, location(issue));
+        }
+    }
+    let _ = writeln!(out, "Run `{all_command}` to list every style hint");
     out
 }
 
-pub(super) fn lint_command(root: Option<&str>, large_file: bool, file: &str) -> String {
+fn write_issue(out: &mut String, issue: &LintIssue) {
+    let _ = writeln!(
+        out,
+        "[{}] {:?}: {}{}",
+        issue.rule,
+        issue.severity,
+        issue.message,
+        location(issue)
+    );
+}
+
+fn location(issue: &LintIssue) -> String {
+    match (&issue.file, issue.line) {
+        (Some(file), Some(line)) => format!(" ({file}:{line})"),
+        (Some(file), None) => format!(" ({file})"),
+        _ => String::new(),
+    }
+}
+
+/// The `lint` command that lists every finding of `cmd`, with the same view of the file.
+pub(super) fn lint_command(cmd: &ParsedCmd, preset: Option<&str>) -> String {
     let mut command = "akort-design".to_owned();
-    if let Some(root) = root {
+    if let Some(root) = &cmd.root {
         let _ = write!(command, " --root {}", shell_quote(root));
     }
-    if large_file {
+    if cmd.large_file {
         command.push_str(" --large-file");
     }
-    let _ = write!(command, " lint {}", shell_quote(file));
+    let _ = write!(command, " lint {}", shell_quote(cmd.pos(0)));
+    let mut option = |flag: &str, value: &str| {
+        let _ = write!(command, " {flag} {}", shell_quote(value));
+    };
+    if let Some(preset) = preset {
+        option("--preset", preset);
+    }
+    for dir in cmd.list("--font-dir") {
+        option("--font-dir", &dir);
+    }
+    for mode in &cmd.theme.modes {
+        option("--mode", mode);
+    }
+    if let Some(theme) = &cmd.theme.theme {
+        option("--theme", theme);
+    }
+    for set in &cmd.theme.sets {
+        option("--set", set);
+    }
+    if let Some(viewport) = &cmd.theme.viewport {
+        option("--viewport", viewport);
+    }
+    command.push_str(" --all");
     command
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::args::{CliAction, parse_args};
 
-    fn issues(rule: &str, severity: LintSeverity, count: usize) -> Vec<LintIssue> {
-        let issue = LintIssue {
+    fn issue(rule: &str, severity: LintSeverity, message: &str) -> LintIssue {
+        LintIssue {
             rule: rule.to_owned(),
             severity,
             node_id: None,
-            file: None,
-            line: None,
-            message: String::new(),
+            file: Some("a.akd".to_owned()),
+            line: Some(3),
+            message: message.to_owned(),
             fix_hint: None,
-        };
-        vec![issue; count]
+        }
     }
 
-    /// The lines before the hint.
-    fn lines(issues: &[LintIssue]) -> Vec<String> {
-        let summary = warning_summary(issues, "akort-design lint f");
-        let mut lines: Vec<String> = summary.lines().map(|l| l.trim().to_owned()).collect();
-        let hint = lines.pop().expect("hint");
-        assert!(hint.starts_with("Run `akort-design lint f` for details"));
-        lines
+    fn report(issues: &[LintIssue], show_all: bool) -> Vec<String> {
+        let report = findings_report(issues, show_all, "LINT");
+        report.lines().map(|line| line.trim().to_owned()).collect()
     }
 
-    #[test]
-    fn counts_warnings_only_and_breaks_ties_by_name() {
-        let all = [
-            issues("b", LintSeverity::Warning, 2),
-            issues("c", LintSeverity::Warning, 3),
-            issues("a", LintSeverity::Warning, 2),
-            issues("a", LintSeverity::Info, 9),
-            issues("d", LintSeverity::Error, 9),
+    fn mixed() -> Vec<LintIssue> {
+        let warning = LintSeverity::Warning;
+        vec![
+            issue("consistent-radius", warning, "r1"),
+            issue("consistent-radius", warning, "r2"),
+            issue("consistent-radius", warning, "r3"),
+            issue("pixel-perfect", warning, "p1"),
+            issue("some-new-rule", warning, "real"),
+            issue("no-hidden-layers", LintSeverity::Info, "hidden"),
         ]
-        .concat();
-        assert_eq!(lines(&all), ["3  c", "2  a", "2  b"]);
     }
 
     #[test]
-    fn the_rules_past_the_cap_are_summed() {
-        let ranked = |rules: usize| -> Vec<LintIssue> {
-            (0..rules)
-                .flat_map(|at| issues(&format!("r{at}"), LintSeverity::Warning, 10 - at))
-                .collect()
-        };
-        let exact = lines(&ranked(MAX_RULES));
-        assert_eq!(exact.len(), MAX_RULES);
-        assert_eq!(exact[MAX_RULES - 1], "3  r7");
-        let over = lines(&ranked(MAX_RULES + 2));
-        assert_eq!(over.len(), MAX_RULES + 1);
-        assert_eq!(over[..MAX_RULES], exact);
-        assert_eq!(over[MAX_RULES], "... and 2 more rule(s) (3 warnings)");
-    }
-
-    #[test]
-    fn the_command_keeps_the_global_flags_and_quotes_paths() {
+    fn correctness_comes_first_and_style_is_summarized() {
         assert_eq!(
-            lint_command(None, false, "a.akd"),
-            "akort-design lint a.akd"
+            report(&mixed(), false),
+            [
+                "[some-new-rule] Warning: real (a.akd:3)",
+                "[no-hidden-layers] Info: hidden (a.akd:3)",
+                "Style hints: 4",
+                "3  consistent-radius",
+                "r1 (a.akd:3)",
+                "r2 (a.akd:3)",
+                "1  pixel-perfect",
+                "p1 (a.akd:3)",
+                "Run `LINT` to list every style hint",
+            ]
+        );
+    }
+
+    #[test]
+    fn all_lists_every_style_hint_after_the_rest() {
+        let lines = report(&mixed(), true);
+        assert_eq!(lines.len(), 6);
+        assert_eq!(lines[0], "[some-new-rule] Warning: real (a.akd:3)");
+        assert_eq!(lines[4], "[consistent-radius] Warning: r3 (a.akd:3)");
+    }
+
+    #[test]
+    fn a_style_error_is_printed_in_full() {
+        let error = issue("consistent-radius", LintSeverity::Error, "strict");
+        assert_eq!(
+            report(&[error], false),
+            ["[consistent-radius] Error: strict (a.akd:3)"]
+        );
+        assert!(report(&[], false).is_empty());
+    }
+
+    #[test]
+    fn the_command_keeps_the_flags_and_quotes_paths() {
+        let command = |args: &[&str], preset| {
+            let args = args.iter().map(|arg| (*arg).to_owned());
+            let Ok(CliAction::Run(cmd)) = parse_args(args) else {
+                panic!("arguments must parse");
+            };
+            lint_command(&cmd, preset)
+        };
+        assert_eq!(
+            command(&["check", "a.akd"], None),
+            "akort-design lint a.akd --all"
         );
         assert_eq!(
-            lint_command(Some("my dir"), true, "it's.akd"),
-            "akort-design --root 'my dir' --large-file lint 'it'\\''s.akd'"
+            command(
+                &["--root", "my dir", "--large-file", "check", "it's.akd"],
+                None
+            ),
+            "akort-design --root 'my dir' --large-file lint 'it'\\''s.akd' --all"
+        );
+        assert_eq!(
+            command(
+                &[
+                    "lint",
+                    "a.akd",
+                    "--mode",
+                    "theme=dark",
+                    "--viewport",
+                    "390x844"
+                ],
+                Some("recommended")
+            ),
+            "akort-design lint a.akd --preset recommended --mode 'theme=dark' --viewport 390x844 --all"
         );
     }
 }

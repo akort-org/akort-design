@@ -302,6 +302,8 @@ pub(super) fn collect_subtree_filter_keys(
         {
             keys.insert(occ_id.as_str().to_owned());
             keys.insert(inst.source_node_id.0.clone());
+            // Findings on what an instance inherits name the component that states it.
+            keys.extend(inst.component_id.iter().map(|id| id.0.clone()));
             if let Some(sid) = &inst.effective_node.source_id {
                 keys.insert(sid.as_str().to_owned());
             }

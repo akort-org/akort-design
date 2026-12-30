@@ -56,16 +56,45 @@ fn token_issue_messages(bindings: &[&str]) -> Vec<String> {
     let (mut doc, mut res) = make_doc_with_page(None);
     insert_node(&mut doc, &mut res, card(bindings), Some("page-1"), None);
     let issues = lint_view(&doc, &res, None, &token_config()).issues;
-    assert!(
-        generate_fix_plan(&doc, &res, &issues).ops.len() >= issues.len(),
-        "every unbound value must stay fixable"
+    let unbound = |keys: &[&str]| {
+        let keys = keys.iter().filter(|key| {
+            let mentions = |i: &LintIssue| {
+                let text = format!(
+                    "{} {}",
+                    i.message,
+                    i.fix_hint.as_deref().unwrap_or_default()
+                );
+                let (group, _) = key.split_once('.').expect("grouped key");
+                text.contains(&format!("`{key}`")) || text.contains(&format!("`{group}`"))
+            };
+            issues.iter().any(mentions)
+        });
+        keys.count()
+    };
+    let reported = unbound(&[
+        "corner_radius.top_left",
+        "corner_radius.top_right",
+        "corner_radius.bottom_right",
+        "corner_radius.bottom_left",
+        "padding.top",
+        "padding.right",
+        "padding.bottom",
+        "padding.left",
+    ]);
+    assert_eq!(
+        generate_fix_plan(&doc, &res, &issues).ops.len(),
+        reported,
+        "every unbound value must be reported and stay fixable"
     );
     issues.into_iter().map(|i| i.message).collect()
 }
 
 #[test]
 fn bound_shorthands_emit_no_unbound_token_warnings() {
-    assert_eq!(token_issue_messages(&[]).len(), 8, "4 corners + 4 paddings");
+    let unbound = token_issue_messages(&[]);
+    assert_eq!(unbound.len(), 2, "one radius, one padding: {unbound:?}");
+    assert!(unbound[0].contains("radius 13.0px is off"), "{unbound:?}");
+    assert!(unbound[1].contains("`padding` value 9.00px"), "{unbound:?}");
 
     for radius_key in ["corner_radii", "radius", "cornerRadius", "rounded"] {
         for padding_keys in [
@@ -88,20 +117,25 @@ fn bound_shorthands_emit_no_unbound_token_warnings() {
 #[test]
 fn partial_bindings_only_cover_their_own_fields() {
     let left = token_issue_messages(&["corner_radii", "padding.left"]);
-    assert_eq!(left.len(), 3, "{left:?}");
-    assert!(left.iter().all(|m| !m.contains("padding.left")), "{left:?}");
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(
+        left[0].contains("`padding.top`, `padding.right`, `padding.bottom` value"),
+        "{left:?}"
+    );
 
     let axis = token_issue_messages(&["corner_radii", "padding_x"]);
-    assert_eq!(axis.len(), 2, "{axis:?}");
+    assert_eq!(axis.len(), 1, "{axis:?}");
     assert!(
-        axis.iter()
-            .all(|m| m.contains("padding.top") || m.contains("padding.bottom")),
+        axis[0].contains("`padding.top`, `padding.bottom` value"),
         "{axis:?}"
     );
 
     let corner = token_issue_messages(&["padding", "top_left_radius"]);
-    assert_eq!(corner.len(), 3, "{corner:?}");
-    assert!(corner.iter().all(|m| !m.contains("top_left")), "{corner:?}");
+    assert_eq!(corner.len(), 1, "{corner:?}");
+    assert!(
+        corner[0].contains("at `top_right`, `bottom_right`, `bottom_left` is"),
+        "{corner:?}"
+    );
 }
 
 fn float_var(name: &str, value: f32, semantic: Option<NumberSemantic>) -> (String, VariableDef) {
@@ -163,7 +197,7 @@ fn number_semantic_wins_over_token_names_in_lint_and_autofix() {
             .find(|h| h.contains(needle))
             .unwrap_or_else(|| panic!("no hint for {needle}: {issues:?}"))
     };
-    assert!(hint_for("corner_radius.top_left").contains("`Theme.md`"));
+    assert!(hint_for("`corner_radius`").contains("`Theme.md`"));
     assert!(hint_for("`gap`").contains("`Theme.snug`"));
     // No declared spacing token has this value, so the name keyword decides.
     assert!(hint_for("`padding.top`").contains("`Theme.gap-wide`"));
@@ -361,7 +395,11 @@ fn manifest_spacing_grid_reaches_every_lint_entry_point() {
     let default = LintConfig::default();
 
     let (_dir, engine) = grid_project("");
-    assert_eq!(default_preset_counts(&engine), [5; 7], "default 4px grid");
+    assert_eq!(
+        default_preset_counts(&engine),
+        [2; 7],
+        "gap and padding are off the 4px grid"
+    );
     assert_eq!(gap_fix(&engine, &default), Some(8.0));
 
     let (_dir, engine) = grid_project("[rules]\nspacing_grid = 1\n");
@@ -387,8 +425,8 @@ fn explicit_spacing_grid_overrides_manifest() {
     let report = engine
         .lint(SCREEN, &explicit, None, None)
         .expect("explicit lint");
-    assert_eq!(off_grid(&report.issues), 5);
-    assert_eq!(sweep_off_grid(&engine, explicit.clone()), 5);
+    assert_eq!(off_grid(&report.issues), 2);
+    assert_eq!(sweep_off_grid(&engine, explicit.clone()), 2);
     assert_eq!(gap_fix(&engine, &explicit), Some(8.0));
 
     for bad in [0.0, -2.0, f32::NAN, f32::INFINITY] {

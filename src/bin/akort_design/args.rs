@@ -313,7 +313,7 @@ const SPECS: &[SpecRow] = &[
         1,
         "<file>",
         "--preset --font-dir",
-        "--fix",
+        "--fix --all",
     ),
     (
         "render",

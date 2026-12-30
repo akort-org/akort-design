@@ -38,7 +38,8 @@ pub use rules::{
     RULE_NO_ZERO_SIZE, RULE_OVERRIDE_PROPERTY_MISSING, RULE_OVERRIDE_TARGET_NOT_FOUND,
     RULE_OVERRIDE_TARGET_NOT_SHOWN, RULE_OVERRIDES_NOT_CHECKED, RULE_PIXEL_PERFECT,
     RULE_PREFER_EXISTING_COMPONENT, RULE_TOKEN_TYPE_MISMATCH, RULE_TOUCH_TARGET_SIZE,
-    RULE_UNKNOWN_BIND_FIELD, RULE_WCAG_CONTRAST, detect_overlaps, detect_overlaps_scoped,
+    RULE_UNKNOWN_BIND_FIELD, RULE_WCAG_CONTRAST, STYLE_RULE_IDS, detect_overlaps,
+    detect_overlaps_scoped, is_style_rule,
 };
 
 /// Aggregated lint findings, overlap analysis, and severity counts returned by [`lint_view`].
@@ -100,7 +101,10 @@ pub fn lint_view(
             .then_with(|| a.line.cmp(&b.line))
             .then_with(|| a.node_id.cmp(&b.node_id))
             .then_with(|| a.message.cmp(&b.message))
+            .then_with(|| a.fix_hint.cmp(&b.fix_hint))
     });
+
+    let issues = merge_repeats(issues);
 
     let mut error_count = 0usize;
     let mut warning_count = 0usize;
@@ -120,4 +124,22 @@ pub fn lint_view(
         warning_count,
         info_count,
     }
+}
+
+/// Reports what every occurrence of one authored node repeats once, with the count in the message.
+fn merge_repeats(sorted: Vec<LintIssue>) -> Vec<LintIssue> {
+    let mut merged: Vec<(LintIssue, usize)> = Vec::with_capacity(sorted.len());
+    for issue in sorted {
+        match merged.last_mut() {
+            Some((last, count)) if *last == issue => *count += 1,
+            _ => merged.push((issue, 1)),
+        }
+    }
+    let with_count = |(mut issue, count): (LintIssue, usize)| {
+        if count > 1 {
+            issue.message.push_str(&format!(" ({count} occurrences)"));
+        }
+        issue
+    };
+    merged.into_iter().map(with_count).collect()
 }

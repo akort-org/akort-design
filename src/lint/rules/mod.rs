@@ -1,6 +1,7 @@
 mod checks;
 mod ignored_input;
 mod overlap;
+mod style;
 #[cfg(test)]
 mod tests;
 
@@ -24,6 +25,8 @@ pub(crate) use ignored_input::ignored_input_issues;
 pub use overlap::{
     OverlapAnalysis, detect_overlaps, detect_overlaps_scoped, detect_overlaps_scoped_with_limits,
 };
+pub use style::{STYLE_RULE_IDS, is_style_rule};
+pub(crate) use style::{StyleChecker, StyleFix};
 
 pub const RULE_WCAG_CONTRAST: &str = "wcag-contrast";
 pub const RULE_NO_HARDCODED_COLORS: &str = "no-hardcoded-colors";
@@ -611,11 +614,7 @@ pub(super) fn has_visible_effects(node: &NodeRecord) -> bool {
 pub(crate) const PIXEL_TOLERANCE: f32 = 1e-3;
 
 pub(crate) fn is_fractional(v: f32) -> bool {
-    is_fractional_beyond(v, PIXEL_TOLERANCE)
-}
-
-pub(super) fn is_fractional_beyond(v: f32, tolerance: f32) -> bool {
-    v.is_finite() && (v - v.round()).abs() > tolerance
+    v.is_finite() && (v - v.round()).abs() > PIXEL_TOLERANCE
 }
 
 /// Whether `parent`'s auto-layout, not the authored transform, places `node`.

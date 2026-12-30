@@ -394,6 +394,10 @@ pub fn merge_scenes_with_budget_and_limits(
                     .and_then(|n| n.source_id.as_ref())
                     .map(|s| s.as_str());
                 let doc_has_collision_and_prov = |doc: &AkDesignDocument, id: &NodeId| {
+                    // The scan below reads the whole document, so what is rare goes first.
+                    if !tracked_bare_in_preserved(doc, id) {
+                        return false;
+                    }
                     let has_prov = doc
                         .provenance
                         .as_ref()
@@ -407,7 +411,7 @@ pub fn merge_scenes_with_budget_and_limits(
                             .count()
                             > 1
                     });
-                    has_prov && dup_in_doc && tracked_bare_in_preserved(doc, id)
+                    has_prov && dup_in_doc
                 };
                 let preserved_bare = [(&ours_n, &o_orig), (&theirs_n, &t_orig)]
                     .into_iter()

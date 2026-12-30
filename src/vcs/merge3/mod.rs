@@ -9,7 +9,7 @@ mod preserved_baselines;
 mod preserved_wire;
 mod preserved_wire_store;
 mod resources;
-mod variants;
+pub(crate) mod variants;
 
 pub use conflict_values::{MergeConflict, MergeResult};
 pub use invariants::{validate_document_invariants, validate_document_invariants_with_limits};
@@ -19,13 +19,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, DiffValue, Effect, InstanceOverride, NodeId, NodeKind, NodeRecord,
-    NodeSummary, OverrideValue, PageMeta, Paint, Stroke, TextRun, VariableMode, VariableValue,
-    VertexStyle,
+    OverrideValue, PageMeta, Paint, Stroke, TextRun, VariableMode, VariableValue, VertexStyle,
+    split_scoped_id,
 };
 use crate::kiwi::convert::{has_older_text, settle_document};
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::vcs::MergeEntityKey;
-use crate::vcs::semantic_diff::collect_ambiguous_source_ids;
+use crate::vcs::scoped::{ScopeKeyPlan, display_node_summary, normalize_doc_for_plan};
 
 use conflict_values::{MergeState, break_reparent_cycles, merge_pages};
 use guid_reconcile::{reconcile_wire_guids, remap_theirs_branch_blobs};
@@ -218,8 +218,8 @@ pub fn merge_scenes_with_budget_and_limits(
         own.normalize();
         Ok(own)
     };
-    let base_n = side(base)?;
-    let ours_n = side(ours)?;
+    let mut base_n = side(base)?;
+    let mut ours_n = side(ours)?;
     let mut theirs_n = side(theirs)?;
 
     // Reconcile colliding blob indices on `theirs` BEFORE comparing/merging vectors and sidecars.
@@ -268,10 +268,20 @@ pub fn merge_scenes_with_budget_and_limits(
         &theirs_n.color_profile,
     );
 
-    let ambiguous_source_ids = collect_ambiguous_source_ids(&[&base_n, &ours_n, &theirs_n]);
-    let base_idx = MergeDocIndex::build(&base_n, &ambiguous_source_ids);
-    let ours_idx = MergeDocIndex::build(&ours_n, &ambiguous_source_ids);
-    let theirs_idx = MergeDocIndex::build(&theirs_n, &ambiguous_source_ids);
+    let scope_plan = ScopeKeyPlan::analyze(&[&base_n, &ours_n, &theirs_n]);
+    let base_norm_remap = normalize_doc_for_plan(&mut base_n, &scope_plan);
+    let ours_norm_remap = normalize_doc_for_plan(&mut ours_n, &scope_plan);
+    let theirs_norm_remap = normalize_doc_for_plan(&mut theirs_n, &scope_plan);
+    let invert = |m: &BTreeMap<NodeId, NodeId>| -> BTreeMap<NodeId, NodeId> {
+        m.iter().map(|(k, v)| (v.clone(), k.clone())).collect()
+    };
+    let base_canon_to_orig = invert(&base_norm_remap);
+    let ours_canon_to_orig = invert(&ours_norm_remap);
+    let theirs_canon_to_orig = invert(&theirs_norm_remap);
+
+    let base_idx = MergeDocIndex::build(&base_n, &scope_plan);
+    let ours_idx = MergeDocIndex::build(&ours_n, &scope_plan);
+    let theirs_idx = MergeDocIndex::build(&theirs_n, &scope_plan);
 
     let all_node_keys: BTreeSet<MergeEntityKey> = base_idx
         .by_key
@@ -283,8 +293,10 @@ pub fn merge_scenes_with_budget_and_limits(
 
     let mut used_output_ids: BTreeSet<NodeId> = BTreeSet::new();
     let mut reserved_ids: BTreeSet<NodeId> = BTreeSet::new();
+    let mut all_page_ids: BTreeSet<NodeId> = BTreeSet::new();
     for doc in [&base_n, &ours_n, &theirs_n] {
         for page in &doc.pages {
+            all_page_ids.insert(page.id.clone());
             reserved_ids.insert(page.id.clone());
             let is_canvas_node = doc
                 .nodes
@@ -307,18 +319,34 @@ pub fn merge_scenes_with_budget_and_limits(
         }
     }
 
-    // Reserve surviving (including resurrected) RawNode IDs first so raw nodes keep their identity.
+    // Reserve surviving unscoped RawNode IDs first so raw nodes keep their identity.
     let surviving_keys = compute_surviving_keys(&all_node_keys, &base_idx, &ours_idx, &theirs_idx);
+    let mut surviving_source_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for key in &surviving_keys {
+        if let Some(node) = ours_idx
+            .by_key
+            .get(key)
+            .or_else(|| theirs_idx.by_key.get(key))
+            .or_else(|| base_idx.by_key.get(key))
+            && let Some(sid) = &node.source_id
+        {
+            *surviving_source_counts.entry(sid.as_str()).or_insert(0) += 1;
+        }
+    }
+    let is_unscoped_raw = |k: &MergeEntityKey| match k {
+        MergeEntityKey::RawNode(id) => split_scoped_id(id.as_str()).is_none(),
+        MergeEntityKey::Source(_) => false,
+    };
     let mut allocation_order: Vec<&MergeEntityKey> = Vec::with_capacity(all_node_keys.len());
     allocation_order.extend(
         all_node_keys
             .iter()
-            .filter(|k| matches!(k, MergeEntityKey::RawNode(_)) && surviving_keys.contains(*k)),
+            .filter(|k| is_unscoped_raw(k) && surviving_keys.contains(*k)),
     );
     allocation_order.extend(
         all_node_keys
             .iter()
-            .filter(|k| matches!(k, MergeEntityKey::Source(_)) && surviving_keys.contains(*k)),
+            .filter(|k| !is_unscoped_raw(k) && surviving_keys.contains(*k)),
     );
     allocation_order.extend(
         all_node_keys
@@ -326,19 +354,70 @@ pub fn merge_scenes_with_budget_and_limits(
             .filter(|k| !surviving_keys.contains(*k)),
     );
 
+    let tracked_bare_in_preserved = |doc: &AkDesignDocument, id: &NodeId| {
+        doc.preserved.as_deref().is_some_and(|p| {
+            p.source_to_wire.contains_key(id) || p.baseline_node_digests.contains_key(id)
+        })
+    };
     let mut key_to_output_id: BTreeMap<MergeEntityKey, NodeId> = BTreeMap::new();
     for key in allocation_order {
-        let preferred = ours_idx
+        let rep_node = ours_idx
             .by_key
             .get(key)
             .or_else(|| theirs_idx.by_key.get(key))
             .or_else(|| base_idx.by_key.get(key))
+            .copied();
+        let canon_id = rep_node
             .map(|n| n.id.clone())
             .unwrap_or_else(|| NodeId::new(key.as_str()));
+        let mut preferred = canon_id.clone();
+        if split_scoped_id(canon_id.as_str()).is_some() && !all_page_ids.contains(&canon_id) {
+            let orig_in = |idx: &MergeDocIndex<'_>, inv: &BTreeMap<NodeId, NodeId>| {
+                idx.by_key
+                    .get(key)
+                    .map(|n| inv.get(&n.id).unwrap_or(&n.id).clone())
+            };
+            let o_orig = orig_in(&ours_idx, &ours_canon_to_orig);
+            let t_orig = orig_in(&theirs_idx, &theirs_canon_to_orig);
+            let has_collision = rep_node
+                .and_then(|n| n.source_id.as_ref())
+                .is_some_and(|sid| {
+                    surviving_source_counts
+                        .get(sid.as_str())
+                        .copied()
+                        .unwrap_or(0)
+                        > 1
+                });
+            if has_collision {
+                let preserved_bare = [(&ours_n, &o_orig), (&theirs_n, &t_orig)]
+                    .into_iter()
+                    .find_map(|(doc, orig)| {
+                        let id = orig.as_ref()?;
+                        (split_scoped_id(id.as_str()).is_none()
+                            && tracked_bare_in_preserved(doc, id))
+                        .then(|| id.clone())
+                    });
+                if let Some(bare) = preserved_bare {
+                    preferred = bare;
+                }
+            } else if let Some(bare) = [&o_orig, &t_orig]
+                .into_iter()
+                .flatten()
+                .find(|id| split_scoped_id(id.as_str()).is_none())
+            {
+                preferred = bare.clone();
+            }
+        }
         let chosen = if !preferred.as_str().is_empty() && used_output_ids.insert(preferred.clone())
         {
             reserved_ids.insert(preferred.clone());
             preferred
+        } else if preferred != canon_id
+            && !canon_id.as_str().is_empty()
+            && used_output_ids.insert(canon_id.clone())
+        {
+            reserved_ids.insert(canon_id.clone());
+            canon_id
         } else {
             allocate_fresh_node_id(key, &mut used_output_ids, &mut reserved_ids)
         };
@@ -348,6 +427,28 @@ pub fn merge_scenes_with_budget_and_limits(
     let base_remap = build_id_remap(&base_idx, &key_to_output_id);
     let ours_remap = build_id_remap(&ours_idx, &key_to_output_id);
     let theirs_remap = build_id_remap(&theirs_idx, &key_to_output_id);
+    let compose_remap = |norm: &BTreeMap<NodeId, NodeId>, id_rm: &BTreeMap<NodeId, NodeId>| {
+        if norm.is_empty() {
+            return id_rm.clone();
+        }
+        let mut out = BTreeMap::new();
+        let canon_targets: BTreeSet<&NodeId> = norm.values().collect();
+        for (orig_id, canon_id) in norm {
+            let final_id = id_rm.get(canon_id).unwrap_or(canon_id);
+            if orig_id != final_id {
+                out.insert(orig_id.clone(), final_id.clone());
+            }
+        }
+        for (canon_id, final_id) in id_rm {
+            if !canon_targets.contains(canon_id) && canon_id != final_id {
+                out.insert(canon_id.clone(), final_id.clone());
+            }
+        }
+        out
+    };
+    let base_preserved_remap = compose_remap(&base_norm_remap, &base_remap);
+    let ours_preserved_remap = compose_remap(&ours_norm_remap, &ours_remap);
+    let theirs_preserved_remap = compose_remap(&theirs_norm_remap, &theirs_remap);
 
     let mut merged_nodes: BTreeMap<MergeEntityKey, MergedNodeEntry> = BTreeMap::new();
     let mut existence_conflicts: BTreeSet<MergeEntityKey> = BTreeSet::new();
@@ -412,8 +513,8 @@ pub fn merge_scenes_with_budget_and_limits(
                         key.to_string(),
                         "existence",
                         DiffValue::Null,
-                        DiffValue::from(NodeSummary::from_node(on)),
-                        DiffValue::from(NodeSummary::from_node(tn)),
+                        DiffValue::from(display_node_summary(on)),
+                        DiffValue::from(display_node_summary(tn)),
                     );
                 }
                 let op = ours_idx.parent_ref(on);
@@ -445,8 +546,8 @@ pub fn merge_scenes_with_budget_and_limits(
                     state.push_conflict(
                         key.to_string(),
                         "existence",
-                        DiffValue::from(NodeSummary::from_node(bn)),
-                        DiffValue::from(NodeSummary::from_node(on)),
+                        DiffValue::from(display_node_summary(bn)),
+                        DiffValue::from(display_node_summary(on)),
                         DiffValue::Null,
                     );
                     let bp = base_idx.parent_ref(bn);
@@ -479,9 +580,9 @@ pub fn merge_scenes_with_budget_and_limits(
                     state.push_conflict(
                         key.to_string(),
                         "existence",
-                        DiffValue::from(NodeSummary::from_node(bn)),
+                        DiffValue::from(display_node_summary(bn)),
                         DiffValue::Null,
-                        DiffValue::from(NodeSummary::from_node(tn)),
+                        DiffValue::from(display_node_summary(tn)),
                     );
                 }
             }
@@ -604,16 +705,16 @@ pub fn merge_scenes_with_budget_and_limits(
                     dep_key.to_string(),
                     "existence",
                     base_idx.by_key.get(&dep_key).map_or(DiffValue::Null, |n| {
-                        DiffValue::from(NodeSummary::from_node(n))
+                        DiffValue::from(display_node_summary(n))
                     }),
                     ours_idx.by_key.get(&dep_key).map_or(DiffValue::Null, |n| {
-                        DiffValue::from(NodeSummary::from_node(n))
+                        DiffValue::from(display_node_summary(n))
                     }),
                     theirs_idx
                         .by_key
                         .get(&dep_key)
                         .map_or(DiffValue::Null, |n| {
-                            DiffValue::from(NodeSummary::from_node(n))
+                            DiffValue::from(display_node_summary(n))
                         }),
                 );
             }
@@ -714,7 +815,15 @@ pub fn merge_scenes_with_budget_and_limits(
         &theirs_n.collections,
         &mut state,
     );
-    let mut styles = merge_styles(&base_n.styles, &ours_n.styles, &theirs_n.styles, &mut state);
+    let mut styles = merge_styles(
+        &base_n.styles,
+        &ours_n.styles,
+        &theirs_n.styles,
+        &base_remap,
+        &ours_remap,
+        &theirs_remap,
+        &mut state,
+    );
     let code_connect = merge_code_connect(
         &base_n.code_connect,
         &ours_n.code_connect,
@@ -759,6 +868,11 @@ pub fn merge_scenes_with_budget_and_limits(
         &base_idx,
         &ours_idx,
         &theirs_idx,
+        [
+            &base_canon_to_orig,
+            &ours_canon_to_orig,
+            &theirs_canon_to_orig,
+        ],
     );
 
     let mut nodes: BTreeMap<NodeId, NodeRecord> = merged_nodes
@@ -788,9 +902,9 @@ pub fn merge_scenes_with_budget_and_limits(
     let surviving_styles: BTreeSet<String> = styles.keys().cloned().collect();
 
     let preserved_ctx = PreservedMergeContext {
-        base_remap: &base_remap,
-        ours_remap: &ours_remap,
-        theirs_remap: &theirs_remap,
+        base_remap: &base_preserved_remap,
+        ours_remap: &ours_preserved_remap,
+        theirs_remap: &theirs_preserved_remap,
         guid_plan: &guid_plan,
         merged_color_profile: doc_color_profile,
         premerged_blobs,
@@ -822,7 +936,7 @@ pub fn merge_scenes_with_budget_and_limits(
         &theirs_n.provenance,
         &ours_remap,
         &theirs_remap,
-        &surviving_node_ids,
+        &surviving_ids_with_pages,
     );
 
     let mut document = AkDesignDocument {

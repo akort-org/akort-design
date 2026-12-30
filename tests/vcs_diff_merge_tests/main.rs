@@ -8,6 +8,7 @@ mod merge_preserved;
 mod merge_preserved_wire;
 mod merge_variants;
 mod node_values;
+mod scoped_ids;
 mod semantic_diff;
 mod token_alpha;
 mod token_semantics;

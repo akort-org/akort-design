@@ -8,6 +8,7 @@ use crate::ir::{
     authored_ref,
 };
 use crate::vcs::MergeEntityKey;
+use crate::vcs::scoped::display_scoped_id;
 use crate::vcs::token_refs::show_refs;
 
 use super::index::{MergeDocIndex, MergedNodeEntry, ParentRef};
@@ -284,14 +285,14 @@ pub(super) fn opt_diff_value<T: Serialize>(val: Option<&T>) -> DiffValue {
 
 fn page_meta_conflict_value(page: &PageMeta) -> DiffValue {
     let mut summary = PageSummary {
-        id: page.id.as_str().to_owned(),
+        id: display_scoped_id(page.id.as_str()).into_owned(),
         name: page.name.clone(),
         background: page.background.map(SummaryColorRgba::from_color_short_json),
         background_token: page.background_token.as_deref().map(authored_ref),
         root_children: page
             .root_children
             .iter()
-            .map(|id| id.as_str().to_owned())
+            .map(|id| display_scoped_id(id.as_str()).into_owned())
             .collect(),
     };
     summary.normalize();
@@ -324,7 +325,9 @@ fn merge_background(
 pub(super) fn parent_ref_diff_value(parent: &ParentRef) -> DiffValue {
     match parent {
         ParentRef::Node(k) => DiffValue::String(k.to_string()),
-        ParentRef::Page { page_id, .. } => DiffValue::String(format!("page:{}", page_id.as_str())),
+        ParentRef::Page { page_id, .. } => {
+            DiffValue::String(format!("page:{}", display_scoped_id(page_id.as_str())))
+        }
         ParentRef::None => DiffValue::Null,
     }
 }
@@ -400,7 +403,7 @@ pub(super) fn merge_pages(
 
     let mut merged_page_map: BTreeMap<String, PageMeta> = BTreeMap::new();
     for page_id in all_page_ids {
-        let target = format!("page:{page_id}");
+        let target = format!("page:{}", display_scoped_id(page_id));
         let has_surviving_roots = roots_by_page
             .get(page_id)
             .is_some_and(|roots| !roots.is_empty());

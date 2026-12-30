@@ -169,7 +169,16 @@ fn load_project_graph_impl(
         record_file(&mut total_files, &mut total_bytes, byte_len, &limits)?;
         let sha256 = sha256_hex(source.as_bytes());
 
-        let mut parsed = parser.parse_with_limits(&source, parse_mode, &limits)?;
+        let parsed = parser.parse_with_limits(&source, parse_mode, &limits);
+        let mut parsed = parsed.map_err(|mut error| {
+            // Among the files of a project a line alone does not say where the mistake is.
+            if let DesignError::Parse(diagnostic) = &mut error
+                && !manifest.is_single_file
+            {
+                diagnostic.file.get_or_insert_with(|| rel_path.clone());
+            }
+            error
+        })?;
         parsed.rel_path = rel_path.clone();
         parsed.kind = kind;
         for span in parsed.spans.values_mut() {

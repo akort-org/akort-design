@@ -367,3 +367,42 @@ fn divergent_rename_next_to_an_added_file_still_reports_a_conflict() {
         assert_eq!(merged.document.pages.len(), 3, "{label}");
     }
 }
+
+#[test]
+fn divergent_rename_next_to_an_identical_copy_names_every_possible_target() {
+    let home = page("Home", "main", "screen", &rect("header", 40));
+    let settings = page("Settings", "main", "screen", &rect("header", 50));
+    for (label, load) in LOADERS {
+        let base = load(&[
+            ("screens/home.akd", &home),
+            ("screens/settings.akd", &settings),
+        ]);
+        let ours = load(&[
+            ("screens/ours.akd", &home),
+            ("screens/settings.akd", &settings),
+        ]);
+        let theirs = load(&[
+            ("screens/theirs.akd", &home),
+            ("screens/copy.akd", &home),
+            ("screens/settings.akd", &settings),
+        ]);
+        let paths = |merged: &MergeResult| {
+            assert_eq!(
+                merged.conflicts.len(),
+                1,
+                "{label}: {:#?}",
+                merged.conflicts
+            );
+            let conflict = &merged.conflicts[0];
+            assert_eq!(conflict.node_id, "file:screens/home.akd", "{label}");
+            [conflict.ours.clone(), conflict.theirs.clone()]
+        };
+        let one = DiffValue::String("screens/ours.akd".to_owned());
+        let several = DiffValue::String("screens/copy.akd or screens/theirs.akd".to_owned());
+        assert_eq!(
+            paths(&merge(label, &base, &ours, &theirs)),
+            [one.clone(), several.clone()]
+        );
+        assert_eq!(paths(&merge(label, &base, &theirs, &ours)), [several, one]);
+    }
+}

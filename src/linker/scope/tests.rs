@@ -8,7 +8,7 @@ use crate::ir::{
     UseDecl, VisualField, WireGuid, node_address, scoped_id,
 };
 
-use super::{localize_module, scope_modules};
+use super::{localize_modules, scope_modules};
 
 fn node(id: &str, kind: NodeKind) -> NodeRecord {
     NodeRecord {
@@ -363,13 +363,312 @@ fn scope_and_localize_round_trip_with_cross_file_link_pattern_slot_and_overrides
             .contains_key(scoped_id("header", "screens/home.akd").as_str())
     );
 
-    for (path, mod_mut) in &mut scoped.modules {
-        localize_module(mod_mut);
+    let report = localize_modules(&mut scoped.modules);
+    assert!(
+        report.renamed.is_empty(),
+        "no renames expected: {:?}",
+        report.renamed
+    );
+    for (path, mod_mut) in &scoped.modules {
         assert_eq!(
             mod_mut, &originals[path],
             "round-trip mismatch for `{path}`"
         );
     }
+}
+
+#[test]
+fn component_root_and_variant_sibling_overrides_are_scoped() {
+    let mut set_root = node("btn-set", NodeKind::ComponentSet);
+    set_root.children = vec![NodeId::new("var-a"), NodeId::new("var-b")];
+    let mut var_a = node("var-a", NodeKind::Component);
+    var_a.name = "State=Default".to_owned();
+    var_a.parent = Some(NodeId::new("btn-set"));
+    var_a.children = vec![NodeId::new("label-a")];
+    let mut label_a = node("label-a", NodeKind::Text);
+    label_a.parent = Some(NodeId::new("var-a"));
+    let mut var_b = node("var-b", NodeKind::Component);
+    var_b.name = "State=Hover".to_owned();
+    var_b.parent = Some(NodeId::new("btn-set"));
+    var_b.children = vec![NodeId::new("title")];
+    let mut label_b = node("title", NodeKind::Text);
+    label_b.parent = Some(NodeId::new("var-b"));
+    let btn_mod = module(
+        "components/button.akd",
+        ModuleKind::Component,
+        vec![set_root, var_a, label_a, var_b, label_b],
+    );
+
+    let mut card_root = node("header", NodeKind::Component);
+    card_root.children = vec![NodeId::new("cta")];
+    let mut card_cta = node("cta", NodeKind::Instance);
+    card_cta.parent = Some(NodeId::new("header"));
+    card_cta.component_id = Some(NodeId::new("btn.var-a"));
+    let mut card_mod = module(
+        "components/card.akd",
+        ModuleKind::Component,
+        vec![card_root, card_cta],
+    );
+    card_mod.uses = vec![UseDecl {
+        module_path: "components/button.akd".to_owned(),
+        alias: "btn".to_owned(),
+        span: None,
+    }];
+
+    let mut home_root = node("header", NodeKind::Frame);
+    home_root.is_artboard = true;
+    home_root.children = vec![
+        NodeId::new("btn-inst"),
+        NodeId::new("card-inst"),
+        NodeId::new("title"),
+        NodeId::new("var-a"),
+        NodeId::new("var-b"),
+        NodeId::new("btn-set"),
+    ];
+    let mut btn_inst = node("btn-inst", NodeKind::Instance);
+    btn_inst.parent = Some(NodeId::new("header"));
+    btn_inst.component_id = Some(NodeId::new("btn.var-a"));
+    btn_inst.instance_overrides = vec![
+        InstanceOverride {
+            target_path: "State".to_owned(),
+            value: OverrideValue::Property(crate::ir::PropertyValue::String("Hover".to_owned())),
+        },
+        InstanceOverride {
+            target_path: "var-a".to_owned(),
+            value: OverrideValue::Opacity(0.5),
+        },
+        InstanceOverride {
+            target_path: "btn-set".to_owned(),
+            value: OverrideValue::Visible(true),
+        },
+        InstanceOverride {
+            target_path: "var-b".to_owned(),
+            value: OverrideValue::Opacity(0.8),
+        },
+        InstanceOverride {
+            target_path: "title".to_owned(),
+            value: OverrideValue::Text("Hovered".to_owned()),
+        },
+    ];
+    let mut card_inst = node("card-inst", NodeKind::Instance);
+    card_inst.parent = Some(NodeId::new("header"));
+    card_inst.component_id = Some(NodeId::new("card.header"));
+    card_inst.instance_overrides = vec![
+        InstanceOverride {
+            target_path: "header".to_owned(),
+            value: OverrideValue::Opacity(0.9),
+        },
+        InstanceOverride {
+            target_path: "cta/var-a".to_owned(),
+            value: OverrideValue::Opacity(0.7),
+        },
+        InstanceOverride {
+            target_path: "cta/title".to_owned(),
+            value: OverrideValue::Text("Nested Hover".to_owned()),
+        },
+    ];
+    let mut home_title = node("title", NodeKind::Text);
+    home_title.parent = Some(NodeId::new("header"));
+    let mut home_var_a = node("var-a", NodeKind::Frame);
+    home_var_a.parent = Some(NodeId::new("header"));
+    let mut home_var_b = node("var-b", NodeKind::Frame);
+    home_var_b.parent = Some(NodeId::new("header"));
+    let mut home_set = node("btn-set", NodeKind::Frame);
+    home_set.parent = Some(NodeId::new("header"));
+    let mut home_mod = module(
+        "screens/home.akd",
+        ModuleKind::Screen,
+        vec![
+            home_root, btn_inst, card_inst, home_title, home_var_a, home_var_b, home_set,
+        ],
+    );
+    home_mod.uses = vec![
+        UseDecl {
+            module_path: "components/button.akd".to_owned(),
+            alias: "btn".to_owned(),
+            span: None,
+        },
+        UseDecl {
+            module_path: "components/card.akd".to_owned(),
+            alias: "card".to_owned(),
+            span: None,
+        },
+    ];
+
+    let modules = BTreeMap::from([
+        ("components/button.akd".to_owned(), btn_mod),
+        ("components/card.akd".to_owned(), card_mod),
+        ("screens/home.akd".to_owned(), home_mod),
+    ]);
+    let scoped = scope_modules(&modules, &ProjectManifest::default(), None)
+        .expect("scope ok")
+        .expect("collisions present");
+    let scoped_home = &scoped.modules["screens/home.akd"];
+
+    let scoped_btn = &scoped_home.document.nodes[&NodeId::new("btn-inst")];
+    assert_eq!(scoped_btn.instance_overrides[0].target_path, "State");
+    assert_eq!(
+        scoped_btn.instance_overrides[1].target_path,
+        scoped_id("var-a", "components/button.akd").as_str()
+    );
+    assert_eq!(
+        scoped_btn.instance_overrides[2].target_path,
+        scoped_id("btn-set", "components/button.akd").as_str()
+    );
+    assert_eq!(
+        scoped_btn.instance_overrides[3].target_path,
+        scoped_id("var-b", "components/button.akd").as_str()
+    );
+    assert_eq!(
+        scoped_btn.instance_overrides[4].target_path,
+        scoped_id("title", "components/button.akd").as_str()
+    );
+
+    let scoped_card = &scoped_home.document.nodes[&NodeId::new("card-inst")];
+    assert_eq!(
+        scoped_card.instance_overrides[0].target_path,
+        scoped_id("header", "components/card.akd").as_str()
+    );
+    assert_eq!(
+        scoped_card.instance_overrides[1].target_path,
+        format!("cta/{}", scoped_id("var-a", "components/button.akd"))
+    );
+    assert_eq!(
+        scoped_card.instance_overrides[2].target_path,
+        format!("cta/{}", scoped_id("title", "components/button.akd"))
+    );
+}
+
+#[test]
+fn project_wide_localize_handles_moved_nodes_disambiguation_and_cross_file_refs() {
+    let mut home_root = node("header", NodeKind::Frame);
+    home_root.is_artboard = true;
+    home_root.children = vec![NodeId::new("cta")];
+    let mut home_cta = node("cta", NodeKind::Text);
+    home_cta.parent = Some(NodeId::new("header"));
+    home_cta.text = Some(TextData {
+        content: "Jump".to_owned(),
+        default_style: TextStyle {
+            link: Some(TextLink {
+                target: LinkTarget::Node(scoped_id("title", "screens/home.akd")),
+                new_tab: false,
+            }),
+            ..TextStyle::default()
+        },
+        ..TextData::default()
+    });
+    home_cta.fills = vec![Paint {
+        kind: PaintKind::Pattern {
+            raw: PatternWords::new(scoped_id("title", "screens/settings.akd").0).into_raw(),
+        },
+        ..Paint::default()
+    }];
+    let mut home_mod = module(
+        "screens/home.akd",
+        ModuleKind::Screen,
+        vec![home_root, home_cta],
+    );
+    home_mod.document.nodes = BTreeMap::from([
+        (
+            scoped_id("header", "screens/home.akd"),
+            NodeRecord {
+                id: scoped_id("header", "screens/home.akd"),
+                children: vec![NodeId::new("cta")],
+                ..node("header", NodeKind::Frame)
+            },
+        ),
+        (
+            NodeId::new("cta"),
+            NodeRecord {
+                parent: Some(scoped_id("header", "screens/home.akd")),
+                ..home_mod.document.nodes[&NodeId::new("cta")].clone()
+            },
+        ),
+    ]);
+
+    let moved_from_home = NodeRecord {
+        id: scoped_id("title", "screens/home.akd"),
+        source_id: SourceId::new("title").ok(),
+        parent: Some(scoped_id("header", "screens/settings.akd")),
+        ..node("title", NodeKind::Text)
+    };
+    let own_settings_title = NodeRecord {
+        id: scoped_id("title", "screens/settings.akd"),
+        source_id: SourceId::new("title").ok(),
+        parent: Some(scoped_id("header", "screens/settings.akd")),
+        ..node("title", NodeKind::Text)
+    };
+    let settings_root = NodeRecord {
+        id: scoped_id("header", "screens/settings.akd"),
+        source_id: SourceId::new("header").ok(),
+        is_artboard: true,
+        children: vec![
+            scoped_id("title", "screens/settings.akd"),
+            scoped_id("title", "screens/home.akd"),
+        ],
+        ..node("header", NodeKind::Frame)
+    };
+    let mut settings_mod = module("screens/settings.akd", ModuleKind::Screen, vec![]);
+    settings_mod.document.nodes = BTreeMap::from([
+        (settings_root.id.clone(), settings_root),
+        (own_settings_title.id.clone(), own_settings_title),
+        (moved_from_home.id.clone(), moved_from_home),
+    ]);
+
+    let card_title = NodeRecord {
+        id: scoped_id("title", "components/card.akd"),
+        source_id: SourceId::new("title").ok(),
+        ..node("title", NodeKind::Text)
+    };
+    let mut card_mod = module("components/card.akd", ModuleKind::Component, vec![]);
+    card_mod.document.nodes = BTreeMap::from([(card_title.id.clone(), card_title)]);
+
+    let mut modules = BTreeMap::from([
+        ("components/card.akd".to_owned(), card_mod),
+        ("screens/home.akd".to_owned(), home_mod),
+        ("screens/settings.akd".to_owned(), settings_mod),
+    ]);
+
+    let report = localize_modules(&mut modules);
+    assert_eq!(report.renamed.len(), 1);
+    assert_eq!(report.renamed[0].rel_path, "screens/settings.akd");
+    assert_eq!(
+        report.renamed[0].old_id,
+        scoped_id("title", "screens/home.akd")
+    );
+    assert_eq!(report.renamed[0].new_id, NodeId::new("title-2"));
+
+    let settings_nodes = &modules["screens/settings.akd"].document.nodes;
+    assert!(settings_nodes.contains_key(&NodeId::new("title")));
+    assert_eq!(
+        settings_nodes[&NodeId::new("title-2")]
+            .source_id
+            .as_ref()
+            .map(SourceId::as_str),
+        Some("title-2")
+    );
+    assert_eq!(
+        settings_nodes[&NodeId::new("header")].children,
+        vec![NodeId::new("title"), NodeId::new("title-2")]
+    );
+
+    let cta = &modules["screens/home.akd"].document.nodes[&NodeId::new("cta")];
+    assert_eq!(cta.link_nodes().next(), Some(&NodeId::new("title-2")));
+    let PaintKind::Pattern { raw } = &cta.fills[0].kind else {
+        panic!("expected pattern fill");
+    };
+    assert_eq!(
+        raw.metadata
+            .as_ref()
+            .and_then(|m| m.get(crate::ir::PATTERN_SOURCE))
+            .and_then(crate::ir::PropertyValue::as_str),
+        Some("screens/settings.akd#title")
+    );
+    assert_eq!(
+        report.format_manifest_id(scoped_id("header", "screens/home.akd").as_str()),
+        "screens/home.akd#header"
+    );
+    assert_eq!(report.format_manifest_id("cta"), "cta");
 }
 
 #[test]

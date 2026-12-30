@@ -11,10 +11,12 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{
     AkDesignDocument, BlendMode, EditPlan, FilePrecondition, ModuleKind, NodeId, NodeKind,
-    NodeRecord, ParsedModule, PlannedFileWrite, SplitProject, Transform2D, UseDecl,
+    NodeRecord, ParsedModule, PlannedFileWrite, SourceId, SplitProject, Transform2D, UseDecl,
+    local_id, node_address, split_address, split_scoped_id,
 };
 use crate::limits::DesignLimits;
 use crate::linker::graph::{classify_module_path, validate_folder_dag_edge};
+use crate::linker::scope::{localize_selected_modules, scope_modules};
 use crate::source_path::{ensure_free_of_twin, is_source_path, strip_source_ext};
 use crate::split_io::split_import::disambiguate_alias;
 use crate::split_io::{
@@ -70,14 +72,18 @@ pub fn extract_component_with_limits(
         project.modules.contains_key(twin) || existing_digests.contains_key(twin)
     })?;
 
-    let (owner_rel_path, owner_module) = project
-        .modules
-        .iter()
-        .find(|(_, module)| module.document.nodes.contains_key(node_id))
-        .map(|(path, module)| (path.clone(), module))
-        .ok_or_else(|| {
-            DesignError::NotFound(format!("node `{node_id}` not found in split project"))
-        })?;
+    let scoped = scope_modules(
+        &project.modules,
+        &project.manifest,
+        project.preservation.as_deref(),
+    )?;
+    let working_modules = scoped.as_ref().map_or(&project.modules, |s| &s.modules);
+
+    let (owner_rel_path, resolved_node_id) = resolve_extract_target(working_modules, node_id)?;
+    let node_id = &resolved_node_id;
+    let owner_module = working_modules
+        .get(&owner_rel_path)
+        .ok_or_else(|| DesignError::NotFound(format!("node `{node_id}` not found")))?;
 
     let root_node = owner_module
         .document
@@ -151,14 +157,18 @@ pub fn extract_component_with_limits(
     }
 
     validate_enclosing_component_overrides(
-        project,
+        working_modules,
         &owner_rel_path,
         owner_module,
         root_node,
         &descendant_ids,
     )?;
 
-    let mut used_ids = collect_project_ids(project);
+    let mut used_ids = if scoped.is_some() {
+        collect_extracted_file_ids(owner_module, &descendant_ids)
+    } else {
+        collect_project_ids(working_modules)
+    };
     let comp_source_id = disambiguate_source_id(kebab_stem, &mut used_ids);
     let comp_node_id = NodeId::from(comp_source_id.clone());
 
@@ -277,7 +287,7 @@ pub fn extract_component_with_limits(
     }
 
     let extracted_uses = collect_and_validate_extracted_uses(
-        project,
+        working_modules,
         node_id,
         &owner_rel_path,
         owner_module,
@@ -381,6 +391,23 @@ pub fn extract_component_with_limits(
         .nodes
         .insert(node_id.clone(), instance_node);
 
+    let (new_component_module, updated_owner) = if scoped.is_some() {
+        let mut targets = BTreeMap::from([
+            (target_kebab_path.to_owned(), new_component_module),
+            (owner_rel_path.clone(), updated_owner),
+        ]);
+        let _ = localize_selected_modules(&mut targets, working_modules);
+        let new_comp = targets.remove(target_kebab_path).ok_or_else(|| {
+            DesignError::Validation("missing extracted component module".to_owned())
+        })?;
+        let upd_owner = targets
+            .remove(&owner_rel_path)
+            .ok_or_else(|| DesignError::Validation("missing updated owner module".to_owned()))?;
+        (new_comp, upd_owner)
+    } else {
+        (new_component_module, updated_owner)
+    };
+
     let new_component_src = formatter.format_module(&new_component_module)?;
     check_source_size_with_limit(
         new_component_src.len(),
@@ -480,9 +507,95 @@ fn dfs_owner_subtree(
     Ok(())
 }
 
-fn collect_project_ids(project: &SplitProject) -> BTreeSet<String> {
+fn resolve_extract_target(
+    modules: &BTreeMap<String, ParsedModule>,
+    raw_id: &NodeId,
+) -> DesignResult<(String, NodeId)> {
+    let raw = raw_id.as_str();
+    if let Some((want_path, want_local)) = split_address(raw) {
+        if let Some(module) = modules.get(want_path)
+            && let Some((matched_id, _)) = module.document.nodes.iter().find(|(id, node)| {
+                id.as_str() == want_local
+                    || local_id(id).as_ref() == want_local
+                    || node.source_id.as_ref().map(SourceId::as_str) == Some(want_local)
+            })
+        {
+            return Ok((want_path.to_owned(), matched_id.clone()));
+        }
+        return Err(DesignError::NotFound(format!(
+            "node `{raw}` not found in split project"
+        )));
+    }
+
+    if split_scoped_id(raw).is_some() {
+        for (rel_path, module) in modules {
+            if module.document.nodes.contains_key(raw_id) {
+                return Ok((rel_path.clone(), raw_id.clone()));
+            }
+        }
+        return Err(DesignError::NotFound(format!(
+            "node `{raw}` not found in split project"
+        )));
+    }
+
+    let mut matches: Vec<(String, NodeId)> = Vec::new();
+    for (rel_path, module) in modules {
+        for (id, node) in &module.document.nodes {
+            if id.as_str() == raw
+                || local_id(id).as_ref() == raw
+                || node.source_id.as_ref().map(SourceId::as_str) == Some(raw)
+            {
+                matches.push((rel_path.clone(), id.clone()));
+            }
+        }
+    }
+    match matches.len() {
+        0 => Err(DesignError::NotFound(format!(
+            "node `{raw}` not found in split project"
+        ))),
+        1 => match matches.into_iter().next() {
+            Some(found) => Ok(found),
+            None => Err(DesignError::NotFound(format!(
+                "node `{raw}` not found in split project"
+            ))),
+        },
+        _ => {
+            let mut addresses: Vec<String> = matches
+                .iter()
+                .map(|(path, id)| node_address(path, local_id(id).as_ref()))
+                .collect();
+            addresses.sort();
+            let listed = addresses
+                .iter()
+                .map(|addr| format!("`{addr}`"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Err(DesignError::InvalidParams(format!(
+                "node `{raw}` is ambiguous: {listed}"
+            )))
+        }
+    }
+}
+
+fn collect_extracted_file_ids(
+    owner: &ParsedModule,
+    descendant_ids: &BTreeSet<NodeId>,
+) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
-    for module in project.modules.values() {
+    for desc_id in descendant_ids {
+        ids.insert(local_id(desc_id).into_owned());
+        if let Some(node) = owner.document.nodes.get(desc_id)
+            && let Some(sid) = &node.source_id
+        {
+            ids.insert(sid.as_str().to_owned());
+        }
+    }
+    ids
+}
+
+fn collect_project_ids(modules: &BTreeMap<String, ParsedModule>) -> BTreeSet<String> {
+    let mut ids = BTreeSet::new();
+    for module in modules.values() {
         for (id, node) in &module.document.nodes {
             ids.insert(id.as_str().to_owned());
             if let Some(sid) = &node.source_id {

@@ -12,8 +12,7 @@ use crate::ir::{
 };
 use crate::linker::graph::{LoadedModule, is_synthetic_default_page};
 
-#[allow(unused_imports)]
-pub(crate) use localize::localize_module;
+pub(crate) use localize::{localize_modules, localize_selected_modules};
 use references::{has_resolvable_address, rewrite_manifest, rewrite_module};
 
 /// Scoped copies of a project's modules and manifest with globally unique node ids.
@@ -76,7 +75,6 @@ impl<'a> ScopeIndex<'a> {
 }
 
 /// Rewrites colliding local node ids across `modules` and `manifest` into file-scoped ids, returning `None` when no scoping or address resolution is needed.
-#[allow(dead_code)]
 pub(crate) fn scope_modules(
     modules: &BTreeMap<String, ParsedModule>,
     manifest: &ProjectManifest,

@@ -2,8 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, ModuleKind, NodeId, NodeKind, NodeRecord, ParsedModule, SourceId,
-    SplitProject, VariableValue,
+    AkDesignDocument, ModuleKind, NodeId, NodeKind, NodeRecord, ParsedModule, ProjectManifest,
+    SourceId, VariableValue, local_id, split_address, split_scoped_id,
 };
 use crate::linker::{classify_module_path, validate_folder_dag_edge, validate_rel_module_path};
 use crate::source_path::is_source_path;
@@ -15,10 +15,11 @@ use super::route::ProjectIndex;
 
 pub(super) fn validate_manifest_and_edited_pages(
     edited_doc: &AkDesignDocument,
-    project: &SplitProject,
+    manifest: &ProjectManifest,
+    modules: &BTreeMap<String, ParsedModule>,
 ) -> DesignResult<()> {
     let mut seen_manifest_page_modules: BTreeSet<&str> = BTreeSet::new();
-    for entry in &project.manifest.pages {
+    for entry in &manifest.pages {
         if entry.trim().is_empty() {
             return Err(DesignError::Validation(
                 "empty page entry in project manifest".to_owned(),
@@ -29,7 +30,7 @@ pub(super) fn validate_manifest_and_edited_pages(
                 .map_err(|err| DesignError::Validation(err.to_string()))?;
         }
         let matched_rel_path: Option<&str> =
-            if let Some((path, module)) = project.modules.get_key_value(entry) {
+            if let Some((path, module)) = modules.get_key_value(entry) {
                 if module.kind != ModuleKind::Page {
                     return Err(DesignError::Validation(format!(
                         "manifest page entry `{entry}` has kind {:?}, expected Page",
@@ -38,8 +39,7 @@ pub(super) fn validate_manifest_and_edited_pages(
                 }
                 Some(path.as_str())
             } else {
-                project
-                    .modules
+                modules
                     .iter()
                     .find(|(_, m)| {
                         m.kind == ModuleKind::Page
@@ -89,10 +89,40 @@ pub(super) fn lookup_existing_module<'a>(
     edited_doc: &AkDesignDocument,
     index: &'a ProjectIndex,
 ) -> Option<&'a String> {
+    if let Some(path) = index.node_id_to_module.get(node_id) {
+        return Some(path);
+    }
+    if let Some((local, rel_path)) = split_scoped_id(node_id.as_str())
+        && let Some(path) = index
+            .file_local_to_module
+            .get(&(rel_path, local.into_owned()))
+    {
+        return Some(path);
+    }
+    if let Some(file) = edited_doc
+        .provenance
+        .as_ref()
+        .and_then(|prov| prov.node_sources.get(node_id))
+        .map(|span| span.file.as_str())
+        .filter(|file| !file.is_empty())
+    {
+        if let Some(path) = index
+            .file_local_to_module
+            .get(&(file.to_owned(), local_id(node_id).into_owned()))
+        {
+            return Some(path);
+        }
+        if let Some(sid) = &node.source_id
+            && let Some(path) = index
+                .file_local_to_module
+                .get(&(file.to_owned(), sid.as_str().to_owned()))
+        {
+            return Some(path);
+        }
+    }
     node.source_id
         .as_ref()
-        .and_then(|sid| index.source_id_to_module.get(sid))
-        .or_else(|| index.node_id_to_module.get(node_id))
+        .and_then(|sid| index.unique_source_id_to_module.get(sid))
         .or_else(|| {
             node.wire_guid
                 .and_then(|wg| index.wire_guid_to_module.get(&wg))
@@ -107,8 +137,38 @@ pub(super) fn lookup_existing_module<'a>(
 }
 
 pub fn validate_merged_modules(modules: &BTreeMap<String, ParsedModule>) -> DesignResult<()> {
+    validate_merged_modules_inner(modules, false)
+}
+
+pub(super) fn validate_merged_modules_pre_localize(
+    modules: &BTreeMap<String, ParsedModule>,
+) -> DesignResult<()> {
+    validate_merged_modules_inner(modules, true)
+}
+
+pub(super) fn validate_per_module_source_ids(
+    modules: &BTreeMap<String, ParsedModule>,
+) -> DesignResult<()> {
+    for (rel_path, module) in modules {
+        let mut seen_in_file: BTreeMap<&SourceId, &NodeId> = BTreeMap::new();
+        for (node_id, node) in &module.document.nodes {
+            if let Some(sid) = &node.source_id
+                && let Some(prev_id) = seen_in_file.insert(sid, node_id)
+            {
+                return Err(DesignError::Validation(format!(
+                    "duplicate SourceId `{sid}` in `{rel_path}` (`{prev_id}` and `{node_id}`)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_merged_modules_inner(
+    modules: &BTreeMap<String, ParsedModule>,
+    allow_scoped_source_id_overlap: bool,
+) -> DesignResult<()> {
     let mut all_nodes: BTreeMap<&NodeId, (&str, &NodeRecord)> = BTreeMap::new();
-    let mut seen_source_ids: BTreeMap<&SourceId, (&str, &NodeId)> = BTreeMap::new();
     let mut all_page_ids: BTreeMap<&NodeId, &str> = BTreeMap::new();
 
     for (rel_path, module) in modules {
@@ -172,6 +232,7 @@ pub fn validate_merged_modules(modules: &BTreeMap<String, ParsedModule>) -> Desi
                 )));
             }
         }
+        let mut seen_source_ids_in_file: BTreeMap<&SourceId, &NodeId> = BTreeMap::new();
         for (node_id, node) in &module.document.nodes {
             if &node.id != node_id {
                 return Err(DesignError::Validation(format!(
@@ -185,12 +246,18 @@ pub fn validate_merged_modules(modules: &BTreeMap<String, ParsedModule>) -> Desi
                 )));
             }
             if let Some(sid) = &node.source_id
-                && let Some((prev_mod, prev_id)) =
-                    seen_source_ids.insert(sid, (rel_path.as_str(), node_id))
+                && let Some(prev_id) = seen_source_ids_in_file.insert(sid, node_id)
             {
-                return Err(DesignError::Validation(format!(
-                    "duplicate SourceId `{sid}` across `{prev_mod}` (`{prev_id}`) and `{rel_path}` (`{node_id}`)"
-                )));
+                let will_disambiguate = allow_scoped_source_id_overlap
+                    && (split_scoped_id(node_id.as_str())
+                        .is_some_and(|(local, _)| local.as_ref() == sid.as_str())
+                        || split_scoped_id(prev_id.as_str())
+                            .is_some_and(|(local, _)| local.as_ref() == sid.as_str()));
+                if !will_disambiguate {
+                    return Err(DesignError::Validation(format!(
+                        "duplicate SourceId `{sid}` in `{rel_path}` (`{prev_id}` and `{node_id}`)"
+                    )));
+                }
             }
         }
     }
@@ -530,16 +597,23 @@ fn resolve_instance_component_id<'a>(
     modules: &'a BTreeMap<String, ParsedModule>,
     all_nodes: &BTreeMap<&'a NodeId, (&'a str, &'a NodeRecord)>,
 ) -> Option<&'a NodeId> {
+    let is_comp =
+        |target: &NodeRecord| matches!(target.kind, NodeKind::Component | NodeKind::ComponentSet);
     if let Some((&resolved_id, (_, target))) = all_nodes.get_key_value(comp_id)
-        && matches!(target.kind, NodeKind::Component | NodeKind::ComponentSet)
+        && is_comp(target)
     {
         return Some(resolved_id);
     }
-    if let Some((&resolved_id, _)) = all_nodes.iter().find(|(_, (_, target))| {
-        matches!(target.kind, NodeKind::Component | NodeKind::ComponentSet)
-            && target.source_id.as_ref().map(SourceId::as_str) == Some(comp_id.as_str())
-    }) {
-        return Some(resolved_id);
+    if let Some((target_path, local)) = split_address(comp_id.as_str())
+        && let Some(target_mod) = modules.get(target_path)
+        && let Some((target_id, _)) = target_mod.document.nodes.iter().find(|(_, target)| {
+            is_comp(target)
+                && (target.id.as_str() == local
+                    || local_id(&target.id).as_ref() == local
+                    || target.source_id.as_ref().map(SourceId::as_str) == Some(local))
+        })
+    {
+        return Some(target_id);
     }
     let qualified = comp_id
         .as_str()
@@ -549,13 +623,28 @@ fn resolve_instance_component_id<'a>(
         && let Some(use_decl) = owner_module.uses.iter().find(|u| u.alias == alias)
         && let Some(target_mod) = modules.get(&use_decl.module_path)
         && let Some((target_id, _)) = target_mod.document.nodes.iter().find(|(_, target)| {
-            matches!(target.kind, NodeKind::Component | NodeKind::ComponentSet)
+            is_comp(target)
                 && (target.name == sym_name
                     || target.id.as_str() == sym_name
+                    || local_id(&target.id).as_ref() == sym_name
                     || target.source_id.as_ref().map(SourceId::as_str) == Some(sym_name))
         })
     {
         return Some(target_id);
     }
-    None
+    if let Some((local_id_key, _)) = owner_module.document.nodes.iter().find(|(_, target)| {
+        is_comp(target)
+            && (local_id(&target.id).as_ref() == comp_id.as_str()
+                || target.source_id.as_ref().map(SourceId::as_str) == Some(comp_id.as_str()))
+    }) && let Some((&resolved_id, _)) = all_nodes.get_key_value(local_id_key)
+    {
+        return Some(resolved_id);
+    }
+    let mut source_matches = all_nodes.iter().filter_map(|(&resolved_id, (_, target))| {
+        (is_comp(target)
+            && target.source_id.as_ref().map(SourceId::as_str) == Some(comp_id.as_str()))
+        .then_some(resolved_id)
+    });
+    let first = source_matches.next()?;
+    source_matches.next().is_none().then_some(first)
 }

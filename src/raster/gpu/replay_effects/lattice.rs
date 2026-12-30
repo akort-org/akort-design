@@ -4,8 +4,8 @@ use std::sync::Arc;
 
 use super::super::pack::blend_id;
 use super::super::pipelines::{
-    COLOR_FORMAT, ClipPair, Program, Target, bind_group_layout, depth_stencil, storage_type,
-    texture_type, uniform_type,
+    COLOR_FORMAT, ClipPair, LazyPipeline, LazyShader, Program, Target, bind_group_layout,
+    depth_stencil, storage_type, texture_type, uniform_type,
 };
 use super::super::replay::path_data;
 use super::super::replay_draw::{DrawState, boolean_samples, path_samples};
@@ -37,7 +37,7 @@ const SAMPLE_LOADS: u64 = 21;
 #[derive(Debug)]
 pub struct LatticePipelines {
     layout: wgpu::BindGroupLayout,
-    covers: ClipPair<wgpu::RenderPipeline>,
+    covers: ClipPair<LazyPipeline>,
 }
 
 impl LatticePipelines {
@@ -52,10 +52,7 @@ impl LatticePipelines {
             texture_type(float, true),
         ];
         let layout = bind_group_layout(device, "lattice", &types);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("lattice.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(LATTICE_WGSL.into()),
-        });
+        let module = LazyShader::new(device, "lattice.wgsl", LATTICE_WGSL);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("lattice"),
             bind_group_layouts: &[Some(&layout)],
@@ -65,7 +62,7 @@ impl LatticePipelines {
         let covers = ClipPair::new(|depth_compare| {
             let state = depth_stencil(depth_compare, false, wgpu::StencilState::default());
             let target = Target::msaa(COLOR_FORMAT).depth_stencil(state);
-            program.pipeline(device, "lattice_4x", "fs_lattice", target)
+            program.pipeline("lattice_4x", "fs_lattice", target)
         });
         Self { layout, covers }
     }

@@ -6,7 +6,7 @@ use super::super::pack::{
     PAINT_BLEND_SHIFT, PAINT_FLAG_BLANK_BACKDROP, PAINT_FLAG_NEAREST, PAINT_KIND_IMAGE,
     PaintUniform, PosVertex, blend_id,
 };
-use super::super::pipelines::{ClipPair, paint_uniform_binding};
+use super::super::pipelines::{ClipPair, LazyPipeline, paint_uniform_binding};
 use super::super::replay_draw::{Fan, FanTarget};
 use super::super::replay_state::{
     FrameArea, GpuReplaySession, MAX_DRAW_TEXEL_OPS, scissored_fan_cost, strip_areas,
@@ -139,7 +139,7 @@ pub(super) fn draw_into_path(
     inside: Inside<'_>,
     region: Region,
     loads: (u64, u64),
-    pipelines: &ClipPair<wgpu::RenderPipeline>,
+    pipelines: &ClipPair<LazyPipeline>,
     mut bind: impl FnMut(&GpuReplaySession<'_>, &wgpu::TextureView) -> wgpu::BindGroup,
 ) -> DesignResult<()> {
     let (pipes, target) = (session.pipes, session.current_frame()?.size);

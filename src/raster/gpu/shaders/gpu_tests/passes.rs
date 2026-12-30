@@ -16,7 +16,7 @@ fn single_sample_passes_run_on_fallback_bindings() {
         ] {
             rig.pass(format, 1, &[], |draws| draws.post(family, pipeline));
         }
-        let present = |format| p.create_present_pipeline(&rig.ctx.device, format);
+        let present = |format| p.create_present_pipeline(format);
         checked(&rig.ctx, "present", || {
             present(TextureFormat::Bgra8Unorm).unwrap();
             present(TextureFormat::Rgba8Unorm).unwrap();
@@ -215,9 +215,7 @@ fn leaves_give_masks_that_a_cover_reads_like_a_winding() {
         let rest = rig.pass(COVERAGE_FORMAT, 1, inputs, |draws| {
             draws.post(COMPOSITE, &p.mask_subtract_r8_1x);
         });
-        let present = p
-            .create_present_pipeline(&rig.ctx.device, COLOR_FORMAT)
-            .unwrap();
+        let present = p.create_present_pipeline(COLOR_FORMAT).unwrap();
         let inputs = &[TexA(&rest), TexB(&rest)];
         let rest = rig.pass(COLOR_FORMAT, 1, inputs, |draws| {
             draws.post(COMPOSITE, &present);

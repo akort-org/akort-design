@@ -17,7 +17,7 @@ use crate::ir::{BlurLook, FigmaRounding, Transform2D};
 use crate::limits::RequestMemoryBudget;
 use crate::perf::{ProfileSession, Stage};
 
-const TARGET: GpuReplayTarget = GpuReplayTarget {
+pub(super) const TARGET: GpuReplayTarget = GpuReplayTarget {
     viewport_ts: Transform2D {
         m00: 1.0,
         m01: 0.0,
@@ -33,7 +33,7 @@ const TARGET: GpuReplayTarget = GpuReplayTarget {
     look: BlurLook::DEFAULT,
 };
 
-fn render_pixels(slot: &RuntimeSlot) -> Vec<u8> {
+pub(super) fn render_pixels(slot: &RuntimeSlot) -> Vec<u8> {
     let dl = every_variant();
     let budget = RequestMemoryBudget::new(8 * MIB);
     let mut diags = Vec::new();
@@ -464,7 +464,8 @@ fn prewarm_with_profile_handle_captures_init_without_counting_lock_wait_as_encod
         .expect("missing gpu_encode");
     assert!(encode.start_ms >= adapter.start_ms);
     assert!(encode.start_ms >= device.start_ms);
-    assert!(encode.start_ms >= compile.start_ms);
+    assert!(compile.start_ms >= device.start_ms);
+    assert!(encode.total_ms - encode.self_ms >= compile.total_ms);
     assert!(report.counters.pipelines_compiled > 0);
 }
 

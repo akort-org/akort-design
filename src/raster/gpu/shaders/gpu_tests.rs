@@ -156,7 +156,11 @@ struct Rig {
 impl Rig {
     fn new(test: &str) -> Option<Self> {
         let ctx = hardware_or_skip(test)?;
-        let pipes = checked(&ctx, "pipelines", || GpuPipelines::new(&ctx.device));
+        let pipes = checked(&ctx, "pipelines", || {
+            let pipes = GpuPipelines::new(&ctx.device);
+            pipes.compile_all();
+            pipes
+        });
         let stride = paint_uniform_stride(&ctx.limits);
         let vertices = packed(|out| {
             RECTS.iter().try_for_each(|&[x0, y0, x1, y1]| {

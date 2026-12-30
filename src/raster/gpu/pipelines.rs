@@ -10,7 +10,9 @@ use wgpu::{CompareFunction as Compare, StencilOperation as StencilOp};
 
 use super::curve_rows::ROW_LAYOUT;
 use super::final_resolve::FinalResolvePipelines;
-use super::pack::{CompositeUniform, MorphUniform, PaintUniform, PosVertex};
+pub use super::lazy_pipeline::LazyPipeline;
+pub(super) use super::lazy_pipeline::{LazyShader, Program, Target};
+use super::pack::{CompositeUniform, MorphUniform, PaintUniform};
 use super::replay_draw::BooleanPipelines;
 use super::replay_effects::{
     CanvasPipelines, GlassPipelines, LatticePipelines, LayerPipelines, NoisePipelines,
@@ -168,12 +170,12 @@ impl GpuDummies {
 /// Draws the rows of a path with the stencil or blend state of the fan pipeline of the same name.
 #[derive(Debug)]
 pub struct RowPipelines {
-    pub nonzero_4x: wgpu::RenderPipeline,
-    pub evenodd_4x: wgpu::RenderPipeline,
-    pub run_4x: wgpu::RenderPipeline,
-    pub nonzero_r8_4x: wgpu::RenderPipeline,
-    pub evenodd_r8_4x: wgpu::RenderPipeline,
-    pub high_winding_r16f_4x: wgpu::RenderPipeline,
+    pub nonzero_4x: LazyPipeline,
+    pub evenodd_4x: LazyPipeline,
+    pub run_4x: LazyPipeline,
+    pub nonzero_r8_4x: LazyPipeline,
+    pub evenodd_r8_4x: LazyPipeline,
+    pub high_winding_r16f_4x: LazyPipeline,
 }
 
 /// Every pipeline of the renderer; `_4x` targets are multisampled and `_1x` targets are not.
@@ -185,57 +187,57 @@ pub struct GpuPipelines {
     pub nearest_clamp_sampler: wgpu::Sampler,
 
     /// Stencil fans for passes with an `Rgba8Unorm` color attachment.
-    pub stencil_nonzero_4x: wgpu::RenderPipeline,
-    pub stencil_evenodd_4x: wgpu::RenderPipeline,
+    pub stencil_nonzero_4x: LazyPipeline,
+    pub stencil_evenodd_4x: LazyPipeline,
     /// Rows next to the fans, which they must follow or precede in the same pass.
     pub rows: RowPipelines,
     /// Winds glyphs of a run below [`RUN_COVERED`].
-    pub stencil_run_4x: wgpu::RenderPipeline,
+    pub stencil_run_4x: LazyPipeline,
     /// Turns any winding below [`RUN_COVERED`] into that bit, which must be the stencil reference.
-    pub stencil_run_commit_4x: wgpu::RenderPipeline,
+    pub stencil_run_commit_4x: LazyPipeline,
     /// Stencil fans for passes with an `R8Unorm` color attachment.
-    pub stencil_nonzero_r8_4x: wgpu::RenderPipeline,
-    pub stencil_evenodd_r8_4x: wgpu::RenderPipeline,
-    pub high_winding_r16f_4x: wgpu::RenderPipeline,
-    pub high_winding_carry_rg16f_4x: wgpu::RenderPipeline,
+    pub stencil_nonzero_r8_4x: LazyPipeline,
+    pub stencil_evenodd_r8_4x: LazyPipeline,
+    pub high_winding_r16f_4x: LazyPipeline,
+    pub high_winding_carry_rg16f_4x: LazyPipeline,
     /// Sets stencil to 1 where the float winding is non-zero, so any stencil cover can follow.
-    pub high_winding_to_stencil_4x: wgpu::RenderPipeline,
+    pub high_winding_to_stencil_4x: LazyPipeline,
 
     /// Clip marks: write depth 1.0 on rejected samples; the 8-bit ones also reset the stencil.
-    pub depth_clip_normal_8bit_4x: wgpu::RenderPipeline,
-    pub depth_clip_inverted_8bit_4x: wgpu::RenderPipeline,
-    pub depth_clip_normal_hw_4x: wgpu::RenderPipeline,
-    pub depth_clip_inverted_hw_4x: wgpu::RenderPipeline,
+    pub depth_clip_normal_8bit_4x: LazyPipeline,
+    pub depth_clip_inverted_8bit_4x: LazyPipeline,
+    pub depth_clip_normal_hw_4x: LazyPipeline,
+    pub depth_clip_inverted_hw_4x: LazyPipeline,
 
     /// Direct covers take only solids and images whose stored alpha is 0 or 255 everywhere; stencil covers reset the stencil under the quad.
-    pub cover_direct_stencil_4x: ClipPair<wgpu::RenderPipeline>,
+    pub cover_direct_stencil_4x: ClipPair<LazyPipeline>,
     /// Images that are read per sample.
-    pub cover_direct_texels_stencil_4x: ClipPair<wgpu::RenderPipeline>,
-    pub cover_direct_hw_4x: ClipPair<wgpu::RenderPipeline>,
+    pub cover_direct_texels_stencil_4x: ClipPair<LazyPipeline>,
+    pub cover_direct_hw_4x: ClipPair<LazyPipeline>,
     /// Blend covers read the backdrop and replace it.
-    pub cover_blend_stencil_4x: ClipPair<wgpu::RenderPipeline>,
+    pub cover_blend_stencil_4x: ClipPair<LazyPipeline>,
     /// Ignores the stencil, because the quad is the whole shape.
-    pub cover_blend_quad_4x: ClipPair<wgpu::RenderPipeline>,
+    pub cover_blend_quad_4x: ClipPair<LazyPipeline>,
     /// The samples of a Boolean's mask stand in for a winding.
-    pub cover_blend_hw_4x: ClipPair<wgpu::RenderPipeline>,
+    pub cover_blend_hw_4x: ClipPair<LazyPipeline>,
     /// Unclipped covers into `R8Unorm`; draw them with an opaque white solid paint.
-    pub boolean_leaf_r8_4x: wgpu::RenderPipeline,
-    pub boolean_leaf_hw_r8_4x: wgpu::RenderPipeline,
+    pub boolean_leaf_r8_4x: LazyPipeline,
+    pub boolean_leaf_hw_r8_4x: LazyPipeline,
 
-    pub morph_dilate_h: wgpu::RenderPipeline,
-    pub morph_dilate_v: wgpu::RenderPipeline,
-    pub morph_erode_h: wgpu::RenderPipeline,
-    pub morph_erode_v: wgpu::RenderPipeline,
+    pub morph_dilate_h: LazyPipeline,
+    pub morph_dilate_v: LazyPipeline,
+    pub morph_erode_h: LazyPipeline,
+    pub morph_erode_v: LazyPipeline,
 
     /// Lerps over the whole target without a stencil test.
-    pub bg_blur_lerp_full_4x: ClipPair<wgpu::RenderPipeline>,
-    pub mask_subtract_r8_1x: wgpu::RenderPipeline,
+    pub bg_blur_lerp_full_4x: ClipPair<LazyPipeline>,
+    pub mask_subtract_r8_1x: LazyPipeline,
     /// Writes the tinted shadow without blending, for a later advanced blend.
-    pub shadow_tint_knockout_replace_1x: wgpu::RenderPipeline,
+    pub shadow_tint_knockout_replace_1x: LazyPipeline,
     /// Lets tests read the samples of a colour target.
     #[cfg(test)]
-    pub resolve_msaa_rgba_1x: wgpu::RenderPipeline,
-    pub resolve_msaa_r8_1x: wgpu::RenderPipeline,
+    pub resolve_msaa_rgba_1x: LazyPipeline,
+    pub resolve_msaa_r8_1x: LazyPipeline,
     pub final_resolve: FinalResolvePipelines,
     pub tent: TentPipelines,
     pub lattice: LatticePipelines,
@@ -248,20 +250,29 @@ pub struct GpuPipelines {
     pub layer: LayerPipelines,
     pub boolean: BooleanPipelines,
 
-    composite_module: wgpu::ShaderModule,
-    composite_layout: wgpu::PipelineLayout,
+    composite: Program,
+    /// Every pipeline above, compiled or not.
+    #[cfg(test)]
+    pub(super) declared: Vec<LazyPipeline>,
 }
 
 impl GpuPipelines {
-    /// Compile errors reach the active error scope, else `GpuContext::first_uncaptured_error`.
+    /// Declares every pipeline and compiles none; a frame compiles those that it draws with.
     pub fn new(device: &wgpu::Device) -> Self {
+        #[cfg(test)]
+        {
+            let (mut pipes, declared) =
+                super::lazy_pipeline::recording::declared_by(|| Self::declare(device));
+            pipes.declared = declared;
+            pipes
+        }
+        #[cfg(not(test))]
+        Self::declare(device)
+    }
+
+    fn declare(device: &wgpu::Device) -> Self {
         let layouts = GpuBindGroupLayouts::new(device);
-        let module = |label, source: &'static str| {
-            device.create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some(label),
-                source: wgpu::ShaderSource::Wgsl(source.into()),
-            })
-        };
+        let module = |label, source: &'static str| LazyShader::new(device, label, source);
         let stencil_module = module("stencil.wgsl", shaders::STENCIL_WGSL);
         let paint_module = module("paint.wgsl", shaders::PAINT_WGSL);
         let blend_module = module("blend.wgsl", shaders::BLEND_WGSL);
@@ -303,11 +314,11 @@ impl GpuPipelines {
         let ignore_stencil = wgpu::StencilState::default();
 
         // Fans and clip marks share a pass with a color attachment they must not touch.
-        let mark = |label, program: &Program<'_>, fragment, format, depth_stencil| {
+        let mark = |label, program: &Program, fragment, format, depth_stencil| {
             let target = Target::msaa(format)
                 .write_mask(wgpu::ColorWrites::empty())
                 .depth_stencil(depth_stencil);
-            program.pipeline(device, label, fragment, target)
+            program.pipeline(label, fragment, target)
         };
         let stencil_fan = |label, format, stencil| {
             let state = depth_stencil(Compare::Always, false, stencil);
@@ -325,16 +336,15 @@ impl GpuPipelines {
             let state = depth_stencil(Compare::Always, true, ignore_stencil.clone());
             mark(label, &winding, fragment, COLOR_FORMAT, state)
         };
-        let cover =
-            |label, program: &Program<'_>, fragment, blend, stencil: &wgpu::StencilState| {
-                ClipPair::new(|depth_compare| {
-                    let state = depth_stencil(depth_compare, false, stencil.clone());
-                    let target = Target::msaa(COLOR_FORMAT).blend(blend).depth_stencil(state);
-                    program.pipeline(device, label, fragment, target)
-                })
-            };
-        let pass_1x = |label, program: &Program<'_>, fragment, format| {
-            program.pipeline(device, label, fragment, Target::single(format))
+        let cover = |label, program: &Program, fragment, blend, stencil: &wgpu::StencilState| {
+            ClipPair::new(|depth_compare| {
+                let state = depth_stencil(depth_compare, false, stencil.clone());
+                let target = Target::msaa(COLOR_FORMAT).blend(blend).depth_stencil(state);
+                program.pipeline(label, fragment, target)
+            })
+        };
+        let pass_1x = |label, program: &Program, fragment, format| {
+            program.pipeline(label, fragment, Target::single(format))
         };
         let morph_1x = |label, fragment| pass_1x(label, &morph, fragment, COVERAGE_FORMAT);
         let composite_1x = |label, fragment, format| pass_1x(label, &composite, fragment, format);
@@ -358,7 +368,6 @@ impl GpuPipelines {
                 nonzero_r8_4x: row_fan("rows_nonzero_r8_4x", COVERAGE_FORMAT, nonzero_fan()),
                 evenodd_r8_4x: row_fan("rows_evenodd_r8_4x", COVERAGE_FORMAT, even_odd_fan()),
                 high_winding_r16f_4x: rows.pipeline(
-                    device,
                     "rows_high_winding_r16f_4x",
                     "fs_curve_row_r16f",
                     Target::msaa(WINDING_FORMAT).blend(Some(ADDITIVE)),
@@ -377,13 +386,11 @@ impl GpuPipelines {
                 even_odd_fan(),
             ),
             high_winding_r16f_4x: fan.pipeline(
-                device,
                 "high_winding_r16f_4x",
                 "fs_high_winding_r16f",
                 Target::msaa(WINDING_FORMAT).blend(Some(ADDITIVE)),
             ),
             high_winding_carry_rg16f_4x: winding.pipeline(
-                device,
                 "high_winding_carry_rg16f_4x",
                 "fs_high_winding_carry",
                 Target::msaa(WINDING_CARRY_FORMAT),
@@ -458,7 +465,6 @@ impl GpuPipelines {
                 &ignore_stencil,
             ),
             boolean_leaf_r8_4x: paint.pipeline(
-                device,
                 "boolean_leaf_r8_4x",
                 "fs_paint_direct",
                 Target::msaa(COVERAGE_FORMAT).depth_stencil(depth_stencil(
@@ -468,7 +474,6 @@ impl GpuPipelines {
                 )),
             ),
             boolean_leaf_hw_r8_4x: paint.pipeline(
-                device,
                 "boolean_leaf_hw_r8_4x",
                 "fs_paint_direct_high_winding",
                 Target::msaa(COVERAGE_FORMAT).depth_stencil(depth_stencil(
@@ -524,26 +529,31 @@ impl GpuPipelines {
             boolean: BooleanPipelines::new(device),
 
             layouts,
-            composite_module,
-            composite_layout,
+            composite,
+            #[cfg(test)]
+            declared: Vec::new(),
         }
     }
 
-    /// Present pipeline for a surface format, which keeps rgb within alpha; sRGB formats would encode the bytes twice.
+    #[cfg(test)]
+    pub(super) fn compile_all(&self) {
+        for pipeline in &self.declared {
+            let _: &wgpu::RenderPipeline = pipeline;
+        }
+    }
+
+    /// Compiled present pipeline for a surface format, which keeps rgb within alpha; sRGB formats would encode the bytes twice.
     pub fn create_present_pipeline(
         &self,
-        device: &wgpu::Device,
         surface_format: wgpu::TextureFormat,
     ) -> DesignResult<wgpu::RenderPipeline> {
         match surface_format {
             wgpu::TextureFormat::Rgba8Unorm | wgpu::TextureFormat::Bgra8Unorm => {
-                let program = Program::fullscreen(
-                    &self.composite_module,
-                    &self.composite_layout,
-                    "vs_fullscreen",
-                );
                 let target = Target::single(surface_format);
-                Ok(program.pipeline(device, "present_surface", "fs_present_canvas", target))
+                let present =
+                    self.composite
+                        .pipeline("present_surface", "fs_present_canvas", target);
+                Ok(wgpu::RenderPipeline::clone(&present))
             }
             other => Err(DesignError::UnsupportedFeature(format!(
                 "GPU surface format {other:?} cannot present 8-bit unorm pixels unchanged"
@@ -563,125 +573,6 @@ const ADDITIVE: wgpu::BlendState = {
         alpha: add,
     }
 };
-
-/// One module, layout and vertex entry point shared by a family of pipelines.
-pub(super) struct Program<'a> {
-    module: &'a wgpu::ShaderModule,
-    layout: &'a wgpu::PipelineLayout,
-    vertex: &'static str,
-    buffers: &'static [Option<wgpu::VertexBufferLayout<'static>>],
-}
-
-const POSITIONS: &[Option<wgpu::VertexBufferLayout<'static>>] = &[Some(wgpu::VertexBufferLayout {
-    array_stride: PosVertex::SIZE as u64,
-    step_mode: wgpu::VertexStepMode::Vertex,
-    attributes: &[wgpu::VertexAttribute {
-        format: wgpu::VertexFormat::Float32x2,
-        offset: 0,
-        shader_location: 0,
-    }],
-})];
-
-impl<'a> Program<'a> {
-    fn vertices(
-        module: &'a wgpu::ShaderModule,
-        layout: &'a wgpu::PipelineLayout,
-        vertex: &'static str,
-    ) -> Self {
-        Self {
-            module,
-            layout,
-            vertex,
-            buffers: POSITIONS,
-        }
-    }
-
-    pub(super) fn fullscreen(
-        module: &'a wgpu::ShaderModule,
-        layout: &'a wgpu::PipelineLayout,
-        vertex: &'static str,
-    ) -> Self {
-        Self {
-            buffers: &[],
-            ..Self::vertices(module, layout, vertex)
-        }
-    }
-
-    pub(super) fn pipeline(
-        &self,
-        device: &wgpu::Device,
-        label: &str,
-        fragment: &str,
-        target: Target,
-    ) -> wgpu::RenderPipeline {
-        let _span = crate::perf::span(crate::perf::Stage::GpuPipelineCompile);
-        crate::perf::count(crate::perf::Counter::PipelinesCompiled, 1);
-        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some(label),
-            layout: Some(self.layout),
-            vertex: wgpu::VertexState {
-                module: self.module,
-                entry_point: Some(self.vertex),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: self.buffers,
-            },
-            // Never culled: the stencil and high-winding fans need both orientations.
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: target.depth_stencil,
-            multisample: wgpu::MultisampleState {
-                count: target.samples,
-                ..Default::default()
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: self.module,
-                entry_point: Some(fragment),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(target.color)],
-            }),
-            multiview_mask: None,
-            cache: None,
-        })
-    }
-}
-
-/// Attachment state of one pipeline; the default is an unblended full write.
-pub(super) struct Target {
-    color: wgpu::ColorTargetState,
-    samples: u32,
-    depth_stencil: Option<wgpu::DepthStencilState>,
-}
-
-impl Target {
-    pub(super) fn single(format: wgpu::TextureFormat) -> Self {
-        Self {
-            color: format.into(),
-            samples: 1,
-            depth_stencil: None,
-        }
-    }
-
-    pub(super) fn msaa(format: wgpu::TextureFormat) -> Self {
-        Self {
-            samples: MSAA_SAMPLES,
-            ..Self::single(format)
-        }
-    }
-
-    pub(super) fn blend(mut self, blend: Option<wgpu::BlendState>) -> Self {
-        self.color.blend = blend;
-        self
-    }
-
-    fn write_mask(mut self, write_mask: wgpu::ColorWrites) -> Self {
-        self.color.write_mask = write_mask;
-        self
-    }
-
-    pub(super) fn depth_stencil(mut self, state: wgpu::DepthStencilState) -> Self {
-        self.depth_stencil = Some(state);
-        self
-    }
-}
 
 /// Draws where a fan has left a winding, which it resets.
 pub(super) fn covering_stencil(depth_compare: Compare) -> wgpu::DepthStencilState {

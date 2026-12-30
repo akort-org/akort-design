@@ -4,7 +4,8 @@ use wgpu::BindingResource::TextureView as View;
 
 use super::super::device::PooledTexture;
 use super::super::pipelines::{
-    COLOR_FORMAT, Program, Target, bind_group_layout, texture_type, uniform_type,
+    COLOR_FORMAT, LazyPipeline, LazyShader, Program, Target, bind_group_layout, texture_type,
+    uniform_type,
 };
 use super::super::replay::{frames_of, reads_around};
 use super::super::replay_state::{FrameArea, GpuReplaySession};
@@ -23,7 +24,7 @@ const UNIFORM_BYTES: usize = 48;
 #[derive(Debug)]
 pub struct PicturePipelines {
     layout: wgpu::BindGroupLayout,
-    reduce: wgpu::RenderPipeline,
+    reduce: LazyPipeline,
 }
 
 impl PicturePipelines {
@@ -35,10 +36,7 @@ impl PicturePipelines {
             texture_type(float, true),
         ];
         let layout = bind_group_layout(device, "picture", &types);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("picture.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(PICTURE_WGSL.into()),
-        });
+        let module = LazyShader::new(device, "picture.wgsl", PICTURE_WGSL);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("picture"),
             bind_group_layouts: &[Some(&layout)],
@@ -46,7 +44,7 @@ impl PicturePipelines {
         });
         let program = Program::fullscreen(&module, &pipeline_layout, "vs_fullscreen");
         let target = Target::msaa(COLOR_FORMAT);
-        let reduce = program.pipeline(device, "picture_reduce_4x", "fs_reduce", target);
+        let reduce = program.pipeline("picture_reduce_4x", "fs_reduce", target);
         Self { layout, reduce }
     }
 }

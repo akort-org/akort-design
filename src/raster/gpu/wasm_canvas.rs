@@ -503,7 +503,7 @@ impl WasmGpuRenderer {
             })?;
         let (pipes, present_pipeline, present_params) = run_with_error_scopes(&ctx, async {
             let pipes = GpuPipelines::new(&ctx.device);
-            let present_pipeline = pipes.create_present_pipeline(&ctx.device, surface_format)?;
+            let present_pipeline = pipes.create_present_pipeline(surface_format)?;
             let present_params = ctx.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("akort-present-params"),
                 size: CompositeUniform::SIZE as u64,

@@ -6,8 +6,8 @@ use wgpu::BindingResource::TextureView as View;
 
 use super::super::device::PooledTexture;
 use super::super::pipelines::{
-    COLOR_FORMAT, ClipPair, Program, Target, bind_group_layout, covering_stencil, storage_type,
-    texture_type, uniform_type,
+    COLOR_FORMAT, ClipPair, LazyPipeline, LazyShader, Program, Target, bind_group_layout,
+    covering_stencil, storage_type, texture_type, uniform_type,
 };
 use super::super::replay::{frames_of, path_data, replay_core};
 use super::super::replay_draw::{DrawState, source_canvas_bounds};
@@ -42,24 +42,21 @@ const COORD_RECORD_BYTES: usize = 4 * PASS_COUNT;
 #[derive(Debug)]
 pub struct RefractPipelines {
     sample_layout: wgpu::BindGroupLayout,
-    sample_canvas: wgpu::RenderPipeline,
+    sample_canvas: LazyPipeline,
     pub(super) blur_layout: wgpu::BindGroupLayout,
-    blur_h_pass: wgpu::RenderPipeline,
-    blur_h_all: wgpu::RenderPipeline,
-    blur_v: wgpu::RenderPipeline,
-    pub(super) mask_blur_h_pass: wgpu::RenderPipeline,
-    pub(super) mask_blur_v: wgpu::RenderPipeline,
+    blur_h_pass: LazyPipeline,
+    blur_h_all: LazyPipeline,
+    blur_v: LazyPipeline,
+    pub(super) mask_blur_h_pass: LazyPipeline,
+    pub(super) mask_blur_v: LazyPipeline,
     refract_layout: wgpu::BindGroupLayout,
-    show: ClipPair<wgpu::RenderPipeline>,
+    show: ClipPair<LazyPipeline>,
 }
 
 impl RefractPipelines {
     pub(in crate::raster::gpu) fn new(device: &wgpu::Device) -> Self {
         let float = wgpu::TextureSampleType::Float { filterable: false };
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("refract.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(REFRACT_WGSL.into()),
-        });
+        let module = LazyShader::new(device, "refract.wgsl", REFRACT_WGSL);
         let make_layout = |label, bgl: &wgpu::BindGroupLayout| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
@@ -77,7 +74,6 @@ impl RefractPipelines {
         let sample_pl = make_layout("glass_refract_sample", &sample_layout);
         let sample_prog = Program::fullscreen(&module, &sample_pl, "vs_fullscreen");
         let sample_canvas = sample_prog.pipeline(
-            device,
             "glass_refract_sample_4x",
             "fs_glass_sample_canvas",
             Target::msaa(COLOR_FORMAT),
@@ -92,31 +88,26 @@ impl RefractPipelines {
         let blur_pl = make_layout("glass_refract_blur", &blur_layout);
         let blur_prog = Program::fullscreen(&module, &blur_pl, "vs_fullscreen");
         let blur_h_pass = blur_prog.pipeline(
-            device,
             "glass_blur_h_pass_4x",
             "fs_glass_blur_h_pass",
             Target::msaa(COLOR_FORMAT),
         );
         let blur_h_all = blur_prog.pipeline(
-            device,
             "glass_blur_h_all_4x",
             "fs_glass_blur_h_all",
             Target::msaa(COLOR_FORMAT),
         );
         let blur_v = blur_prog.pipeline(
-            device,
             "glass_blur_v_4x",
             "fs_glass_blur_v",
             Target::msaa(COLOR_FORMAT),
         );
         let mask_blur_h_pass = blur_prog.pipeline(
-            device,
             "glass_mask_blur_h_pass_4x",
             "fs_glass_mask_blur_h_pass",
             Target::msaa(COLOR_FORMAT),
         );
         let mask_blur_v = blur_prog.pipeline(
-            device,
             "glass_mask_blur_v_4x",
             "fs_glass_mask_blur_v",
             Target::msaa(COLOR_FORMAT),
@@ -133,7 +124,7 @@ impl RefractPipelines {
         let refract_prog = Program::fullscreen(&module, &refract_pl, "vs_fullscreen");
         let show = ClipPair::new(|depth_compare| {
             let target = Target::msaa(COLOR_FORMAT).depth_stencil(covering_stencil(depth_compare));
-            refract_prog.pipeline(device, "glass_refract_4x", "fs_glass_refract", target)
+            refract_prog.pipeline("glass_refract_4x", "fs_glass_refract", target)
         });
 
         Self {

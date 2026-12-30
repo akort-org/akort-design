@@ -5,8 +5,8 @@ use wgpu::BindingResource::TextureView as View;
 use super::super::device::PooledTexture;
 use super::super::pack::ByteWriter;
 use super::super::pipelines::{
-    COLOR_FORMAT, ClipPair, MSAA_SAMPLES, Program, Target, bind_group_layout, covering_stencil,
-    depth_stencil, storage_type, texture_type, uniform_type,
+    COLOR_FORMAT, ClipPair, LazyPipeline, LazyShader, MSAA_SAMPLES, Program, Target,
+    bind_group_layout, covering_stencil, depth_stencil, storage_type, texture_type, uniform_type,
 };
 use super::super::replay::{current_core, path_data, replay_core};
 use super::super::replay_draw::DrawState;
@@ -51,12 +51,12 @@ const SUB_STEP_BYTES: usize = 16;
 #[derive(Debug)]
 pub struct ProgressivePipelines {
     blur_layout: wgpu::BindGroupLayout,
-    sample_canvas: wgpu::RenderPipeline,
-    blur_layer: wgpu::RenderPipeline,
-    blur_bg: wgpu::RenderPipeline,
+    sample_canvas: LazyPipeline,
+    blur_layer: LazyPipeline,
+    blur_bg: LazyPipeline,
     show_layout: wgpu::BindGroupLayout,
-    show_layer: wgpu::RenderPipeline,
-    show_bg: ClipPair<wgpu::RenderPipeline>,
+    show_layer: LazyPipeline,
+    show_bg: ClipPair<LazyPipeline>,
 }
 
 impl ProgressivePipelines {
@@ -78,10 +78,7 @@ impl ProgressivePipelines {
             texture_type(float, true),
             texture_type(float, true),
         ];
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("progressive_blur.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(PROGRESSIVE_BLUR_WGSL.into()),
-        });
+        let module = LazyShader::new(device, "progressive_blur.wgsl", PROGRESSIVE_BLUR_WGSL);
         let make_layout = |label, layout: &wgpu::BindGroupLayout| {
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some(label),
@@ -93,23 +90,17 @@ impl ProgressivePipelines {
         let blur_pl = make_layout("progressive_blur", &blur_layout);
         let blur_prog = Program::fullscreen(&module, &blur_pl, "vs_fullscreen");
         let sample_canvas = blur_prog.pipeline(
-            device,
             "prog_sample_canvas_4x",
             "fs_sample_canvas",
             Target::msaa(COLOR_FORMAT),
         );
         let blur_layer = blur_prog.pipeline(
-            device,
             "prog_blur_layer_4x",
             "fs_blur_layer",
             Target::msaa(COLOR_FORMAT),
         );
-        let blur_bg = blur_prog.pipeline(
-            device,
-            "prog_blur_bg_4x",
-            "fs_blur_bg",
-            Target::msaa(COLOR_FORMAT),
-        );
+        let blur_bg =
+            blur_prog.pipeline("prog_blur_bg_4x", "fs_blur_bg", Target::msaa(COLOR_FORMAT));
 
         let show_layout = bind_group_layout(device, "progressive_show", &show_types);
         let show_pl = make_layout("progressive_show", &show_layout);
@@ -120,14 +111,13 @@ impl ProgressivePipelines {
             wgpu::StencilState::default(),
         );
         let show_layer = show_prog.pipeline(
-            device,
             "prog_show_layer_4x",
             "fs_show_layer",
             Target::msaa(COLOR_FORMAT).depth_stencil(unclipped),
         );
         let show_bg = ClipPair::new(|depth_compare| {
             let target = Target::msaa(COLOR_FORMAT).depth_stencil(covering_stencil(depth_compare));
-            show_prog.pipeline(device, "prog_show_bg_4x", "fs_show_bg", target)
+            show_prog.pipeline("prog_show_bg_4x", "fs_show_bg", target)
         });
         Self {
             blur_layout,

@@ -9,7 +9,8 @@ use crate::error::DesignResult;
 use crate::ir::BooleanOp;
 use crate::raster::gpu::device::{PoolTextureFormat, PooledTexture};
 use crate::raster::gpu::pipelines::{
-    COVERAGE_FORMAT, Program, Target, bind_group_layout, texture_type, uniform_type,
+    COVERAGE_FORMAT, LazyPipeline, LazyShader, Program, Target, bind_group_layout, texture_type,
+    uniform_type,
 };
 use crate::raster::gpu::replay_effects::pass_radii;
 use crate::raster::gpu::replay_state::{
@@ -22,11 +23,11 @@ const UNIFORM_BYTES: usize = 24;
 #[derive(Debug)]
 pub struct BooleanPipelines {
     layout: wgpu::BindGroupLayout,
-    combine: wgpu::RenderPipeline,
-    shift: wgpu::RenderPipeline,
-    dilate: wgpu::RenderPipeline,
-    erode: wgpu::RenderPipeline,
-    average: wgpu::RenderPipeline,
+    combine: LazyPipeline,
+    shift: LazyPipeline,
+    dilate: LazyPipeline,
+    erode: LazyPipeline,
+    average: LazyPipeline,
 }
 
 impl BooleanPipelines {
@@ -34,25 +35,21 @@ impl BooleanPipelines {
         let samples = texture_type(wgpu::TextureSampleType::Float { filterable: false }, true);
         let types = [uniform_type(UNIFORM_BYTES, false), samples, samples];
         let layout = bind_group_layout(device, "boolean", &types);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("boolean.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(BOOLEAN_WGSL.into()),
-        });
+        let module = LazyShader::new(device, "boolean.wgsl", BOOLEAN_WGSL);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("boolean"),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
         let program = Program::fullscreen(&module, &pipeline_layout, "vs_fullscreen");
-        let per_sample =
-            |entry| program.pipeline(device, entry, entry, Target::msaa(COVERAGE_FORMAT));
+        let per_sample = |entry| program.pipeline(entry, entry, Target::msaa(COVERAGE_FORMAT));
         let average = "fs_boolean_average";
         Self {
             combine: per_sample("fs_boolean_combine"),
             shift: per_sample("fs_boolean_move"),
             dilate: per_sample("fs_boolean_dilate"),
             erode: per_sample("fs_boolean_erode"),
-            average: program.pipeline(device, average, average, Target::single(COVERAGE_FORMAT)),
+            average: program.pipeline(average, average, Target::single(COVERAGE_FORMAT)),
             layout,
         }
     }

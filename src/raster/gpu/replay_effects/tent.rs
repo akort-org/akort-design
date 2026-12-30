@@ -5,8 +5,8 @@ use std::sync::Arc;
 use super::super::device::PooledTexture;
 use super::super::pack::{ByteWriter, blend_id};
 use super::super::pipelines::{
-    COLOR_FORMAT, ClipPair, Program, Target, bind_group_layout, depth_stencil, storage_type,
-    texture_type, uniform_type,
+    COLOR_FORMAT, ClipPair, LazyPipeline, LazyShader, Program, Target, bind_group_layout,
+    depth_stencil, storage_type, texture_type, uniform_type,
 };
 use super::super::replay::path_data;
 use super::super::replay_state::{
@@ -33,7 +33,7 @@ pub(super) const SAMPLE_LOADS: u64 = 6;
 #[derive(Debug)]
 pub struct TentPipelines {
     layout: wgpu::BindGroupLayout,
-    covers: ClipPair<wgpu::RenderPipeline>,
+    covers: ClipPair<LazyPipeline>,
 }
 
 impl TentPipelines {
@@ -46,10 +46,7 @@ impl TentPipelines {
             texture_type(wgpu::TextureSampleType::Uint, false),
         ];
         let layout = bind_group_layout(device, "tent", &types);
-        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("tent.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(TENT_WGSL.into()),
-        });
+        let module = LazyShader::new(device, "tent.wgsl", TENT_WGSL);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("tent"),
             bind_group_layouts: &[Some(&layout)],
@@ -59,7 +56,7 @@ impl TentPipelines {
         let covers = ClipPair::new(|depth_compare| {
             let state = depth_stencil(depth_compare, false, wgpu::StencilState::default());
             let target = Target::msaa(COLOR_FORMAT).depth_stencil(state);
-            program.pipeline(device, "tent_4x", "fs_tent", target)
+            program.pipeline("tent_4x", "fs_tent", target)
         });
         Self { layout, covers }
     }

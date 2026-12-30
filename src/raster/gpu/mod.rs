@@ -5,6 +5,9 @@ pub mod flatten;
 pub mod images;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod layer_bounds_tests;
+mod lazy_pipeline;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod lazy_pipeline_tests;
 mod noise;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod out_of_memory_tests;
@@ -198,7 +201,7 @@ mod native {
     pub(super) struct CachedGpuRuntime {
         images: GpuImageCache,
         pool: TexturePool,
-        pipes: GpuPipelines,
+        pub(super) pipes: GpuPipelines,
         pub(super) ctx: GpuContext,
     }
 

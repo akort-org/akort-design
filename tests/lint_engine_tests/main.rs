@@ -5,6 +5,7 @@ mod common;
 mod cross_features;
 mod dedup_merkle;
 mod ignored_input;
+mod manifest_lint;
 mod overlaps;
 mod regressions;
 mod rules_contrast;

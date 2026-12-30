@@ -15,8 +15,9 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::binding::{BindingField, effective_binding};
 use crate::ir::{
     AkDesignDocument, AutoLayout, ColorRgba, CornerRadii, LayoutMode, LintIssue, LintSeverity,
-    NodeId, NodeKind, NodeRecord, NumberSemantic, OccurrenceId, ProjectSourceIndex, ResolvedView,
-    SharedStyle, TextRun, TextStyle, VariableValue, is_valid_spacing_grid,
+    NodeId, NodeKind, NodeRecord, NumberSemantic, OccurrenceId, ProjectManifest,
+    ProjectSourceIndex, ResolvedView, SharedStyle, TextRun, TextStyle, VariableValue,
+    is_valid_spacing_grid,
 };
 use crate::limits::{MAX_OVERLAP_CHECKS, MAX_OVERLAP_REPORTS};
 
@@ -233,6 +234,16 @@ impl LintConfig {
             spacing_grid: Some(grid),
             ..self.clone()
         })
+    }
+
+    /// Copy of this config completed from the manifest: grid, disabled rules, and thresholds the caller left unset.
+    pub fn with_manifest(&self, manifest: &ProjectManifest) -> DesignResult<Self> {
+        let mut config = self.with_manifest_spacing_grid(manifest.rules.spacing_grid)?;
+        let lint = &manifest.lint;
+        config.disabled_rules.extend(lint.disabled.iter().cloned());
+        config.min_repeated_siblings = config.min_repeated_siblings.or(lint.min_repeated_siblings);
+        config.min_repeated_paints = config.min_repeated_paints.or(lint.min_repeated_paints);
+        Ok(config)
     }
 
     /// Returns `true` if `rule_id` is enabled by `preset` and not listed in `disabled_rules`.

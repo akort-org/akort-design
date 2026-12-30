@@ -61,7 +61,7 @@ impl DesignEngine {
                 &peek,
             )?;
             let lint_config = lint_config
-                .with_manifest_spacing_grid(linked.graph.manifest.manifest.rules.spacing_grid)?;
+                .with_manifest(&linked.graph.manifest.manifest)?;
             let overlay = match theme_mode {
                 Some(raw) => Some(ThemeOverlay {
                     active_modes: parse_mode_string_for_doc(&linked.document, raw)?,

@@ -283,7 +283,7 @@ fn budget_24mib_resident_plus_48mib_diff_fails_closed() {
         root_children,
     });
 
-    let tight_budget = RequestMemoryBudget::new(1024 * 1024);
+    let tight_budget = RequestMemoryBudget::new(640 * 1024);
     let opts = RasterOptions {
         budget: tight_budget.clone(),
         ..RasterOptions::default()

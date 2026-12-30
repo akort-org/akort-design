@@ -209,31 +209,65 @@ pub(super) fn tight_rows(
     height: u32,
     padded_bpr: u32,
 ) -> DesignResult<Vec<u8>> {
-    let mut tight = Vec::new();
-    append_rows(padded, width, height, padded_bpr, &mut tight).map(|()| tight)
+    let mut tight = vec![0; RowLayout::new(width, height)?.tight_bytes];
+    copy_rows(padded, [width, height], padded_bpr, None, &mut tight).map(|()| tight)
 }
 
-/// Appends the pixels of `padded` without the padding of its rows.
-fn append_rows(
+/// Bytes worth a thread of their own; a smaller share costs more to hand out than to copy.
+const COPY_BYTES_PER_THREAD: usize = 1024 * 1024;
+const MAX_COPY_THREADS: usize = 4;
+
+fn copy_threads(bytes: usize) -> usize {
+    if cfg!(target_arch = "wasm32") {
+        return 1;
+    }
+    (bytes / COPY_BYTES_PER_THREAD).clamp(1, MAX_COPY_THREADS)
+}
+
+/// Fills `tight` with the pixels of `padded` without the padding of its rows, converted if `straight` says how.
+fn copy_rows(
     padded: &[u8],
-    width: u32,
-    height: u32,
+    [width, height]: [u32; 2],
     padded_bpr: u32,
-    tight: &mut Vec<u8>,
+    straight: Option<FigmaRounding>,
+    tight: &mut [u8],
 ) -> DesignResult<()> {
     let layout = RowLayout::new(width, height)?;
     let pitch = to_usize(u64::from(padded_bpr))?;
     let rows = to_usize(u64::from(height))?;
     let needed = pitch.checked_mul(rows);
-    if pitch < layout.row_bytes || needed.is_none_or(|needed| padded.len() < needed) {
+    if pitch < layout.row_bytes
+        || needed.is_none_or(|needed| padded.len() < needed)
+        || tight.len() != layout.tight_bytes
+    {
         return Err(DesignError::Internal(format!(
-            "{} staging bytes with row pitch {padded_bpr} cannot hold {width}x{height} RGBA",
-            padded.len()
+            "{} staging bytes with row pitch {padded_bpr} cannot fill {} bytes with {width}x{height} RGBA",
+            padded.len(),
+            tight.len()
         )));
     }
-    for row in padded.chunks_exact(pitch).take(rows) {
-        tight.extend_from_slice(&row[..layout.row_bytes]);
-    }
+    let copy = &|padded: &[u8], tight: &mut [u8]| {
+        let sources = padded.chunks(pitch);
+        for (source, row) in sources.zip(tight.chunks_exact_mut(layout.row_bytes)) {
+            row.copy_from_slice(&source[..layout.row_bytes]);
+            if let Some(rounding) = straight {
+                // S5, colour above alpha included, while the row is in the cache.
+                unpremultiply_pixels(row, rounding);
+            }
+        }
+    };
+    let share = rows.div_ceil(copy_threads(layout.tight_bytes));
+    let sources = padded.chunks(pitch.saturating_mul(share));
+    let mut shares = sources.zip(tight.chunks_mut(layout.row_bytes * share));
+    let own = shares.next();
+    std::thread::scope(|scope| {
+        for (padded, tight) in shares {
+            scope.spawn(move || copy(padded, tight));
+        }
+        if let Some((padded, tight)) = own {
+            copy(padded, tight);
+        }
+    });
     Ok(())
 }
 
@@ -289,26 +323,28 @@ async fn read_in_strips(
     validate_source(texture, width, height)?;
     let tight_bytes = RowLayout::new(width, height)?.tight_bytes;
     let output_res = budget.try_reserve(tight_bytes)?;
-    let mut pixels = Vec::with_capacity(tight_bytes);
-    for first in (0..height).step_by(strip as usize) {
-        let size = [width, strip.min(height - first)];
-        append_strip(ctx, (vram, budget), texture, first, size, &mut pixels).await?;
-    }
-    if let Some(rounding) = straight {
-        // S5, colour above alpha included.
-        unpremultiply_pixels(&mut pixels, rounding);
+    // Untouched zero pages, so the threads that copy the rows also fault them in.
+    let mut pixels = vec![0; tight_bytes];
+    let strip_bytes = tight_bytes / height as usize * strip as usize;
+    for (first, pixels) in (0..height)
+        .step_by(strip as usize)
+        .zip(pixels.chunks_mut(strip_bytes))
+    {
+        let rows = (first, strip.min(height - first));
+        read_strip(ctx, (vram, budget), texture, width, rows, straight, pixels).await?;
     }
     Ok((pixels, output_res))
 }
 
-/// Appends the rows of `size` from `first` on, premultiplied.
-async fn append_strip(
+/// Reads `height` rows from `first` on into `pixels`, premultiplied unless `straight` says how to convert them.
+async fn read_strip(
     ctx: &GpuContext,
     (vram, budget): (&GpuVramBudget, &RequestMemoryBudget),
     texture: &wgpu::Texture,
-    first: u32,
-    [width, height]: [u32; 2],
-    pixels: &mut Vec<u8>,
+    width: u32,
+    (first, height): (u32, u32),
+    straight: Option<FigmaRounding>,
+    pixels: &mut [u8],
 ) -> DesignResult<()> {
     let layout = RowLayout::new(width, height)?;
     ensure_buffer_size(ctx, &layout)?;
@@ -368,12 +404,12 @@ async fn append_strip(
         .slice(..)
         .get_mapped_range()
         .map_err(|error| DesignError::Render(format!("GPU readback range failed: {error}")))?;
-    let appended = append_rows(&view, width, height, layout.padded_bpr, pixels);
+    let copied = copy_rows(&view, [width, height], layout.padded_bpr, straight, pixels);
     drop(view);
     staging.unmap();
     drop(staging);
     drop(charge);
-    appended
+    copied
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -480,6 +516,37 @@ mod tests {
             let mut pixels = pixels.as_flattened().to_vec();
             unpremultiply_pixels(&mut pixels, rounding);
             assert_eq!(pixels, straight(rounding));
+        }
+    }
+
+    /// Rows shared among threads, a last share that is shorter, and staging that is longer than needed.
+    #[test]
+    fn shared_rows_equal_the_rows_of_one_thread() {
+        for (width, height) in [(700, 1500), (3000, 1021), (9000, 65)] {
+            let layout = RowLayout::new(width, height).unwrap();
+            assert!(copy_threads(layout.tight_bytes) > 1);
+            let bytes = 0..layout.staging_bytes + 77;
+            let staging: Vec<u8> = bytes.map(|at| (at * at / 7 % 256) as u8).collect();
+            let rows = staging.chunks(layout.padded_bpr as usize);
+            let rows = rows.take(height as usize);
+            let plain: Vec<u8> = rows
+                .flat_map(|row| &row[..layout.row_bytes])
+                .copied()
+                .collect();
+            for mode in [
+                None,
+                Some(FigmaRounding::Export),
+                Some(FigmaRounding::Plugin),
+            ] {
+                let mut expected = plain.clone();
+                if let Some(rounding) = mode {
+                    unpremultiply_pixels(&mut expected, rounding);
+                }
+                let mut tight = vec![0xCD; layout.tight_bytes];
+                let size = [width, height];
+                copy_rows(&staging, size, layout.padded_bpr, mode, &mut tight).unwrap();
+                assert!(tight == expected, "{width}x{height} {mode:?}");
+            }
         }
     }
 

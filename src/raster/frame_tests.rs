@@ -41,6 +41,43 @@ fn cpu_backend_stays_on_cpu_without_a_fallback_diagnostic() {
 }
 
 #[test]
+fn only_the_picture_is_charged_when_its_encoding_starts() {
+    let mut doc = AkDesignDocument::default();
+    let ids: Vec<_> = (0..500).map(|i| NodeId::new(format!("r{i}"))).collect();
+    for id in &ids {
+        let mut rect = node(
+            id.as_str(),
+            NodeKind::Rectangle,
+            [0.0, 0.0, 32.0, 32.0],
+            &[],
+        );
+        rect.fills.push(solid(0.5));
+        doc.nodes.insert(id.clone(), rect);
+    }
+    let mut frame = node("frame", NodeKind::Frame, [0.0, 0.0, 32.0, 32.0], &[]);
+    frame.children = ids;
+    let id = frame.id.clone();
+    doc.nodes.insert(id.clone(), frame);
+    let resolved = ResolvedView::default();
+    let assets = crate::assets::WorkspaceAssetStore::new();
+    let shaper = crate::text_icons::CosmicTextShaper::new();
+    let icons = crate::text_icons::LucideIconResolver::new();
+    let opts = RasterOptions {
+        backend: RenderBackend::Cpu,
+        ..RasterOptions::default()
+    };
+    let rasterizer = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons);
+    let drawn = rasterizer.draw(&id, &opts, None).unwrap();
+    let picture = drawn.image.pixels.len();
+    assert!(
+        opts.budget.peak_bytes() > 8 * picture,
+        "the list was never charged"
+    );
+    assert_eq!(drawn.image.budget_guard.reserved_bytes(), picture);
+    assert_eq!(opts.budget.current_bytes(), picture);
+}
+
+#[test]
 fn each_backend_has_its_own_most_pixels() {
     const {
         assert!(PixelLimit::CPU.max < PixelLimit::GPU.max);

@@ -31,7 +31,7 @@ fn f47_outputs_retain_budget_guards_and_precharged_diff_borrows_without_double_c
     rect.fills.push(solid_paint(0.9, 0.2, 0.1, 1.0));
     doc.nodes.insert(rect.id.clone(), rect);
 
-    let budget = RequestMemoryBudget::new(1200 * 1024);
+    let budget = RequestMemoryBudget::new(1000 * 1024);
     let out = Rasterizer::new(&doc, &resolved, &assets, &shaper, &icons)
         .render_node(
             &NodeId::new("tile"),

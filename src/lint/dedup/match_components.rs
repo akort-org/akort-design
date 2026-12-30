@@ -161,6 +161,7 @@ fn pick_extract_target_path(kebab: &str, source_index: Option<&ProjectSourceInde
     }
 }
 
+/// The findings, and every occurrence inside a subtree that they already name.
 pub(super) fn run_lint_duplicates(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
@@ -168,14 +169,14 @@ pub(super) fn run_lint_duplicates(
     config: &LintConfig,
     max_nodes: usize,
     scope: Option<&LintScope>,
-) -> Vec<LintIssue> {
+) -> (Vec<LintIssue>, BTreeSet<OccurrenceId>) {
     let in_scope = |copy: &CandidateRoot<'_>| {
         scope.is_none_or(|scope| scope.covers(copy.occ_id, copy.source_id.as_str()))
     };
     let run_prefer = config.is_rule_enabled(RULE_PREFER_EXISTING_COMPONENT);
     let run_dup = config.is_rule_enabled(RULE_NO_DUPLICATE_SUBTREE);
     if !run_prefer && !run_dup {
-        return Vec::new();
+        return (Vec::new(), BTreeSet::new());
     }
 
     let min_nodes = config.min_duplicate_nodes.max(1);
@@ -495,5 +496,5 @@ pub(super) fn run_lint_duplicates(
         }
     }
 
-    issues
+    (issues, covered)
 }

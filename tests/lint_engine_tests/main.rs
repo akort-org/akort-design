@@ -8,6 +8,7 @@ mod ignored_input;
 mod manifest_lint;
 mod overlaps;
 mod regressions;
+mod reuse;
 mod rules_contrast;
 mod rules_contrast_components;
 mod rules_contrast_layers;

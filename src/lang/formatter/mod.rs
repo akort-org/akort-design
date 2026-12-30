@@ -286,7 +286,7 @@ fn allocate_unique_id(base: &str, used: &mut BTreeSet<String>) -> String {
     }
 }
 
-fn node_kind_slug(kind: NodeKind) -> &'static str {
+pub(crate) fn node_kind_slug(kind: NodeKind) -> &'static str {
     match kind {
         NodeKind::Document => "document",
         NodeKind::Canvas => "page",

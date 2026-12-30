@@ -90,6 +90,9 @@ pages = ["pages/home.akd"]
 [rules]
 spacing_grid = 4
 
+[lint]
+disabled = ["no-hidden-layers"]
+
 [viewports.phone]
 width = 390
 height = 844
@@ -105,6 +108,9 @@ height = 844
 | `rules.spacing_grid` | grid step for the lint rule `consistent-spacing`, above 0 | lint default |
 | `rules.min_duplicate_nodes` | size of the smallest subtree that lint reports as a duplicate | 4 |
 | `rules.allow_orphan_assets` | report unused files in `assets/` as warnings instead of errors | false |
+| `lint.disabled` | ids of lint rules to switch off, for `check` and `lint`; an unknown id is an error | none |
+| `lint.min_repeated_siblings` | number of identical siblings from which `repeated-siblings` reports them, at least 2 | 6 |
+| `lint.min_repeated_paints` | number of nodes with the same inline paint from which `repeated-paint` reports them, at least 2 | 4 |
 | `[viewports.NAME]` | viewports for `--all-viewports`; `width` and `height` are required, `scale` and `name` are optional | `scale` 1 |
 | `[limits]` | see [Limits](#limits) | |
 | `[parity]` | `targets` for the `parity` command | |
@@ -112,7 +118,7 @@ height = 844
 | `rules.strict_ids` | with `false`, `render` and `build` don't warn about ids like `12:34`; no effect on `check` | true |
 | `default_mode`, `rules.forbid_placeholder_names`, `rules.max_matrix` | accepted, but have no effect on `check` or `render`; `max_matrix = 0` is an error | |
 
-Unknown keys are silently ignored, except in `[limits]`, where they are errors.
+Unknown keys are errors in `[limits]` and `[lint]`. Elsewhere they are silently ignored.
 
 ## Pages and nodes
 ```akd-fragment

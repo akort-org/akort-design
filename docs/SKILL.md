@@ -75,6 +75,7 @@ Common mistakes:
 - Every node needs a unique, lowercase `id`, such as `card.title`.
 - Only bundled icons are available. Search for names with `akort-design icons <part of name>`.
 - Use `p=16` for equal padding on all sides; `padding` takes a list.
+- Don't copy nodes or paints. States are variants, content is overrides, and a shared gradient or border is a `paint` style: `akort-design docs --search reuse`.
 - Comments start with `//`.
 - Placeholder names such as `Rectangle 1` and low text contrast fail `check`.
 

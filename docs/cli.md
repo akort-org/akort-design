@@ -186,6 +186,8 @@ akort-design lint card.akd --preset recommended
 - Style hints are about values you wrote. Hugged, filled, and scaled sizes, positions set by auto-layout, pills and circles, and an inner radius equal to the outer radius minus the inset aren't reported.
 - A value is reported once, on the node that states it. If components repeat it, the message ends with the number of occurrences. Overlapping siblings are reported once per pair of nodes in the same way; `overlaps` in `--json` has each occurrence.
 - If one parent has three or more overlapping pairs, the text output shows one line for them, with two examples. A note says when the overlap check reached its limit; the overlap counts are then minimums.
+- `repeated-siblings` warns about 6 or more identical siblings under one parent that aren't instances. `repeated-paint` warns about the same inline gradient or paint stack on 4 or more nodes. Each group gives one warning. These aren't style hints, so they are always listed in full, and `--fix` doesn't change them. For what to do instead, run `akort-design docs --search reuse`.
+- To turn rules off or move these limits, use `[lint]` in `akdesign.toml`: `disabled = ["repeated-paint"]`, `min_repeated_siblings`, and `min_repeated_paints`. See the [manifest section](language.md#akdesigntoml-manifest).
 - `--fix` covers `pixel-perfect`, `consistent-spacing`, `consistent-radius`, `consistent-typography`, `no-hardcoded-colors`, and `no-detached-opacity`. Fix other findings, and values set in an instance override, by hand.
 - Exits with 1 if there are any errors.
 - `--json`: `{issues[{rule, severity, node_id, file, line, message, fix_hint}], overlaps, error_count, warning_count, info_count}`; with `--fix` `{file, ops_count, plan, commit}`.

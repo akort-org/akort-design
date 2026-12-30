@@ -310,7 +310,7 @@ impl DesignEngine {
                 max_overlap_reports: effective_limits.max_overlap_reports,
                 ..LintConfig::default()
             }
-            .with_manifest_spacing_grid(linked.graph.manifest.manifest.rules.spacing_grid)?;
+            .with_manifest(&linked.graph.manifest.manifest)?;
             let lint = lint_view(
                 &linked.document,
                 &resolved,
@@ -383,7 +383,7 @@ impl DesignEngine {
                 max_overlap_reports: effective_limits.max_overlap_reports,
                 ..LintConfig::default()
             }
-            .with_manifest_spacing_grid(linked.graph.manifest.manifest.rules.spacing_grid)?;
+            .with_manifest(&linked.graph.manifest.manifest)?;
             let lint = lint_view(
                 &linked.document,
                 &resolved,
@@ -553,8 +553,7 @@ impl DesignEngine {
             viewport,
             &effective_limits,
         )?;
-        let config =
-            config.with_manifest_spacing_grid(linked.graph.manifest.manifest.rules.spacing_grid)?;
+        let config = config.with_manifest(&linked.graph.manifest.manifest)?;
         Ok(lint_view(
             &linked.document,
             &resolved,
@@ -606,8 +605,7 @@ impl DesignEngine {
                 viewport,
                 &peeked.effective_limits,
             )?;
-            let config = config
-                .with_manifest_spacing_grid(linked.graph.manifest.manifest.rules.spacing_grid)?;
+            let config = config.with_manifest(&linked.graph.manifest.manifest)?;
             let report = lint_view(
                 &linked.document,
                 &resolved,
@@ -861,11 +859,10 @@ impl DesignEngine {
             });
         }
 
-        let manifest_grid = linked.graph.manifest.manifest.rules.spacing_grid;
         let lint_config = opts
             .lint_config
             .as_ref()
-            .map(|cfg| cfg.with_manifest_spacing_grid(manifest_grid))
+            .map(|cfg| cfg.with_manifest(&linked.graph.manifest.manifest))
             .transpose()?;
 
         let mut cells = Vec::with_capacity(total_combinations);

@@ -42,8 +42,9 @@ pub use rules::{
     RULE_NO_PLACEHOLDER_NAMES, RULE_NO_REDUNDANT_GROUPS, RULE_NO_ZERO_SIZE,
     RULE_OVERRIDE_PROPERTY_MISSING, RULE_OVERRIDE_TARGET_NOT_FOUND, RULE_OVERRIDE_TARGET_NOT_SHOWN,
     RULE_OVERRIDES_NOT_CHECKED, RULE_PIXEL_PERFECT, RULE_PREFER_EXISTING_COMPONENT,
-    RULE_TOKEN_TYPE_MISMATCH, RULE_TOUCH_TARGET_SIZE, RULE_UNKNOWN_BIND_FIELD, RULE_WCAG_CONTRAST,
-    STYLE_RULE_IDS, detect_overlaps, detect_overlaps_scoped, is_style_rule,
+    RULE_REPEATED_PAINT, RULE_REPEATED_SIBLINGS, RULE_TOKEN_TYPE_MISMATCH, RULE_TOUCH_TARGET_SIZE,
+    RULE_UNKNOWN_BIND_FIELD, RULE_WCAG_CONTRAST, STYLE_RULE_IDS, detect_overlaps,
+    detect_overlaps_scoped, is_style_rule,
 };
 
 /// Aggregated lint findings, overlap analysis, and severity counts returned by [`lint_view`].
@@ -111,7 +112,7 @@ impl LintScope {
 ///
 /// Uses `source_index` when available to attach file paths and line numbers to reported issues.
 /// Never fails; invalid `spacing_grid` values should be validated ahead of time with
-/// [`LintConfig::with_manifest_spacing_grid`].
+/// [`LintConfig::with_manifest`].
 pub fn lint_view(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
@@ -130,7 +131,7 @@ pub(crate) fn lint_view_scoped(
     scope: Option<&LintScope>,
 ) -> LintReport {
     let (mut issues, overlaps) = rules::run_rules(doc, resolved, source_index, config, scope);
-    issues.extend(dedup::lint_duplicates_scoped(
+    issues.extend(dedup::lint_reuse_scoped(
         doc,
         resolved,
         source_index,

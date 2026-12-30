@@ -8,10 +8,11 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
 use crate::fs_section::{FileSection, STREAM_CHUNK_BYTES, design_from_io};
 use crate::ir::{
-    CapabilityDiagnostic, FilePrecondition, PreservedFigData, ProjectLimitsConfig, ProjectManifest,
-    SharedPreservedFigData, is_valid_spacing_grid,
+    CapabilityDiagnostic, FilePrecondition, PreservedFigData, ProjectLimitsConfig,
+    ProjectLintConfig, ProjectManifest, SharedPreservedFigData, is_valid_spacing_grid,
 };
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget, ReservationHandle};
+use crate::lint::ALL_RULE_IDS;
 use crate::source_path::{strip_source_ext, twin_error, twin_path};
 
 mod sidecar_scan;
@@ -118,6 +119,7 @@ pub fn parse_manifest_toml(raw: &str) -> DesignResult<LoadedManifest> {
             "project manifest `rules.spacing_grid` must be finite and > 0, got {grid}"
         )));
     }
+    validate_lint_table(&manifest.lint)?;
     if let Some(limits_cfg) = &manifest.limits {
         limits_cfg.to_validated_limits()?;
     }
@@ -133,6 +135,32 @@ pub fn parse_manifest_toml(raw: &str) -> DesignResult<LoadedManifest> {
         manifest_sha256: Some(sha256_hex(raw.as_bytes())),
         is_single_file: false,
     })
+}
+
+fn validate_lint_table(lint: &ProjectLintConfig) -> DesignResult<()> {
+    if let Some(id) = lint
+        .disabled
+        .iter()
+        .find(|id| !ALL_RULE_IDS.contains(&id.as_str()))
+    {
+        return Err(DesignError::Validation(format!(
+            "project manifest `lint.disabled` has unknown rule `{id}`; valid rules: {}",
+            ALL_RULE_IDS.join(", ")
+        )));
+    }
+    for (key, value) in [
+        ("min_repeated_siblings", lint.min_repeated_siblings),
+        ("min_repeated_paints", lint.min_repeated_paints),
+    ] {
+        if let Some(count) = value
+            && count < 2
+        {
+            return Err(DesignError::Validation(format!(
+                "project manifest `lint.{key}` must be >= 2, got {count}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn manifest_changed_err() -> DesignError {

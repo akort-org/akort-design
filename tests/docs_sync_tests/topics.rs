@@ -246,6 +246,16 @@ fn a_heading_match_comes_first_and_every_hit_is_where_it_says() {
 }
 
 #[test]
+fn a_search_for_reuse_starts_with_when_to_reuse() {
+    let found = search(&[], "reuse");
+    let first = &found.hits[0];
+    assert_eq!((first.topic, first.section), ("patterns", "When to reuse"));
+    let rule = "States are variants, content is overrides.";
+    assert!(first.text.contains(rule), "{}", first.text);
+    assert!(index().0.contains(rule));
+}
+
+#[test]
 fn a_search_within_topics_stays_there() {
     let found = search(&["effects", "strokes"], "e");
     assert!(found.total > 0);

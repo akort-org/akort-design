@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -247,6 +247,24 @@ impl Default for ProjectRules {
     }
 }
 
+/// The `[lint]` table: rules switched off for the project, and thresholds that replace the lint defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectLintConfig {
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub disabled: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_repeated_siblings: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_repeated_paints: Option<usize>,
+}
+
+impl ProjectLintConfig {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ProjectManifest {
     pub name: String,
@@ -258,6 +276,8 @@ pub struct ProjectManifest {
     pub pages: Vec<String>,
     #[serde(default)]
     pub rules: ProjectRules,
+    #[serde(default, skip_serializing_if = "ProjectLintConfig::is_empty")]
+    pub lint: ProjectLintConfig,
     #[serde(default)]
     pub viewports: BTreeMap<String, ViewportSpec>,
     #[serde(default)]

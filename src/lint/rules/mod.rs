@@ -46,6 +46,7 @@ pub const RULE_PREFER_EXISTING_COMPONENT: &str = "prefer-existing-component";
 pub const RULE_NO_DUPLICATE_SUBTREE: &str = "no-duplicate-subtree";
 pub const RULE_OVERRIDE_TARGET_NOT_FOUND: &str = "override-target-not-found";
 pub const RULE_OVERRIDE_TARGET_NOT_SHOWN: &str = "override-target-not-shown";
+pub const RULE_OVERRIDE_PROPERTY_MISSING: &str = "override-property-missing";
 pub const RULE_OVERRIDES_NOT_CHECKED: &str = "overrides-not-checked";
 pub const RULE_UNKNOWN_BIND_FIELD: &str = "unknown-bind-field";
 pub const RULE_TOKEN_TYPE_MISMATCH: &str = "token-type-mismatch";
@@ -93,6 +94,7 @@ pub const ALL_RULE_IDS: &[&str] = &[
     RULE_NO_DUPLICATE_SUBTREE,
     RULE_OVERRIDE_TARGET_NOT_FOUND,
     RULE_OVERRIDE_TARGET_NOT_SHOWN,
+    RULE_OVERRIDE_PROPERTY_MISSING,
     RULE_OVERRIDES_NOT_CHECKED,
     RULE_UNKNOWN_BIND_FIELD,
     RULE_TOKEN_TYPE_MISMATCH,

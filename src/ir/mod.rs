@@ -60,7 +60,7 @@ pub(crate) use effect_words::*;
 pub use export_preset::*;
 pub use guides::*;
 pub use hash::{CanonicalJsonSerializer, sha256_canonical_json, try_sha256_canonical_json};
-pub(crate) use ignored_input::{IgnoredInput, IgnoredKind};
+pub(crate) use ignored_input::{IgnoredInput, IgnoredKind, override_property_missing};
 pub use inspect::*;
 pub use layer_visual::*;
 pub use layout::*;

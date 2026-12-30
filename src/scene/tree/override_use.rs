@@ -7,12 +7,13 @@ use std::rc::Rc;
 
 use crate::ir::{
     AkDesignDocument, IgnoredInput, IgnoredKind, NodeId, NodeKind, NodeRecord, OverrideValue,
+    is_file_reference,
 };
 use crate::limits::DesignLimits;
 use crate::text_icons::close_names;
 
 use super::expand::override_uses_alone;
-use super::query::{empty_slot_override_name, slot_anchor_override_info};
+use super::query::{ScopedOverride, empty_slot_override_name, slot_anchor_override_info};
 
 const MAX_SUGGESTIONS: usize = 3;
 const PROP_PREFIX: &str = "@prop:";
@@ -131,6 +132,12 @@ impl<'a> OverrideUses<'a> {
                 if used.get() {
                     continue;
                 }
+                if let Some(key) = last_part(&ov.target_path).strip_prefix(PROP_PREFIX) {
+                    let owner = holder_of_last(doc, entry.node, &ov.target_path);
+                    let is_declared = owner.is_some_and(|own| declares_below(doc, own, key));
+                    out.on_missing_property(entry.node, &ov.target_path, key, is_declared);
+                    continue;
+                }
                 let is_shown_elsewhere = names_layer_of_component(doc, entry.node, &ov.target_path);
                 let kind = if is_shown_elsewhere {
                     IgnoredKind::OverrideTargetNotShown
@@ -167,6 +174,33 @@ impl<'a> OverrideUses<'a> {
             met.filter(is_candidate).collect()
         }
     }
+}
+
+/// Adds to each override that calls a property of `components` by name one that calls it by the id after the `#`.
+///
+/// Layers may refer to the property either way.
+pub(super) fn with_property_ids(
+    overrides: Vec<ScopedOverride>,
+    components: &[&NodeRecord],
+) -> Vec<ScopedOverride> {
+    let id_of = |ov: &ScopedOverride| {
+        let name = ov.target_path.strip_prefix(PROP_PREFIX)?;
+        let mut owners = components.iter().map(|comp| &comp.component_props);
+        if is_file_reference(name) || owners.clone().any(|own| own.contains_key(name)) {
+            return None;
+        }
+        owners.find_map(|own| {
+            let mut keys = own.keys().filter_map(|key| key.rsplit_once('#'));
+            keys.find_map(|(own, id)| (own == name && is_file_reference(id)).then_some(id))
+        })
+    };
+    let mut out = Vec::with_capacity(overrides.len());
+    for ov in overrides {
+        let by_id = id_of(&ov).map(|id| ov.moved_to(&format!("{PROP_PREFIX}{id}")));
+        out.push(ov);
+        out.extend(by_id);
+    }
+    out
 }
 
 fn component_of<'a>(doc: &'a AkDesignDocument, inst: &NodeRecord) -> Option<&'a NodeRecord> {
@@ -207,6 +241,20 @@ fn holder_of_last<'a>(
         };
     }
     Some(holder)
+}
+
+/// Whether `owner` or one of its variants declares the property `key`, called by its name or its id.
+fn declares_below(doc: &AkDesignDocument, owner: &NodeRecord, key: &str) -> bool {
+    let variants = owner.children.iter().filter_map(|id| doc.nodes.get(id));
+    let mut names = std::iter::once(owner)
+        .chain(variants)
+        .flat_map(|own| own.component_props.keys());
+    names.any(|own| {
+        own == key
+            || own
+                .rsplit_once('#')
+                .is_some_and(|(a, b)| a == key || b == key)
+    })
 }
 
 fn last_part(path: &str) -> &str {
@@ -255,11 +303,6 @@ fn message(
     if kind == IgnoredKind::OverrideTargetNotShown {
         return format!(
             "override target `{path}` is a layer of {owner} that this instance does not show, because of its variant or a filled slot; the override has no effect"
-        );
-    }
-    if last_part(path).starts_with(PROP_PREFIX) {
-        return format!(
-            "override target `{path}` matches no layer of {owner} that is tied to such a property by a fitting `prop-ref`; the override is ignored"
         );
     }
     let names_root = |node: &NodeRecord| node.id.as_str() == path;

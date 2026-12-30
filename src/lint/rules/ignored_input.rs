@@ -5,15 +5,16 @@ use crate::ir::{
 };
 
 use super::{
-    LintConfig, RULE_GRADIENT_INTERPOLATION_NOT_DRAWN, RULE_OVERRIDE_TARGET_NOT_FOUND,
-    RULE_OVERRIDE_TARGET_NOT_SHOWN, RULE_OVERRIDES_NOT_CHECKED, RULE_TOKEN_TYPE_MISMATCH,
-    RULE_UNKNOWN_BIND_FIELD, make_issue,
+    LintConfig, RULE_GRADIENT_INTERPOLATION_NOT_DRAWN, RULE_OVERRIDE_PROPERTY_MISSING,
+    RULE_OVERRIDE_TARGET_NOT_FOUND, RULE_OVERRIDE_TARGET_NOT_SHOWN, RULE_OVERRIDES_NOT_CHECKED,
+    RULE_TOKEN_TYPE_MISMATCH, RULE_UNKNOWN_BIND_FIELD, make_issue,
 };
 
 fn rule_of(kind: IgnoredKind) -> &'static str {
     match kind {
         IgnoredKind::OverrideTargetNotFound => RULE_OVERRIDE_TARGET_NOT_FOUND,
         IgnoredKind::OverrideTargetNotShown => RULE_OVERRIDE_TARGET_NOT_SHOWN,
+        IgnoredKind::OverridePropertyMissing => RULE_OVERRIDE_PROPERTY_MISSING,
         IgnoredKind::OverridesNotChecked => RULE_OVERRIDES_NOT_CHECKED,
         IgnoredKind::UnknownBindField => RULE_UNKNOWN_BIND_FIELD,
         IgnoredKind::TokenTypeMismatch => RULE_TOKEN_TYPE_MISMATCH,

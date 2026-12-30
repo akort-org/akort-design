@@ -304,8 +304,8 @@ impl ScopedOverride {
         }
     }
 
-    /// The same override for a nested instance, where it aims at `target_path`.
-    fn moved_to(&self, target_path: &str) -> Self {
+    /// The same override under another name for its target, as inside a nested instance.
+    pub(super) fn moved_to(&self, target_path: &str) -> Self {
         Self {
             target_path: target_path.to_owned(),
             value: self.value.clone(),

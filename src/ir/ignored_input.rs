@@ -13,6 +13,7 @@ const MAX_SAMPLES: usize = 5;
 pub(crate) enum IgnoredKind {
     OverrideTargetNotFound,
     OverrideTargetNotShown,
+    OverridePropertyMissing,
     OverridesNotChecked,
     UnknownBindField,
     TokenTypeMismatch,
@@ -20,9 +21,10 @@ pub(crate) enum IgnoredKind {
 }
 
 impl IgnoredKind {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::OverrideTargetNotFound,
         Self::OverrideTargetNotShown,
+        Self::OverridePropertyMissing,
         Self::OverridesNotChecked,
         Self::UnknownBindField,
         Self::TokenTypeMismatch,
@@ -33,6 +35,7 @@ impl IgnoredKind {
         match self {
             Self::OverrideTargetNotFound => "OverrideTargetNotFound",
             Self::OverrideTargetNotShown => "OverrideTargetNotShown",
+            Self::OverridePropertyMissing => "OverridePropertyMissing",
             Self::OverridesNotChecked => "OverridesNotChecked",
             Self::UnknownBindField => "UnknownBindField",
             Self::TokenTypeMismatch => "TokenTypeMismatch",
@@ -47,7 +50,10 @@ impl IgnoredKind {
     /// Severity in `check`; only a mistake on an authored layer, which names its node, is an error.
     pub(crate) fn severity(self, node_id: Option<&str>) -> LintSeverity {
         match self {
-            Self::OverrideTargetNotFound | Self::UnknownBindField | Self::TokenTypeMismatch
+            Self::OverrideTargetNotFound
+            | Self::OverridePropertyMissing
+            | Self::UnknownBindField
+            | Self::TokenTypeMismatch
                 if node_id.is_some() =>
             {
                 LintSeverity::Error
@@ -64,6 +70,9 @@ impl IgnoredKind {
             Self::OverrideTargetNotShown => {
                 "instance override(s) aim at a layer that their instance does not show and have no effect"
             }
+            Self::OverridePropertyMissing => {
+                "instance override(s) set a property that no layer of their component uses and are ignored"
+            }
             Self::OverridesNotChecked => "instance(s) have overrides that could not be checked",
             Self::UnknownBindField => {
                 "variable binding(s) name a field that is not known here and are ignored"
@@ -76,6 +85,21 @@ impl IgnoredKind {
             }
         };
         format!("{count} imported {what}, e.g. in {samples}")
+    }
+}
+
+/// For an override that sets the unknown property `key`; the export and the view word it alike, so it is shown once.
+pub(crate) fn override_property_missing(
+    node: &NodeRecord,
+    path: &str,
+    key: &str,
+) -> CapabilityDiagnostic {
+    CapabilityDiagnostic {
+        code: IgnoredKind::OverridePropertyMissing.code().to_owned(),
+        node_id: Some(node.id.as_str().to_owned()),
+        message: format!(
+            "override `{path}` has no effect: the component there has no property `{key}`"
+        ),
     }
 }
 
@@ -113,6 +137,27 @@ impl<'a> IgnoredInput<'a> {
         node.wire_guid.is_some()
             || is_file_reference(node.id.as_str())
             || was_imported(self.doc.preserved.as_deref(), &node.id)
+    }
+
+    /// A property called by name was written by hand, also on an imported instance, whose own overrides use ids.
+    pub(crate) fn on_missing_property(
+        &mut self,
+        node: &'a NodeRecord,
+        path: &str,
+        key: &str,
+        is_declared: bool,
+    ) {
+        if is_file_reference(key) && self.is_imported(node) {
+            self.count_imported(IgnoredKind::OverridePropertyMissing, node.id.as_str());
+        } else {
+            let mut found = override_property_missing(node, path, key);
+            if is_declared {
+                found.message = format!(
+                    "override `{path}` has no effect: no layer there takes this kind of change from the property `{key}` through a `prop-ref`"
+                );
+            }
+            self.authored.push(found);
+        }
     }
 
     /// `message` is only built for an authored `node`.

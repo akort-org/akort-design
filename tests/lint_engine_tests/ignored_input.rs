@@ -14,7 +14,8 @@ const GRADIENT: (&str, &str) = (
     "GradientInterpolationNotDrawn",
     "gradient-interpolation-not-drawn",
 );
-const ALL: [(&str, &str); 5] = [TARGET, HIDDEN, FIELD, TOKEN, GRADIENT];
+const PROP: (&str, &str) = ("OverridePropertyMissing", "override-property-missing");
+const ALL: [(&str, &str); 6] = [PROP, TARGET, HIDDEN, FIELD, TOKEN, GRADIENT];
 
 const TOKENS: &str = r#"tokens "T" modes=[light, dark] {
     float half = 0.5
@@ -111,8 +112,15 @@ fn an_override_without_a_target_is_reported() {
     assert!(close.ends_with("did you mean `chip.label`?"), "{close}");
     let name = only(&source(r#"override "Label" text="x""#), TARGET, "s.c");
     assert!(name.ends_with("did you mean `chip.label`?"), "{name}");
-    let prop = only(&source(r#"override "@prop:gone" text="x""#), TARGET, "s.c");
-    assert!(prop.contains("`@prop:gone`"), "{prop}");
+    let prop = only(&source(r#"override "@prop:gone" text="x""#), PROP, "s.c");
+    assert_eq!(
+        prop,
+        "override `@prop:gone` has no effect: the component there has no property `gone`"
+    );
+    let untied = r#"component "Tag" id="tag" w=80 h=24 { prop "tone" type=text default="a" }"#;
+    let screen = r#"instance "tag" id="s.c" { override "@prop:tone" text="b" }"#;
+    let untied = only(&design(untied, screen), PROP, "s.c");
+    assert!(untied.contains("no layer there takes"), "{untied}");
     let nested = only(
         &source(r#"override "chip.x/deep" visible=false"#),
         TARGET,
@@ -194,6 +202,43 @@ fn components_that_no_page_shows_are_checked_too() {
     assert_eq!(issues[0].node_id.as_deref(), Some("row.chip"));
     assert_eq!(drawn(&engine, false).len(), 1);
     assert_eq!(drawn(&engine, true), [], "the target does not use it");
+}
+
+#[test]
+fn a_property_is_found_by_name_and_by_id_in_both_paths() {
+    let badge = |name: &str, link: &str| {
+        format!(
+            r##"component "Badge" id="badge" w=80 h=24 {{
+    prop "{name}" type=text default="New"
+    text "New" id="badge.label" size=14 fill=#000000 {{ prop-ref TEXT_DATA="{link}" }}
+  }}"##
+        )
+    };
+    let screen = |ov: &str| format!("instance \"badge\" id=\"s.b\" {{ {ov} }}");
+    let pixels = |name: &str, link: &str, ov: &str| {
+        let source = design(&badge(name, link), &screen(ov));
+        assert_eq!(reported(&source), [], "{name} {link} {ov}");
+        let (_dir, engine) = project(&source);
+        let req = RenderRequest {
+            backend: RenderBackend::Cpu,
+            ..RenderRequest::default()
+        };
+        let compiled = engine.render(FILE, Some("s"), &req).expect("render");
+        let direct = engine.render_direct(FILE, Some("s"), &req).expect("direct");
+        assert_eq!(
+            compiled.output.png_bytes, direct.output.png_bytes,
+            "{name} {link} {ov}"
+        );
+        direct.output.png_bytes
+    };
+    let default = pixels("label#1:5", "1:5", "");
+    let hot = pixels("label#1:5", "1:5", r#"override "badge.label" text="Hot""#);
+    assert_ne!(default, hot);
+    let by_name = r#"override "@prop:label" text="Hot""#;
+    assert_eq!(pixels("label#1:5", "1:5", by_name), hot);
+    assert_eq!(pixels("label", "label", by_name), hot);
+    let by_id = r#"override "@prop:1:5" text="Hot""#;
+    assert_eq!(pixels("label#1:5", "1:5", by_id), hot);
 }
 
 #[test]

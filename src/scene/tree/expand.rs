@@ -10,7 +10,7 @@ use crate::limits::DesignLimits;
 
 use super::inherit::{ComponentChange, adopt_stroke_geometry};
 use super::inherit_component_properties;
-use super::override_use::{OverrideOrigin, OverrideUses};
+use super::override_use::{OverrideOrigin, OverrideUses, with_property_ids};
 use super::query::{
     OverrideFlags, ScopedOverride, apply_matching_overrides, build_nested_overrides,
     empty_slot_override_name, select_component_variant,
@@ -539,14 +539,12 @@ impl<'a> ExpandCtx<'a> {
             }
             is_kept
         });
-        let combined_overrides: Rc<[ScopedOverride]> = Rc::from(combined_overrides);
-
         let resolved_comp = match target_node.kind {
             NodeKind::Component => target_node,
             NodeKind::ComponentSet => select_component_variant(
                 self.doc,
                 target_node,
-                combined_overrides.as_ref(),
+                &combined_overrides,
                 Some(&inst_id),
                 Some(&mut self.diagnostics),
             )?,
@@ -558,6 +556,11 @@ impl<'a> ExpandCtx<'a> {
             }
         };
 
+        let is_from_outside = combined_overrides.len() > local_count;
+        let combined_overrides: Rc<[ScopedOverride]> = Rc::from(with_property_ids(
+            combined_overrides,
+            &[target_node, resolved_comp],
+        ));
         for own in combined_overrides.iter() {
             if matches!(own.value, OverrideValue::Property(_))
                 && declares_property(&[target_node, resolved_comp], &own.target_path)
@@ -591,9 +594,7 @@ impl<'a> ExpandCtx<'a> {
         }
         let change = if input.comp_swapped {
             ComponentChange::Swapped(self.definition_component(input.inst_node)?)
-        } else if target_node.kind == NodeKind::ComponentSet
-            && combined_overrides.len() > local_count
-        {
+        } else if target_node.kind == NodeKind::ComponentSet && is_from_outside {
             // Only an override from outside the instance can select another variant.
             self.definition_component(input.inst_node)?
                 .filter(|own| own.id != resolved_comp.id)

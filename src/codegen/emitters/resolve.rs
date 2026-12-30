@@ -1,7 +1,7 @@
 use crate::ir::{
     AkDesignDocument, BindingField, ColorRgba, CornerRadii, NodeRecord, OccurrenceId, Padding,
-    Paint, PaintKind, ResolvedView, SharedStyle, TextPaintSource, TextStyle, VariableValue,
-    binding_covers_field, normalize_f32, text_paint_source,
+    Paint, PaintKind, ResolvedView, SharedStyle, TextPaintSource, TextStyle, TokenAlpha,
+    VariableValue, binding_covers_field, normalize_f32, split_ref, text_paint_source,
 };
 
 use super::{EmitCtx, TargetFramework, lookup_token_in_map};
@@ -535,6 +535,36 @@ fn color_is_translucent(c: ColorRgba) -> bool {
     ((c.a.clamp(0.0, 1.0) * 255.0).round() as u8) < u8::MAX
 }
 
+fn gpui_color(raw: &str, is_translucent: bool) -> String {
+    let constructor = if is_translucent { "rgba" } else { "rgb" };
+    format!("gpui::{constructor}({raw})")
+}
+
+fn format_faded_token(ctx: &EmitCtx<'_>, token: &str, alpha: TokenAlpha) -> String {
+    let raw = ctx.format_token(token);
+    let factor = alpha.factor();
+    match ctx.framework {
+        TargetFramework::Gpui => {
+            let own = lookup_token_in_map(&ctx.occurrence_token_values, token)
+                .or_else(|| lookup_token_in_map(&ctx.resolved.tokens.values, token));
+            let is_translucent =
+                matches!(own, Some(VariableValue::Color(c)) if color_is_translucent(*c));
+            let color = gpui_color(&raw, is_translucent);
+            format!("gpui::Hsla::from({color}).opacity({factor:?})")
+        }
+        // Tailwind takes a bare modifier for whole percentages only.
+        TargetFramework::ReactTailwind => match alpha.percent_text() {
+            percent if percent.contains('.') => format!("[{raw}]/[{percent}%]"),
+            percent => format!("[{raw}]/{percent}"),
+        },
+        TargetFramework::SwiftUi => format!("{raw}.opacity({factor:?})"),
+        TargetFramework::KotlinCompose => {
+            format!("{raw}.copy(alpha = {raw}.alpha * {factor:?}f)")
+        }
+    }
+}
+
+/// The colour as an expression of the framework; for Tailwind, the part of a class after `bg-` or `text-`.
 pub(super) fn format_color_spec(
     ctx: &mut EmitCtx<'_>,
     occ_id: &OccurrenceId,
@@ -547,6 +577,17 @@ pub(super) fn format_color_spec(
             style_slot,
         } => {
             let key_refs: Vec<&str> = prop_keys.iter().map(String::as_str).collect();
+            let (token, alpha) = match split_ref(token) {
+                Ok(parts) => parts,
+                Err(error) => {
+                    ctx.diagnostics.push(error.to_string());
+                    return format_unbound_color(ctx.framework, TRANSPARENT);
+                }
+            };
+            if let Some(alpha) = alpha {
+                ctx.record_faded_token(occ_id, &key_refs, style_slot.as_deref(), token, alpha);
+                return format_faded_token(ctx, token, alpha);
+            }
             let raw = ctx.format_token_and_record(occ_id, &key_refs, style_slot.as_deref(), token);
             if ctx.framework == TargetFramework::Gpui {
                 let resolved_val = ctx
@@ -556,11 +597,9 @@ pub(super) fn format_color_spec(
                     resolved_val,
                     Some(VariableValue::Color(c)) if color_is_translucent(*c)
                 );
-                if is_translucent {
-                    format!("gpui::rgba({raw})")
-                } else {
-                    format!("gpui::rgb({raw})")
-                }
+                gpui_color(&raw, is_translucent)
+            } else if ctx.framework == TargetFramework::ReactTailwind {
+                format!("[{raw}]")
             } else {
                 raw
             }
@@ -583,7 +622,7 @@ fn format_unbound_color(framework: TargetFramework, c: ColorRgba) -> String {
                 format!("rgba(0x{r:02x}{g:02x}{b:02x}{a:02x})")
             }
         }
-        TargetFramework::ReactTailwind => c.to_hex_string(),
+        TargetFramework::ReactTailwind => format!("[{}]", c.to_hex_string()),
         TargetFramework::SwiftUi => format!("Color(hex: \"{}\")", c.to_hex_string()),
         TargetFramework::KotlinCompose => format!("Color(0x{a:02x}{r:02x}{g:02x}{b:02x})"),
     }

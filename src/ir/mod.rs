@@ -37,8 +37,6 @@ pub mod text;
 pub mod text_link;
 pub mod text_list;
 pub mod text_paint;
-// The lanes for `$token/alpha` use the rest; drop the attribute once they are merged.
-#[allow(dead_code)]
 mod token_alpha;
 pub mod variable;
 pub mod vector_blobs;

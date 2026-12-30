@@ -636,6 +636,7 @@ fn property_value_wire_types_and_project_limits_contracts() {
         id: "p1".into(),
         name: "Page 1".into(),
         background: None,
+        background_token: None,
         root_children: vec!["n1".into()],
     });
     assert!(!summary.to_compact_string().is_empty());
@@ -725,6 +726,7 @@ fn diff_value_summaries_reject_extra_fields_without_loss() {
         id: "p1".into(),
         name: "Page 1".into(),
         background: None,
+        background_token: None,
         root_children: vec!["n1".into()],
     };
     let page_exact_json = serde_json::to_string(&page_exact).expect("ser page summary");
@@ -812,6 +814,7 @@ fn diff_value_summaries_reject_extra_fields_without_loss() {
         id: "p2".into(),
         name: "Page 2".into(),
         background: Some(ColorRgba::new(0.25, 0.5, 0.75, 1.0).into()),
+        background_token: None,
         root_children: vec![],
     };
     let page_bg_exact_dv: DiffValue =

@@ -1,7 +1,7 @@
 mod conflict_values;
 mod guid_reconcile;
 mod index;
-mod invariants;
+pub(crate) mod invariants;
 mod node_fields;
 mod node_values;
 mod order;
@@ -13,8 +13,6 @@ mod variants;
 
 pub use conflict_values::{MergeConflict, MergeResult};
 pub use invariants::{validate_document_invariants, validate_document_invariants_with_limits};
-
-pub(crate) use invariants::{collect_node_token_refs, collect_paint_token_refs};
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -736,10 +734,9 @@ pub fn merge_scenes_with_budget_and_limits(
     preserve_referenced_deleted_tokens(
         &merged_nodes,
         &styles,
+        &pages,
         &mut collections,
-        &base_n.collections,
-        &ours_n.collections,
-        &theirs_n.collections,
+        [&base_n, &ours_n, &theirs_n].map(|doc| &doc.collections),
         &mut state,
     );
 

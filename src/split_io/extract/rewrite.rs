@@ -3,9 +3,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::{classify_validated_module_path, validate_extraction_dag_edge, validate_use_aliases};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, ParsedModule,
-    SourceId, SplitProject, UseDecl,
+    ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, ParsedModule, SourceId, SplitProject,
+    UseDecl,
 };
+use crate::split_io::token_refs::node_token_refs;
+use crate::vcs::token_refs::ref_base;
 
 pub(super) fn validate_no_unresolved_local_dependencies(
     extracted_root_id: &NodeId,
@@ -86,7 +88,7 @@ pub(super) fn validate_no_unresolved_local_dependencies(
     }
 
     let is_local_token = |raw: &str| -> bool {
-        let clean = raw.strip_prefix('$').unwrap_or(raw);
+        let clean = ref_base(raw.strip_prefix('$').unwrap_or(raw));
         if clean.is_empty() {
             return false;
         }
@@ -115,13 +117,7 @@ pub(super) fn validate_no_unresolved_local_dependencies(
         local_styles.contains(clean)
     };
     for node in extracted_nodes.values() {
-        let mut uses_local_tok = false;
-        visit_node_token_refs(node, &mut |raw| {
-            if is_local_token(raw) {
-                uses_local_tok = true;
-            }
-        });
-        uses_local_tok = uses_local_tok
+        let uses_local_tok = node_token_refs(node).into_iter().any(is_local_token)
             || node
                 .pinned_modes
                 .keys()
@@ -390,61 +386,6 @@ fn is_override_value_eligible(node: &NodeRecord, value: &OverrideValue) -> bool 
     }
 }
 
-fn visit_paint_token_refs(paint: &Paint, f: &mut impl FnMut(&str)) {
-    match &paint.kind {
-        PaintKind::Solid {
-            token_ref: Some(tok),
-            ..
-        } => f(tok),
-        PaintKind::GradientLinear { stops, .. }
-        | PaintKind::GradientRadial { stops, .. }
-        | PaintKind::GradientAngular { stops, .. }
-        | PaintKind::GradientDiamond { stops, .. } => {
-            for stop in stops {
-                if let Some(tok) = &stop.token_ref {
-                    f(tok);
-                }
-            }
-        }
-        PaintKind::Solid {
-            token_ref: None, ..
-        }
-        | PaintKind::Image { .. }
-        | PaintKind::Pattern { .. }
-        | PaintKind::Video { .. }
-        | PaintKind::Custom { .. } => {}
-    }
-}
-
-fn visit_node_token_refs(node: &NodeRecord, f: &mut impl FnMut(&str)) {
-    for val in node.variable_bindings.fields.values() {
-        f(val);
-    }
-    for paint in &node.fills {
-        visit_paint_token_refs(paint, f);
-    }
-    for stroke in &node.strokes {
-        visit_paint_token_refs(&stroke.paint, f);
-    }
-    if let Some(text) = &node.text {
-        if let Some(tok) = &text.default_style.color_token {
-            f(tok);
-        }
-        for run in &text.runs {
-            if let Some(tok) = &run.style.color_token {
-                f(tok);
-            }
-        }
-    }
-    for ov in &node.instance_overrides {
-        if let OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) = &ov.value {
-            for paint in paints {
-                visit_paint_token_refs(paint, f);
-            }
-        }
-    }
-}
-
 pub(super) fn collect_and_validate_extracted_uses(
     project: &SplitProject,
     node_id: &NodeId,
@@ -474,10 +415,10 @@ pub(super) fn collect_and_validate_extracted_uses(
                 }
             }
         }
-        visit_node_token_refs(node, &mut |raw| {
-            let clean = raw.strip_prefix('$').unwrap_or(raw);
+        for raw in node_token_refs(node) {
+            let clean = ref_base(raw.strip_prefix('$').unwrap_or(raw));
             if clean.is_empty() {
-                return;
+                continue;
             }
             if let Some((prefix, _)) = clean.split_once('.')
                 && let Some(&owner_alias) = owner_aliases.get(prefix)
@@ -486,7 +427,7 @@ pub(super) fn collect_and_validate_extracted_uses(
             } else {
                 needs_unqualified_tokens = true;
             }
-        });
+        }
         for style_ref in node.style_refs.values() {
             let clean = style_ref.strip_prefix('@').unwrap_or(style_ref.as_str());
             if clean.is_empty() {

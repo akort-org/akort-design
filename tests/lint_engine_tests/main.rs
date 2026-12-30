@@ -8,4 +8,7 @@ mod overlaps;
 mod regressions;
 mod rules_contrast;
 mod rules_contrast_components;
+#[path = "../fixtures/shadow_document.rs"]
+mod shadow_document;
+mod token_alpha;
 mod token_lint;

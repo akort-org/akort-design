@@ -4,6 +4,7 @@ use crate::ir::{
     BindingField, ColorRgba, CornerRadii, NodeId, NodeKind, NodeRecord, Padding, Paint, PaintKind,
     TextPaintSource, effective_binding, node_text_paint_source, normalize_f64, text_paint_source,
 };
+use crate::vcs::token_refs::shown_ref;
 
 use super::Projector;
 use super::model::{
@@ -33,13 +34,13 @@ pub(super) fn flatten_fills(fills: &[Paint], tokens: &TokenTable) -> Option<Stri
         }
         if let PaintKind::Solid { color, token_ref } = &paint.kind {
             if let Some(tok) = token_ref.as_deref()
-                && let Some((key, resolved_alpha)) = tokens.lookup_color_with_alpha(tok)
+                && let Some((fill, resolved_alpha)) = tokens.lookup_fill(tok)
             {
                 let effective_a = resolved_alpha.clamp(0.0, 1.0) * paint.opacity.clamp(0.0, 1.0);
                 if !resolved_alpha.is_finite() || effective_a <= 0.0 {
                     continue;
                 }
-                return Some(format!("${key}"));
+                return Some(fill);
             }
             if !color.r.is_finite()
                 || !color.g.is_finite()
@@ -367,8 +368,8 @@ impl<'a> Projector<'a> {
         id: &str,
     ) -> Option<String> {
         if let Some(token) = token {
-            if let Some((key, alpha)) = self.tokens.lookup_color_with_alpha(token) {
-                return (alpha.is_finite() && alpha > 0.0).then(|| format!("${key}"));
+            if let Some((fill, alpha)) = self.tokens.lookup_fill(token) {
+                return (alpha.is_finite() && alpha > 0.0).then_some(fill);
             }
             let substitute = if color.is_some() {
                 "used its literal color"
@@ -376,7 +377,8 @@ impl<'a> Projector<'a> {
                 "fill omitted"
             };
             self.warnings.push(format!(
-                "text layer `{id}` color token `{token}` is not in the token table; {substitute}"
+                "text layer `{id}` color token `{}` is not in the token table; {substitute}",
+                shown_ref(token)
             ));
         }
         color

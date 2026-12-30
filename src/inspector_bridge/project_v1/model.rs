@@ -5,7 +5,8 @@ use std::rc::Rc;
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{
-    AkDesignDocument, LayoutBox, NodeId, NodeRecord, OccurrenceId, OverrideValue, SourceId,
+    AkDesignDocument, ColorRgba, LayoutBox, NodeId, NodeRecord, OccurrenceId, OverrideValue,
+    SourceId, split_ref,
 };
 use crate::limits::MAX_NODES;
 
@@ -200,7 +201,7 @@ impl IdRegistry {
 pub(super) struct TokenTable {
     pub(super) tokens: TokensJson,
     pub(super) color_ref_to_key: BTreeMap<String, String>,
-    pub(super) color_key_to_alpha: BTreeMap<String, f32>,
+    pub(super) color_by_key: BTreeMap<String, ColorRgba>,
 }
 
 impl TokenTable {
@@ -223,10 +224,15 @@ impl TokenTable {
         self.color_ref_to_key.get(&sanitized).map(String::as_str)
     }
 
-    pub(super) fn lookup_color_with_alpha(&self, raw_ref: &str) -> Option<(&str, f32)> {
-        let key = self.lookup_color_key(raw_ref)?;
-        let alpha = self.color_key_to_alpha.get(key).copied()?;
-        Some((key, alpha))
+    /// The fill that stands for a reference, and its alpha; v1 names whole tokens only, so a faded one becomes its colour.
+    pub(super) fn lookup_fill(&self, raw_ref: &str) -> Option<(String, f32)> {
+        let (base, alpha) = split_ref(raw_ref).ok()?;
+        let key = self.lookup_color_key(base)?;
+        let color = *self.color_by_key.get(key)?;
+        Some(match alpha.map(|alpha| alpha.apply(color)) {
+            Some(faded) => (faded.to_hex_string(), faded.a),
+            None => (format!("${key}"), color.a),
+        })
     }
 }
 

@@ -6,7 +6,7 @@ use crate::ir::{
     AkDesignDocument, ComponentRef, Effect, EffectDetails, EffectKind, EffectKindDetails,
     GradientShape, GradientStop, NodeDetails, NodeId, NodeKind, NodeRecord, OccurrenceId, Paint,
     PaintDetails, PaintKind, PaintKindDetails, ResolvedView, SourceSpan, StopDetails, Stroke,
-    StrokeDetails, Transform2D, TypographyDetails, exotic_effect_name,
+    StrokeDetails, Transform2D, TypographyDetails, exotic_effect_name, shown_ref,
 };
 use crate::layout::{ResolvedOccurrence, allow_style_slot, binding_fallback_keys};
 use crate::raster::{TextPaintPlan, first_solid_fill_color, plan_text_paint};
@@ -47,7 +47,7 @@ fn paint_details(paint: &Paint) -> PaintDetails {
     let kind = match &paint.kind {
         PaintKind::Solid { color, token_ref } => PaintKindDetails::Solid {
             color: *color,
-            token: token_ref.clone(),
+            token: token_ref.as_deref().map(shown_ref),
         },
         PaintKind::GradientLinear {
             stops, transform, ..
@@ -95,7 +95,7 @@ fn gradient_details(
             .map(|stop| StopDetails {
                 position: stop.position,
                 color: stop.color,
-                token: stop.token_ref.clone(),
+                token: stop.token_ref.as_deref().map(shown_ref),
             })
             .collect(),
         transform,
@@ -235,6 +235,10 @@ fn collect_tokens(node: &NodeRecord) -> BTreeMap<String, String> {
                     .or_insert_with(|| token.clone());
             }
         }
+    }
+    // Everyone who reads the details reads them as text.
+    for token in tokens.values_mut() {
+        *token = shown_ref(token);
     }
     tokens
 }

@@ -10,7 +10,14 @@ use crate::kiwi::schema_table::{
 };
 use crate::split_io::sha256_canonical_json;
 
-use super::{DigestMode, LEGACY_DIGEST_MODES, legacy_style_candidates, node_digest};
+use crate::split_io::token_refs::unbind_node_shadows;
+
+use super::{
+    DigestMode, LEGACY_DIGEST_MODES, compute_style_digests, legacy_style_candidates, node_digest,
+};
+
+/// The first text level whose baselines hold the tokens of shadows.
+const SHADOW_TOKEN_LEVEL: u32 = 14;
 
 /// Matches baselines written by older versions, which costs some more digests per node that is asked for.
 pub(crate) struct LegacyDigestMatcher<'a> {
@@ -42,26 +49,73 @@ impl<'a> LegacyDigestMatcher<'a> {
         {
             return true;
         }
-        // Before text level 13 the percentage of a Figma file had the key of the fraction.
-        let mut older = node.clone();
-        let fields = &mut older.variable_bindings.fields;
-        let Some(token) = fields.remove(OPACITY_PERCENT_KEY) else {
-            return false;
-        };
-        fields.insert("opacity".to_owned(), token);
-        let modes = LEGACY_DIGEST_MODES.into_iter();
-        modes
-            .chain([DigestMode::Current])
-            .any(|mode| matches(&older, mode))
+        let renamed = with_older_opacity_key(node);
+        let unbound = [Some(node), renamed.as_ref()].map(|own| {
+            let mut own = own.filter(|_| lacks_shadow_tokens(doc))?.clone();
+            unbind_node_shadows(&mut own).then_some(own)
+        });
+        let older = renamed.iter().chain(unbound.iter().flatten());
+        older.into_iter().any(|older| {
+            let modes = LEGACY_DIGEST_MODES.into_iter();
+            modes
+                .chain([DigestMode::Current])
+                .any(|mode| matches(older, mode))
+        })
     }
 
     pub(crate) fn style_matches(&mut self, key: &str, baseline: &str) -> bool {
         let (doc, schema) = (self.doc, &mut self.schema);
         self.styles
-            .get_or_insert_with(|| legacy_style_candidates(doc, schema))
+            .get_or_insert_with(|| {
+                let mut all = legacy_style_candidates(doc, &doc.styles, schema);
+                for (key, digests) in unbound_style_candidates(doc, schema) {
+                    all.entry(key).or_default().extend(digests);
+                }
+                all
+            })
             .get(key)
             .is_some_and(|candidates| candidates.iter().any(|d| d == baseline))
     }
+}
+
+/// Whether the baselines of `doc` were taken before an import read the tokens of shadows.
+fn lacks_shadow_tokens(doc: &AkDesignDocument) -> bool {
+    let preserved = doc.preserved.as_deref();
+    preserved.is_some_and(|own| own.text_level < SHADOW_TOKEN_LEVEL)
+}
+
+/// Before text level 13 the percentage of a Figma file had the key of the fraction.
+fn with_older_opacity_key(node: &NodeRecord) -> Option<NodeRecord> {
+    let token = node.variable_bindings.fields.get(OPACITY_PERCENT_KEY)?;
+    let mut older = node.clone();
+    let fields = &mut older.variable_bindings.fields;
+    fields.insert("opacity".to_owned(), token.clone());
+    fields.remove(OPACITY_PERCENT_KEY);
+    Some(older)
+}
+
+/// The digests, in every mode, of the styles with bound shadows as an older version read them.
+fn unbound_style_candidates(
+    doc: &AkDesignDocument,
+    schema: &mut LegacyRawSchema<'_>,
+) -> BTreeMap<String, Vec<String>> {
+    let is_bound = |style: &SharedStyle| style.effects.iter().any(|own| own.color_token.is_some());
+    let styles = doc.styles.iter().filter(|(_, style)| is_bound(style));
+    let styles: BTreeMap<String, SharedStyle> = styles
+        .filter(|_| lacks_shadow_tokens(doc))
+        .map(|(key, style)| {
+            let mut style = style.clone();
+            for effect in &mut style.effects {
+                effect.color_token = None;
+            }
+            (key.clone(), style)
+        })
+        .collect();
+    let mut all = legacy_style_candidates(doc, &styles, schema);
+    for (key, digest) in compute_style_digests(doc, &styles, DigestMode::Current, schema) {
+        all.entry(key).or_default().push(digest);
+    }
+    all
 }
 
 pub(super) struct LegacyRawSchema<'a> {
@@ -338,4 +392,87 @@ pub(super) fn hash_style_legacy_raw(
         }
     }
     Some(sha256_canonical_json(&root))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::ColorRgba;
+    use crate::split_io::compute_baseline_digests;
+
+    fn shadow(alpha: f32, token: Option<&str>) -> Effect {
+        Effect {
+            visible: true,
+            blend_mode: Default::default(),
+            kind: EffectKind::DropShadow {
+                color: ColorRgba::new(0.0, 0.0, 0.0, alpha),
+                offset_x: 0.0,
+                offset_y: 1.0,
+                radius: 2.0,
+                spread: 0.0,
+                show_shadow_behind_node: false,
+            },
+            color_token: token.map(str::to_owned),
+        }
+    }
+
+    /// A node and a style with one shadow, beside data of a text of `level`.
+    fn document(effect: &Effect, opacity_key: &str, level: u32) -> AkDesignDocument {
+        let mut node = NodeRecord {
+            id: NodeId::new("card"),
+            effects: vec![effect.clone()],
+            ..NodeRecord::default()
+        };
+        let fields = &mut node.variable_bindings.fields;
+        fields.insert(opacity_key.to_owned(), "t.half".to_owned());
+        let style = SharedStyle {
+            effects: vec![effect.clone()],
+            kind: crate::ir::SharedStyleKind::Effect,
+            ..SharedStyle::default()
+        };
+        let preserved = PreservedFigData {
+            text_level: level,
+            ..PreservedFigData::default()
+        };
+        AkDesignDocument {
+            nodes: BTreeMap::from([(node.id.clone(), node)]),
+            styles: BTreeMap::from([("raised".to_owned(), style)]),
+            preserved: Some(preserved.into()),
+            ..AkDesignDocument::default()
+        }
+    }
+
+    /// Whether the node and the style of `new` match the baselines of `old`.
+    fn matches(old: &AkDesignDocument, new: &AkDesignDocument) -> (bool, bool) {
+        let old = compute_baseline_digests(old);
+        let id = NodeId::new("card");
+        let mut matcher = LegacyDigestMatcher::new(new);
+        (
+            matcher.node_matches(&id, &old.nodes[&id]),
+            matcher.style_matches("raised", &old.styles["raised"]),
+        )
+    }
+
+    #[test]
+    fn a_bound_shadow_matches_the_baseline_that_did_not_read_its_token() {
+        let bound = shadow(0.5, Some("t.ink"));
+        for key in ["opacity", OPACITY_PERCENT_KEY] {
+            let old = document(&shadow(0.5, None), "opacity", 12);
+            assert_eq!(matches(&old, &document(&bound, key, 12)), (true, true));
+            let changed = document(&shadow(0.6, Some("t.ink")), key, 12);
+            assert_eq!(matches(&old, &changed), (false, false), "{key}");
+        }
+        // Without a bound shadow the older key alone still matches.
+        let old = document(&shadow(0.5, None), "opacity", 12);
+        let renamed = document(&shadow(0.5, None), OPACITY_PERCENT_KEY, 12);
+        assert!(matches(&old, &renamed).0);
+    }
+
+    #[test]
+    fn a_token_that_is_new_in_a_current_text_is_a_change() {
+        let old = document(&shadow(0.5, None), "opacity", SHADOW_TOKEN_LEVEL);
+        let bound = shadow(0.5, Some("t.ink"));
+        let new = document(&bound, "opacity", SHADOW_TOKEN_LEVEL);
+        assert_eq!(matches(&old, &new), (false, false));
+    }
 }

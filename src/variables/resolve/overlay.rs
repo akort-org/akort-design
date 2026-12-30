@@ -3,11 +3,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, ColorRgba, SharedStyle, ThemeOverlay, TokenAlpha,
-    VariableCollection, VariableDef, VariableType, VariableValue, authored_ref, encode_ref,
-    normalize_f32, split_ref,
+    VariableCollection, VariableDef, VariableType, VariableValue, encode_ref, normalize_f32,
+    split_ref,
 };
 
 use super::DiagSink;
+
+pub(crate) use crate::ir::shown_ref;
 
 pub fn parse_token_override_value(
     raw: &str,
@@ -451,14 +453,6 @@ pub(crate) struct TokenTarget {
     pub(crate) collection: String,
     pub(crate) name: String,
     pub(crate) alpha: Option<TokenAlpha>,
-}
-
-/// A reference for a message: `$brand/20%` with an alpha, else as it is stored.
-pub(crate) fn shown_ref(reference: &str) -> String {
-    match split_ref(reference) {
-        Ok((_, Some(_))) => authored_ref(reference),
-        Ok((_, None)) | Err(_) => reference.to_owned(),
-    }
 }
 
 /// The variable that an alias names, whatever alpha it puts on it; [`alias_target`] tells both.

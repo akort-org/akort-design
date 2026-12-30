@@ -751,6 +751,8 @@ pub struct PageSummary {
     pub id: String,
     pub name: String,
     pub background: Option<SummaryColorRgba>,
+    /// The background variable as its author writes it, such as `$theme.bg/50%`.
+    pub background_token: Option<String>,
     pub root_children: Vec<String>,
 }
 
@@ -764,8 +766,12 @@ impl PageSummary {
 
 impl Serialize for PageSummary {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut s = serializer.serialize_struct("PageSummary", 4)?;
+        let fields = 4 + usize::from(self.background_token.is_some());
+        let mut s = serializer.serialize_struct("PageSummary", fields)?;
         s.serialize_field("background", &self.background)?;
+        if let Some(token) = &self.background_token {
+            s.serialize_field("background_token", token)?;
+        }
         s.serialize_field("id", &self.id)?;
         s.serialize_field("name", &self.name)?;
         s.serialize_field("root_children", &self.root_children)?;
@@ -775,7 +781,13 @@ impl Serialize for PageSummary {
 
 impl<'de> Deserialize<'de> for PageSummary {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        const FIELDS: &[&str] = &["background", "id", "name", "root_children"];
+        const FIELDS: &[&str] = &[
+            "background",
+            "background_token",
+            "id",
+            "name",
+            "root_children",
+        ];
         struct V;
         impl<'de> Visitor<'de> for V {
             type Value = PageSummary;
@@ -784,6 +796,7 @@ impl<'de> Deserialize<'de> for PageSummary {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let (mut id, mut name, mut bg, mut kids) = (None, None, None, None);
+                let mut token = None;
                 while let Some(k) = map.next_key::<String>()? {
                     match k.as_str() {
                         "id" => set_once(&mut id, "id", map.next_value()?)?,
@@ -791,6 +804,9 @@ impl<'de> Deserialize<'de> for PageSummary {
                         "background" => {
                             let c = map.next_value::<Option<SummaryColorRgba>>()?;
                             set_once(&mut bg, "background", c)?;
+                        }
+                        "background_token" => {
+                            set_once(&mut token, "background_token", map.next_value()?)?;
                         }
                         "root_children" => set_once(&mut kids, "root_children", map.next_value()?)?,
                         other => return Err(de::Error::unknown_field(other, FIELDS)),
@@ -800,6 +816,7 @@ impl<'de> Deserialize<'de> for PageSummary {
                     id: req(id, "id")?,
                     name: req(name, "name")?,
                     background: req(bg, "background")?,
+                    background_token: token.flatten(),
                     root_children: req(kids, "root_children")?,
                 })
             }

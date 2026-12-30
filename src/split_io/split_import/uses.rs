@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, ParsedModule,
-    UseDecl, is_file_reference,
+    ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, ParsedModule, UseDecl,
+    is_file_reference,
+};
+use crate::split_io::token_refs::{
+    edit_node_token_refs, edit_page_token_refs, edit_ref_base, page_token_refs,
 };
 use crate::split_io::{
     TOKENS_MODULE, is_tokens_module, module_alias_from_path, node_uses_tokens_or_styles,
@@ -67,72 +70,17 @@ pub(crate) fn qualify_style_ref(
     }
 }
 
-fn qualify_paint_tokens(
-    paint: &mut Paint,
-    tok_alias: &str,
-    known_aliases: &BTreeSet<String>,
-    token_collections: &BTreeSet<String>,
-) {
-    match &mut paint.kind {
-        PaintKind::Solid { token_ref, .. } => {
-            if let Some(tok) = token_ref {
-                *tok = qualify_token_ref(tok, tok_alias, known_aliases, token_collections);
-            }
-        }
-        PaintKind::GradientLinear { stops, .. }
-        | PaintKind::GradientRadial { stops, .. }
-        | PaintKind::GradientAngular { stops, .. }
-        | PaintKind::GradientDiamond { stops, .. } => {
-            for stop in stops {
-                if let Some(tok) = &mut stop.token_ref {
-                    *tok = qualify_token_ref(tok, tok_alias, known_aliases, token_collections);
-                }
-            }
-        }
-        PaintKind::Image { .. }
-        | PaintKind::Pattern { .. }
-        | PaintKind::Video { .. }
-        | PaintKind::Custom { .. } => {}
-    }
-}
-
 fn qualify_node_tokens_and_styles(
     node: &mut NodeRecord,
     tok_alias: &str,
     known_aliases: &BTreeSet<String>,
     token_collections: &BTreeSet<String>,
 ) {
-    for val in node.variable_bindings.fields.values_mut() {
-        *val = qualify_token_ref(val, tok_alias, known_aliases, token_collections);
-    }
-    for paint in &mut node.fills {
-        qualify_paint_tokens(paint, tok_alias, known_aliases, token_collections);
-    }
-    for stroke in &mut node.strokes {
-        qualify_paint_tokens(
-            &mut stroke.paint,
-            tok_alias,
-            known_aliases,
-            token_collections,
-        );
-    }
-    if let Some(text) = &mut node.text {
-        if let Some(tok) = &mut text.default_style.color_token {
-            *tok = qualify_token_ref(tok, tok_alias, known_aliases, token_collections);
-        }
-        for run in &mut text.runs {
-            if let Some(tok) = &mut run.style.color_token {
-                *tok = qualify_token_ref(tok, tok_alias, known_aliases, token_collections);
-            }
-        }
-    }
-    for ov in &mut node.instance_overrides {
-        if let OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) = &mut ov.value {
-            for paint in paints {
-                qualify_paint_tokens(paint, tok_alias, known_aliases, token_collections);
-            }
-        }
-    }
+    edit_node_token_refs(node, &mut |token| {
+        edit_ref_base(token, |base| {
+            qualify_token_ref(base, tok_alias, known_aliases, token_collections)
+        });
+    });
     for style_val in node.style_refs.values_mut() {
         *style_val = qualify_style_ref(style_val, tok_alias, known_aliases);
     }
@@ -175,11 +123,12 @@ pub(crate) fn wire_module_uses(
         let mut symbol_only_component_paths: BTreeSet<String> = BTreeSet::new();
 
         if has_tokens
-            && module
+            && (module
                 .document
                 .nodes
                 .values()
                 .any(node_uses_tokens_or_styles)
+                || page_token_refs(&module.document.pages).next().is_some())
         {
             needed_paths.insert(TOKENS_MODULE.to_owned());
         }
@@ -292,6 +241,11 @@ pub(crate) fn wire_module_uses(
                     .filter(|u| u.module_path.starts_with("tokens/"))
                     .map(|u| u.alias.clone())
                     .collect();
+                edit_page_token_refs(&mut module_mut.document.pages, &mut |token| {
+                    edit_ref_base(token, |base| {
+                        qualify_token_ref(base, tok_alias, &known_token_aliases, &token_collections)
+                    });
+                });
                 for node in module_mut.document.nodes.values_mut() {
                     qualify_node_tokens_and_styles(
                         node,

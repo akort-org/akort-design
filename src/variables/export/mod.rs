@@ -11,7 +11,8 @@ use crate::ir::{
     AkDesignDocument, ResolvedTokens, ThemeOverlay, VariableDef, VariableType, VariableValue,
     normalize_f32, split_ref,
 };
-use crate::variables::resolve::{normalize_token_key, shown_ref};
+use crate::variables::resolve::normalize_token_key;
+use crate::vcs::token_refs::{ref_base, shown_ref};
 
 use self::css_gpui::{export_css, export_tailwind};
 use self::json_dtcg::{export_dtcg, export_json};
@@ -81,6 +82,7 @@ pub(crate) fn export_tokens_scoped(
     allowed_collections: Option<&BTreeSet<String>>,
     format: TokenExportFormat,
 ) -> DesignResult<String> {
+    // A resolved table holds colours; an alias left in it can name another token but not fade it.
     for (key, value) in &resolved.values {
         if let VariableValue::Alias { name, .. } = value
             && split_ref(name)?.1.is_some()
@@ -303,13 +305,13 @@ pub(super) fn tailwind_var_name_for_value(
     }
 }
 
-/// Compute the Tailwind v4 `@theme` CSS custom property name matching `TokenExportFormat::Tailwind`; an alpha on the reference is no part of it.
+/// Compute the Tailwind v4 `@theme` CSS custom property name matching `TokenExportFormat::Tailwind`; the alpha of a faded reference is no part of it.
 pub fn tailwind_css_var_name(
     doc: &AkDesignDocument,
     resolved: &ResolvedTokens,
     token_ref: &str,
 ) -> String {
-    let token_ref = split_ref(token_ref).map_or(token_ref, |(base, _)| base);
+    let token_ref = ref_base(token_ref);
     let normalized = normalize_token_key(token_ref);
     let with_dollar = format!("${normalized}");
     let found = resolved
@@ -474,3 +476,6 @@ pub(super) fn round_channel(c: f32) -> f64 {
     let rounded = (clamped * 10_000.0).round() / 10_000.0;
     if rounded == 0.0 { 0.0 } else { rounded }
 }
+
+#[cfg(test)]
+mod alpha_tests;

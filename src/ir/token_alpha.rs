@@ -223,6 +223,19 @@ pub(crate) fn authored_ref(reference: &str) -> String {
     }
 }
 
+/// The reference without its alpha; one that is malformed stays whole, so that no lookup finds it.
+pub(crate) fn ref_base(reference: &str) -> &str {
+    split_ref(reference).map_or(reference, |(base, _)| base)
+}
+
+/// A plain reference as it is stored, and a faded one as its author writes it.
+pub(crate) fn shown_ref(reference: &str) -> String {
+    match split_ref(reference) {
+        Ok((_, Some(_))) => authored_ref(reference),
+        Ok((_, None)) | Err(_) => reference.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -2,11 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::{AkDesignDocument, ResolvedTokens, ThemeOverlay, VariableValue};
+use crate::ir::{
+    AkDesignDocument, ResolvedTokens, ThemeOverlay, TokenAlpha, VariableValue, split_ref,
+};
 use crate::variables::resolve::{
     MAX_ALIAS_HOPS, build_override_map, collection_mode_ids, lookup_effective_raw_value,
     resolve_alias_target, resolve_collection_modes_with_overlay,
 };
+use crate::vcs::token_refs::ref_base;
 
 use super::{
     base_token_slug, contains_any, format_float, is_dimension_token, is_font_family_token,
@@ -42,16 +45,26 @@ impl CssExportCtx<'_> {
         {
             let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
             visited.insert((meta.collection.clone(), meta.name.clone()));
+            let mut fade: Option<TokenAlpha> = None;
             for _ in 0..MAX_ALIAS_HOPS {
+                let (base, alpha) = split_ref(&name)?;
+                if let Some(alpha) = alpha {
+                    fade = Some(fade.map_or(alpha, |own| own.multiply(alpha)));
+                }
                 let Ok((target_col, target_name)) =
-                    resolve_alias_target(self.doc, &collection, &name)
+                    resolve_alias_target(self.doc, &collection, base)
                 else {
                     break;
                 };
                 let target_key = format!("{target_col}.{target_name}");
                 if let Some(target_prop) = self.key_to_prop.get(&target_key) {
                     let target_matches = resolved_values.get(&target_key).is_some_and(|tv| {
-                        let mut a = tv.clone();
+                        let mut a = match (fade, tv) {
+                            (Some(alpha), VariableValue::Color(color)) => {
+                                VariableValue::Color(alpha.apply(*color))
+                            }
+                            _ => tv.clone(),
+                        };
                         let mut b = resolved_val.clone();
                         a.normalize();
                         b.normalize();
@@ -61,7 +74,12 @@ impl CssExportCtx<'_> {
                                     == is_dimension_token(&target_name))
                     });
                     if target_matches {
-                        return Ok(format!("var({target_prop})"));
+                        return Ok(match fade {
+                            Some(alpha) => format!(
+                                "color-mix(in srgb, var({target_prop}) {alpha}, transparent)"
+                            ),
+                            None => format!("var({target_prop})"),
+                        });
                     }
                     break;
                 }
@@ -172,7 +190,7 @@ fn infer_minimal_overlay(
                 &empty_overrides,
             ) {
                 Some(VariableValue::Alias { collection, name }) => {
-                    resolve_alias_target(doc, &collection, &name)
+                    resolve_alias_target(doc, &collection, ref_base(&name))
                         .ok()
                         .is_some_and(|(tc, tn)| differing.contains(&format!("{tc}.{tn}")))
                 }
@@ -424,7 +442,9 @@ fn format_tailwind_entry(
         VariableValue::Alias {
             collection: target_col,
             name: target_name,
-        } => format!("var(--{})", base_token_slug(target_col, target_name)),
+        } => {
+            format!("var(--{})", base_token_slug(target_col, target_name))
+        }
     };
     Ok((prop, css_val))
 }

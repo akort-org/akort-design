@@ -3,8 +3,12 @@ use std::fmt::Display;
 
 use serde::{Deserialize, Serialize};
 
-use crate::ir::{AkDesignDocument, DiffValue, NodeId, PageMeta, PageSummary, SummaryColorRgba};
+use crate::ir::{
+    AkDesignDocument, ColorRgba, DiffValue, NodeId, PageMeta, PageSummary, SummaryColorRgba,
+    authored_ref,
+};
 use crate::vcs::MergeEntityKey;
+use crate::vcs::token_refs::show_refs;
 
 use super::index::{MergeDocIndex, MergedNodeEntry, ParentRef};
 use super::order::{
@@ -55,9 +59,13 @@ impl MergeState {
         base.normalize();
         ours.normalize();
         theirs.normalize();
+        let property = property.into();
+        for value in [&mut base, &mut ours, &mut theirs] {
+            show_refs(&property, value);
+        }
         self.conflicts.push(MergeConflict {
             node_id: node_id.into(),
-            property: property.into(),
+            property,
             base,
             ours,
             theirs,
@@ -279,6 +287,7 @@ fn page_meta_conflict_value(page: &PageMeta) -> DiffValue {
         id: page.id.as_str().to_owned(),
         name: page.name.clone(),
         background: page.background.map(SummaryColorRgba::from_color_short_json),
+        background_token: page.background_token.as_deref().map(authored_ref),
         root_children: page
             .root_children
             .iter()
@@ -287,6 +296,29 @@ fn page_meta_conflict_value(page: &PageMeta) -> DiffValue {
     };
     summary.normalize();
     DiffValue::from(summary)
+}
+
+/// Merges colour and token as one value, because a token of one side must not repaint a colour of the other.
+fn merge_background(
+    target: &str,
+    [base, ours, theirs]: [&PageMeta; 3],
+    state: &mut MergeState,
+) -> (Option<ColorRgba>, Option<String>) {
+    let own = |page: &PageMeta| (page.background, page.background_token.clone());
+    let [b, o, t] = [own(base), own(ours), own(theirs)];
+    if o != t && o != b && t != b {
+        let is_same_token = b.1 == o.1 && o.1 == t.1;
+        let value = |(color, token): &(Option<ColorRgba>, Option<String>)| match token {
+            Some(token) if !is_same_token => DiffValue::String(authored_ref(token)),
+            _ => DiffValue::from_serializable(color),
+        };
+        state.push_conflict(target, "background", value(&b), value(&o), value(&t));
+        return o;
+    }
+    if o != b || t != b {
+        state.auto_merged_count += 1;
+    }
+    if o == b { t } else { o }
 }
 
 pub(super) fn parent_ref_diff_value(parent: &ParentRef) -> DiffValue {
@@ -429,19 +461,17 @@ pub(super) fn merge_pages(
                     has_surviving_roots.then(|| t.clone())
                 }
             }
-            (Some(b), Some(o), Some(t)) => Some(PageMeta {
-                id: o.id.clone(),
-                name: state.merge_field(&target, "name", &b.name, &o.name, &t.name),
-                background: state.merge_field(
-                    &target,
-                    "background",
-                    &b.background,
-                    &o.background,
-                    &t.background,
-                ),
-                background_token: None,
-                root_children: Vec::new(),
-            }),
+            (Some(b), Some(o), Some(t)) => {
+                let name = state.merge_field(&target, "name", &b.name, &o.name, &t.name);
+                let (background, background_token) = merge_background(&target, [b, o, t], state);
+                Some(PageMeta {
+                    id: o.id.clone(),
+                    name,
+                    background,
+                    background_token,
+                    root_children: Vec::new(),
+                })
+            }
             _ => None,
         };
 

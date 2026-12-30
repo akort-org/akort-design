@@ -10,6 +10,7 @@ mod merge_variants;
 mod node_values;
 mod scoped_ids;
 mod scoped_ids_fig;
+mod scoped_ids_identity;
 mod scoped_ids_moves;
 mod semantic_diff;
 mod token_alpha;

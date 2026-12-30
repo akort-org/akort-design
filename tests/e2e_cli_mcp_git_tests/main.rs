@@ -18,6 +18,7 @@ mod png_compression;
 mod render_batch;
 mod reuse_lints;
 mod scoped_ids;
+mod scoped_merge;
 #[path = "../support/skip.rs"]
 mod skip;
 mod source_ext;

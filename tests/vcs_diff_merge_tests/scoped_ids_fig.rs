@@ -40,7 +40,7 @@ artboard \"Settings\" id=\"settings\" w=400 h=300 {
 }
 ";
 
-fn roundtrip_project_fig(
+pub(crate) fn roundtrip_project_fig(
     files: &[(&str, &str)],
     pages: &[&str],
 ) -> akort_design::ir::AkDesignDocument {

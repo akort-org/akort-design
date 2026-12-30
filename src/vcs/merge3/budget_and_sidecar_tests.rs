@@ -1,6 +1,6 @@
 use super::*;
 use crate::error::DesignError;
-use crate::ir::{DerivedTextData, PreservedFigData, SourceId, WireGuid};
+use crate::ir::{DerivedTextData, PageMeta, PreservedFigData, SourceId, WireGuid};
 use crate::kiwi::schema_table::{
     KiwiField, KiwiFieldType, KiwiValue, decode_message_exact_with_limits, encode_binary_schema,
     encode_message_strict_with_budget, try_default_fig_schema,

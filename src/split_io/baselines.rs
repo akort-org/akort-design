@@ -8,7 +8,7 @@ use super::envelope::{
     has_retained_collection_record, has_retained_style_record, has_retained_variable_record,
     has_retained_wire_record,
 };
-use super::sha256_canonical_json;
+use super::{declared_pages, sha256_canonical_json};
 use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, DocumentColorProfile, LayoutGuide, ModuleKind, NodeId, NodeRecord,
@@ -700,7 +700,7 @@ pub(super) fn build_old_node_indices<'a>(
             if module.kind == ModuleKind::Theme {
                 continue;
             }
-            for page in &module.document.pages {
+            for page in declared_pages(module) {
                 let name = page.name.as_str();
                 if !name.is_empty() && !indices.old_page_name_to_id.contains_key(name) {
                     meter.charge_insert(&indices.old_page_name_to_id, 0)?;

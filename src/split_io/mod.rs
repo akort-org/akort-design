@@ -22,8 +22,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{
-    FilePrecondition, NodeRecord, OverrideValue, Paint, PaintKind, SourceId, is_valid_source_id,
+    FilePrecondition, ModuleKind, NodeRecord, OverrideValue, PageMeta, Paint, PaintKind,
+    ParsedModule, SourceId, is_valid_source_id,
 };
+use crate::linker::graph::is_synthetic_default_page;
 use crate::source_path::strip_source_ext;
 
 pub(crate) use crate::ir::hash::sha256_canonical_json;
@@ -44,6 +46,20 @@ pub use sync_back::sync_back_with_assets as plan_sync_back_with_assets;
 pub use sync_back::{
     sync_back, sync_back_with_assets, sync_back_with_limits, validate_merged_modules,
 };
+
+/// The pages that `module` really has: the parser gives every file with top-level nodes a placeholder page, which only a page file or a single file may use.
+fn declared_pages(module: &ParsedModule) -> impl Iterator<Item = &PageMeta> {
+    let pages = &module.document.pages;
+    let is_placeholder = |page: &PageMeta| is_synthetic_default_page(module, page);
+    let keeps_placeholder = match module.kind {
+        ModuleKind::Page => true,
+        ModuleKind::SingleFile => pages.iter().all(is_placeholder),
+        ModuleKind::Component | ModuleKind::Screen | ModuleKind::Token | ModuleKind::Theme => false,
+    };
+    pages
+        .iter()
+        .filter(move |page| keeps_placeholder || !is_synthetic_default_page(module, page))
+}
 
 /// Returns `true` if `s` is non-empty ASCII kebab-case starting with a lowercase letter.
 pub fn is_kebab_case(s: &str) -> bool {

@@ -675,4 +675,6 @@ fn push_unproven_diag(
 #[cfg(test)]
 mod random_tests;
 #[cfg(test)]
+mod scoped_source_tests;
+#[cfg(test)]
 mod tests;

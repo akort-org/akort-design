@@ -14,11 +14,14 @@ fn lookup_raw_text_node<'a>(
         .get(source_id)
         .or_else(|| doc.nodes.get(&node.id))
         .or_else(|| {
-            node.source_id.as_ref().and_then(|src| {
-                doc.nodes
-                    .values()
-                    .find(|n| n.source_id.as_ref() == Some(src))
-            })
+            if crate::ir::split_scoped_id(node.id.as_str()).is_some() {
+                return None;
+            }
+            let src = node.source_id.as_ref()?;
+            match doc.find_node(src.as_str()) {
+                crate::ir::FoundNode::One(id) => doc.nodes.get(&id),
+                _ => None,
+            }
         })
 }
 

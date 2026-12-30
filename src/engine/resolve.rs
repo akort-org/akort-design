@@ -1,7 +1,9 @@
 //! Turns a document into a [`ResolvedView`]: instances, bindings, layout and transforms.
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;
+use crate::ir::scoped_id::{FoundNode, OccSegment, node_address, parse_occurrence_path};
 use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, IgnoredInput, NodeId, PageMeta, RenderFacts,
     ResolvedBindings, ResolvedView, ThemeOverlay, ViewportSpec, absent_token, split_ref,
@@ -236,8 +238,10 @@ fn roots_of_targets(
 ) -> Option<PageRoots> {
     let mut scope = PageRoots::new();
     for target in targets {
-        if doc.pages.iter().any(|page| page.id.as_str() == *target) {
-            scope.insert(NodeId::new(*target), None);
+        if let FoundNode::One(id) = doc.find_node(target)
+            && doc.pages.iter().any(|page| page.id == id)
+        {
+            scope.insert(id, None);
             continue;
         }
         for (page, root) in roots_of_target(doc, target)? {
@@ -255,38 +259,36 @@ fn roots_of_targets(
     Some(scope)
 }
 
-/// Looks a target up in the order of `resolve_target_node_id`: node id, source id, occurrence path.
+/// Resolves a target with `find_node` and occurrence-path parsing; ambiguous or unknown targets return `None`.
 fn roots_of_target<'a>(
     doc: &'a AkDesignDocument,
     target: &str,
 ) -> Option<Vec<(&'a NodeId, &'a NodeId)>> {
-    let node = doc.nodes.get(&NodeId::new(target)).or_else(|| {
-        doc.nodes.values().find(|node| {
-            node.source_id
-                .as_ref()
-                .is_some_and(|sid| sid.as_str() == target)
-        })
-    });
-    if let Some(node) = node {
+    let root_of_node = |id: &NodeId| -> Option<(&'a NodeId, &'a NodeId)> {
+        let node = doc.nodes.get(id)?;
         let ancestors =
             std::iter::successors(Some(node), |node| doc.nodes.get(node.parent.as_ref()?));
         // The tree is validated, so the walk ends; the outermost page root wins.
-        let root = ancestors
+        ancestors
             .filter_map(|node| page_of_root(doc, &node.id))
-            .last()?;
-        return Some(vec![root]);
+            .last()
+    };
+
+    match doc.find_node(target) {
+        FoundNode::One(id) => return Some(vec![root_of_node(&id)?]),
+        FoundNode::Many(_) => return None,
+        FoundNode::None => {}
     }
-    let roots: Vec<_> = doc
-        .pages
-        .iter()
-        .flat_map(|page| page.root_children.iter().map(move |root| (&page.id, root)))
-        .filter(|(_, root)| {
-            target
-                .strip_prefix(root.as_str())
-                .is_some_and(|rest| rest.starts_with('/'))
-        })
-        .collect();
-    (!roots.is_empty()).then_some(roots)
+
+    let segments = parse_occurrence_path(doc, target)?;
+    let first_raw: Cow<'_, str> = match *segments.first()? {
+        OccSegment::Address { file, local } => Cow::Owned(node_address(file, local)),
+        OccSegment::Plain(seg) => Cow::Borrowed(seg),
+    };
+    let FoundNode::One(first_id) = doc.find_node(&first_raw) else {
+        return None;
+    };
+    Some(vec![root_of_node(&first_id)?])
 }
 
 fn page_of_root<'a>(doc: &'a AkDesignDocument, id: &NodeId) -> Option<(&'a NodeId, &'a NodeId)> {

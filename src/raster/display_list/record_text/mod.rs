@@ -147,10 +147,11 @@ fn saved_text_glyphs_valid(ctx: &RecordContext<'_>, draw: &TextDraw<'_>) -> bool
         if invalidated.contains(&node.id)
             || invalidated.contains(draw.source_id)
             || invalidated.contains(&NodeId::new(draw.occ_id.as_str()))
-            || node
-                .source_id
-                .as_ref()
-                .is_some_and(|src| invalidated.contains(&NodeId::new(src.as_str())))
+            || (crate::ir::split_scoped_id(node.id.as_str()).is_none()
+                && node
+                    .source_id
+                    .as_ref()
+                    .is_some_and(|src| invalidated.contains(&NodeId::new(src.as_str()))))
         {
             return false;
         }

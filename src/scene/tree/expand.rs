@@ -4,7 +4,7 @@ use std::rc::Rc;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, ExpandedInstance, InstanceOverride, NodeId, NodeKind,
-    NodeRecord, OccurrenceId, OverrideValue, SourceId, is_absent,
+    NodeRecord, OccurrenceId, OverrideValue, is_absent,
 };
 use crate::limits::DesignLimits;
 
@@ -335,7 +335,7 @@ impl<'a> ExpandCtx<'a> {
             .ok_or_else(|| DesignError::NotFound(format!("node `{node_id}` not found")))?;
 
         let segment = node.id.as_str();
-        let source_segment = node.source_id.as_ref().map_or(segment, SourceId::as_str);
+        let source_segment = crate::ir::scoped_id::unscoped_source_segment(node);
         let occ_id = self.allocate_unique_occ(scope.parent_occ.as_ref(), segment);
         let rel_path: Rc<str> = if scope.rel_prefix.is_empty() {
             Rc::from(segment)
@@ -511,11 +511,7 @@ impl<'a> ExpandCtx<'a> {
         })?;
 
         let segment = input.inst_node.id.as_str();
-        let source_segment = input
-            .inst_node
-            .source_id
-            .as_ref()
-            .map_or(segment, SourceId::as_str);
+        let source_segment = crate::ir::scoped_id::unscoped_source_segment(input.inst_node);
         let local_overrides = self.local_overrides(input.inst_node, input.comp_swapped);
         let local_count = local_overrides.len();
         let mut combined_overrides = build_nested_overrides(

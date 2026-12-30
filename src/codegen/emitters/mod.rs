@@ -437,7 +437,20 @@ fn resolve_target_tree(
     let mut layout_boxes = BTreeMap::new();
     let mut diagnostics = Vec::new();
 
-    let exact_occ = OccurrenceId::new(node_id);
+    let resolved_id =
+        match crate::ir::scoped_id::resolve_target_in_doc_or_view(doc, resolved, node_id) {
+            crate::ir::FoundNode::One(id) => id,
+            crate::ir::FoundNode::Many(addrs) => {
+                return Err(DesignError::InvalidParams(
+                    crate::ir::scoped_id::ambiguous_node_message(node_id, &addrs),
+                ));
+            }
+            crate::ir::FoundNode::None => {
+                return Err(DesignError::NotFound(format!("node `{node_id}`")));
+            }
+        };
+
+    let exact_occ = OccurrenceId::new(resolved_id.as_str());
     if resolved.instances.contains_key(&exact_occ) {
         let mut visited = BTreeSet::new();
         let root = build_from_resolved(
@@ -459,7 +472,7 @@ fn resolve_target_tree(
     let matching_occs: Vec<OccurrenceId> = resolved
         .instances
         .values()
-        .filter(|inst| inst.source_node_id.as_str() == node_id)
+        .filter(|inst| inst.source_node_id == resolved_id)
         .map(|inst| inst.occurrence_id.clone())
         .collect();
     if let Some(first_occ) = matching_occs.first() {
@@ -485,22 +498,13 @@ fn resolve_target_tree(
         });
     }
 
-    let doc_node_id = NodeId::new(node_id);
-    let resolved_doc_id = if doc.nodes.contains_key(&doc_node_id) {
-        Some(doc_node_id)
-    } else {
-        doc.nodes
-            .iter()
-            .find(|(_, n)| n.source_id.as_ref().is_some_and(|s| s.as_str() == node_id))
-            .map(|(id, _)| id.clone())
-    };
-    if let Some(found_id) = resolved_doc_id {
-        let occ = OccurrenceId::new(found_id.as_str());
+    if doc.nodes.contains_key(&resolved_id) {
+        let occ = OccurrenceId::new(resolved_id.as_str());
         let mut visited = BTreeSet::new();
         let root = build_from_doc(
             doc,
             resolved,
-            &found_id,
+            &resolved_id,
             &mut visited,
             &mut layout_boxes,
             &mut diagnostics,

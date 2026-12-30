@@ -3,9 +3,10 @@ use std::collections::BTreeMap;
 use crate::assets::WorkspaceAssetStore;
 use crate::assets::png_budget::read_and_decode_png_budgeted;
 use crate::error::{DesignError, DesignResult};
+use crate::ir::scoped_id::{FoundNode, ambiguous_node_message, local_id, split_address};
 use crate::ir::{
-    AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, DiffOptions,
-    ParityReport, ParityTarget, ParseMode, RenderSettings, ResolvedView, ThemeOverlay,
+    AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, DiffOptions, NodeId,
+    ParityReport, ParityTarget, ParseMode, RenderSettings, ResolvedView, SourceSpan, ThemeOverlay,
     extend_diagnostics_dedup, without_file_only,
 };
 use crate::kiwi::convert::{FigImportSource, import_fig_for_render, lost_thumbnails};
@@ -17,7 +18,10 @@ use crate::raster::RasterOutput;
 use crate::traits::ParitySession;
 
 use super::compile::DirectRenderDoc;
-use super::filter::{build_parity_overlay, format_capability_diagnostics, validate_render_request};
+use super::filter::{
+    build_parity_overlay, format_capability_diagnostics, resolve_authored_target_input,
+    validate_render_request,
+};
 use super::id_report::id_diagnostics;
 use super::load::is_fig_path;
 use super::profiling::record_list_cache_outcome;
@@ -91,6 +95,9 @@ struct LoadedSource {
     artifact: CompiledFigArtifact,
     compile_diagnostics: Vec<CapabilityDiagnostic>,
     fence: SourceFence,
+    resolved_nodes: Option<Vec<String>>,
+    target_map: BTreeMap<String, String>,
+    node_sources: BTreeMap<NodeId, SourceSpan>,
 }
 
 /// A source that was loaded and resolved once and renders many nodes, from any number of threads.
@@ -106,6 +113,8 @@ pub struct RenderSession<'e> {
     artifact: CompiledFigArtifact,
     compile_diagnostics: Vec<CapabilityDiagnostic>,
     fence: SourceFence,
+    target_map: BTreeMap<String, String>,
+    node_sources: BTreeMap<NodeId, SourceSpan>,
     /// What a single render would still hold for the source; charged to every render as well.
     retained_bytes: usize,
 }
@@ -170,7 +179,7 @@ impl DesignEngine {
         direct: bool,
         overlay_for: OverlayFor<'_>,
     ) -> DesignResult<RenderSession<'_>> {
-        let scope = RenderScope::for_targets(nodes, req.viewport.is_some(), scale);
+        let fig_scope = RenderScope::for_targets(nodes, req.viewport.is_some(), scale);
         let (source, budget, limits) = self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
             let budget = Self::effective_budget(None, &peeked.effective_limits);
@@ -178,20 +187,42 @@ impl DesignEngine {
             #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
             let _gpu_prewarm = crate::raster::gpu::prewarm(req.backend);
             let mut source = if is_fig_path(file) {
-                self.load_fig_source(file, scope, overlay_for, &budget, &peeked)?
+                self.load_fig_source(file, fig_scope, overlay_for, &budget, &peeked)?
             } else {
-                self.load_authored_source(file, scope, req, direct, overlay_for, &budget, &peeked)?
+                self.load_authored_source(
+                    file,
+                    nodes,
+                    scale,
+                    req,
+                    direct,
+                    overlay_for,
+                    &budget,
+                    &peeked,
+                )?
             };
             source.compile_diagnostics.extend(peeked.raised_limits);
             Ok((source, budget, peeked.effective_limits))
         })?;
         let retained_bytes = budget.current_bytes();
+        let resolved_nodes = match source.resolved_nodes {
+            Some(list) => Some(list),
+            None => nodes
+                .map(|list| {
+                    list.iter()
+                        .map(|raw| resolve_authored_target_input(&source.doc, raw))
+                        .collect::<DesignResult<Vec<_>>>()
+                })
+                .transpose()?,
+        };
+        let target_refs: Option<Vec<&str>> = resolved_nodes
+            .as_ref()
+            .map(|list| list.iter().map(String::as_str).collect());
         let resolved = self.resolve_linked_view_scoped(
             &source.doc,
             source.overlay.as_ref(),
             req.viewport.as_ref(),
             &limits,
-            nodes,
+            target_refs.as_deref(),
         )?;
         Ok(RenderSession {
             engine: self,
@@ -203,6 +234,8 @@ impl DesignEngine {
             artifact: source.artifact,
             compile_diagnostics: source.compile_diagnostics,
             fence: source.fence,
+            target_map: source.target_map,
+            node_sources: source.node_sources,
             retained_bytes,
         })
     }
@@ -231,6 +264,9 @@ impl DesignEngine {
             artifact,
             compile_diagnostics: Vec::new(),
             fence,
+            resolved_nodes: None,
+            target_map: BTreeMap::new(),
+            node_sources: BTreeMap::new(),
         })
     }
 
@@ -238,7 +274,8 @@ impl DesignEngine {
     fn load_authored_source(
         &self,
         file: &str,
-        scope: RenderScope<'_>,
+        nodes: Option<&[&str]>,
+        scale: Option<f32>,
         req: &RenderRequest,
         direct: bool,
         overlay_for: OverlayFor<'_>,
@@ -248,6 +285,18 @@ impl DesignEngine {
         let limits = &peeked.effective_limits;
         let linked =
             self.load_and_link_with_peeked(file, ParseMode::LosslessImport, Some(budget), peeked)?;
+        let mut target_map = BTreeMap::new();
+        let resolved_nodes = nodes
+            .map(|list| {
+                list.iter()
+                    .map(|raw| {
+                        let resolved = resolve_authored_target_input(&linked.document, raw)?;
+                        target_map.insert((*raw).to_owned(), resolved.clone());
+                        Ok(resolved)
+                    })
+                    .collect::<DesignResult<Vec<_>>>()
+            })
+            .transpose()?;
         let (overlay, theme_sha256) = self.resolve_effective_overlay_with_limits(
             &linked.document,
             overlay_for(&linked.document)?.as_ref(),
@@ -275,6 +324,9 @@ impl DesignEngine {
                 },
                 compile_diagnostics: diagnostics,
                 fence,
+                resolved_nodes,
+                target_map,
+                node_sources: BTreeMap::new(),
             });
         }
         let opts = CompileFigOptions {
@@ -286,7 +338,13 @@ impl DesignEngine {
         };
         let compiled =
             self.compile_linked_to_fig_artifact_with_limits(&linked, opts, budget, limits)?;
-        drop(linked);
+        let node_sources = linked.source_index.node_to_file;
+        drop(linked.document);
+        drop(linked.graph);
+        let scope_refs: Option<Vec<&str>> = resolved_nodes
+            .as_ref()
+            .map(|list| list.iter().map(String::as_str).collect());
+        let scope = RenderScope::for_targets(scope_refs.as_deref(), req.viewport.is_some(), scale);
         let section = self.open_compiled_fig_section(&compiled.artifact, limits)?;
         let source = FigImportSource::File(&section);
         let (mut doc, assets) = import_fig_for_render(source, scope, budget, limits)?;
@@ -299,6 +357,9 @@ impl DesignEngine {
             artifact: compiled.artifact,
             compile_diagnostics: without_file_only(compiled.diagnostics),
             fence,
+            resolved_nodes,
+            target_map,
+            node_sources,
         })
     }
 }
@@ -327,6 +388,40 @@ impl RenderSession<'_> {
         DesignEngine::effective_budget(None, &self.limits)
     }
 
+    fn resolve_session_target(&self, raw: &str) -> DesignResult<String> {
+        if let Some(mapped) = self.target_map.get(raw) {
+            return Ok(mapped.clone());
+        }
+        if !self.node_sources.is_empty()
+            && let Some((want_path, want_local)) = split_address(raw)
+        {
+            let matches: Vec<&NodeId> = self
+                .node_sources
+                .iter()
+                .filter(|(id, span)| span.file == want_path && local_id(id) == want_local)
+                .map(|(id, _)| id)
+                .collect();
+            if matches.len() == 1 {
+                return Ok(matches[0].as_str().to_owned());
+            }
+            if matches.len() > 1 {
+                let mut addrs: Vec<String> =
+                    matches.iter().map(|id| id.as_str().to_owned()).collect();
+                addrs.sort();
+                return Err(DesignError::InvalidParams(ambiguous_node_message(
+                    raw, &addrs,
+                )));
+            }
+        }
+        match self.doc.find_node(raw) {
+            FoundNode::One(id) => Ok(id.as_str().to_owned()),
+            FoundNode::Many(addrs) => Err(DesignError::InvalidParams(ambiguous_node_message(
+                raw, &addrs,
+            ))),
+            FoundNode::None => Ok(raw.to_owned()),
+        }
+    }
+
     fn rasterize(
         &self,
         node_id: Option<&str>,
@@ -335,11 +430,14 @@ impl RenderSession<'_> {
     ) -> DesignResult<RasterOutput> {
         // The raster picks its band size by what is left, so a session must leave as much as a single render.
         let _retained = budget.try_reserve(self.retained_bytes)?;
+        let resolved_node = node_id
+            .map(|raw| self.resolve_session_target(raw))
+            .transpose()?;
         let mut output = self.engine.rasterize_resolved_with_limits(
             &self.doc,
             &self.resolved,
             &self.assets,
-            node_id,
+            resolved_node.as_deref(),
             req,
             budget,
             &self.limits,

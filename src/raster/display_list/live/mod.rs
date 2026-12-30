@@ -535,13 +535,14 @@ pub(super) fn fallback_binding_keys(node: &NodeRecord, occ_id: &OccurrenceId) ->
             keys.push(candidate);
         }
     };
+    let allow_source_fallback = crate::ir::split_scoped_id(node.id.as_str()).is_none();
     push(OccurrenceId::new(node.id.as_str()));
-    if let Some(src) = &node.source_id {
+    if allow_source_fallback && let Some(src) = &node.source_id {
         push(OccurrenceId::from_source(src));
     }
     if let Some((prefix, _)) = occ_id.as_str().rsplit_once('/') {
         push(OccurrenceId::new(format!("{prefix}/{}", node.id.as_str())));
-        if let Some(src) = &node.source_id {
+        if allow_source_fallback && let Some(src) = &node.source_id {
             push(OccurrenceId::new(format!("{prefix}/{}", src.as_str())));
         }
     }

@@ -93,7 +93,9 @@ pub(super) fn record_prepared_glyphs(
     };
     let (node, occ_id) = (draw.node, draw.occ_id);
     let direct_occ = OccurrenceId::new(node.id.as_str());
-    let source_occ = node.source_id.as_ref().map(OccurrenceId::from_source);
+    let source_occ = (crate::ir::split_scoped_id(node.id.as_str()).is_none())
+        .then(|| node.source_id.as_ref().map(OccurrenceId::from_source))
+        .flatten();
     let lookup = |key: &OccurrenceId| {
         prepared
             .geometries

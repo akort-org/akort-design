@@ -16,7 +16,7 @@ use crate::raster::frame::FrameTap;
 use crate::raster::{RasterOptions, RasterOutput, Rasterizer};
 use crate::traits::{ParitySession, RenderAndCompare};
 
-use super::filter::draw_target_from_rasterizer;
+use super::filter::{draw_target_from_rasterizer, resolve_authored_target_input};
 use super::profiling::record_list_cache_outcome;
 use super::render_session::validate_compared_target;
 use super::{
@@ -171,8 +171,13 @@ impl DesignEngine {
         tap: Option<&mut dyn FrameTap>,
     ) -> DesignResult<(RasterizedFrame, WorkspaceAssetStore)> {
         let limits = limits.clamped_to_hard_ceilings();
+        let resolved_node = node_id
+            .map(|raw| resolve_authored_target_input(doc, raw))
+            .transpose()?;
         // Without a node the raster draws the first page.
-        let target = node_id.or_else(|| doc.pages.first().map(|page| page.id.as_str()));
+        let target = resolved_node
+            .as_deref()
+            .or_else(|| doc.pages.first().map(|page| page.id.as_str()));
         let resolved = self.resolve_linked_view_scoped(
             doc,
             overlay,
@@ -182,7 +187,14 @@ impl DesignEngine {
         )?;
         let assets = WorkspaceAssetStore::from_asset_store(assets);
         let frame = self.draw_resolved_with_limits(
-            doc, &resolved, &assets, node_id, req, budget, &limits, tap,
+            doc,
+            &resolved,
+            &assets,
+            resolved_node.as_deref(),
+            req,
+            budget,
+            &limits,
+            tap,
         )?;
         Ok((frame, assets))
     }
@@ -412,8 +424,9 @@ impl DesignEngine {
             ..RenderRequest::default()
         };
         // Drop compiled doc, asset blobs, and raster image before decoding PNGs for diffing.
-        let compiled = self.compile_fig_bytes_with_peeked(
+        let (compiled, resolved_node) = self.compile_fig_bytes_for_target_with_peeked(
             file,
+            node_id,
             None,
             None,
             &effective_budget,
@@ -422,7 +435,7 @@ impl DesignEngine {
         )?;
         let (artifact, rendered) = self.render_compiled_fig_to_png_payload_with_limits(
             compiled,
-            node_id,
+            resolved_node.as_deref(),
             &req,
             &effective_budget,
             &peeked.effective_limits,

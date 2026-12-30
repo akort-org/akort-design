@@ -8,8 +8,8 @@ use crate::fs::{FileDigest, FileSection, WorkspaceFs as _};
 use crate::fs_section::design_from_io;
 use crate::ir::{
     AkDesignDocument, AssetSourceHandle, AssetStore, AssetStream, CapabilityDiagnostic,
-    CompiledFigArtifact, FilePrecondition, NodeId, OccurrenceId, ParseMode, ProjectLimitsConfig,
-    RenderBackend, SplitProject, ThemeOverlay,
+    CompiledFigArtifact, FilePrecondition, NodeId, ParseMode, ProjectLimitsConfig, RenderBackend,
+    SplitProject, ThemeOverlay,
 };
 use crate::kiwi::convert::{
     FigImportSource, RenderOnlyDocument, import_fig_for_render,
@@ -367,31 +367,27 @@ impl DesignEngine {
         raw_id: &str,
         limits: &DesignLimits,
     ) -> DesignResult<Option<NodeId>> {
-        let direct = NodeId::new(raw_id);
-        if doc.nodes.contains_key(&direct) || doc.pages.iter().any(|p| p.id == direct) {
-            return Ok(Some(direct));
-        }
-        if let Some((id, _)) = doc.nodes.iter().find(|(_, node)| {
-            node.source_id
-                .as_ref()
-                .is_some_and(|sid| sid.as_str() == raw_id)
-        }) {
-            return Ok(Some(id.clone()));
+        match doc.find_node(raw_id) {
+            crate::ir::scoped_id::FoundNode::One(id) => return Ok(Some(id)),
+            crate::ir::scoped_id::FoundNode::Many(addrs) => {
+                return Err(DesignError::InvalidParams(
+                    crate::ir::scoped_id::ambiguous_node_message(raw_id, &addrs),
+                ));
+            }
+            crate::ir::scoped_id::FoundNode::None => {}
         }
         let resolved = self.resolve_linked_view_with_limits(doc, None, None, limits)?;
-        if resolved.instances.contains_key(&OccurrenceId::new(raw_id))
-            || resolved.instances.values().any(|inst| {
-                inst.effective_node
-                    .source_id
-                    .as_ref()
-                    .is_some_and(|sid| sid.as_str() == raw_id)
-            })
-        {
-            return Err(DesignError::UnsupportedFeature(format!(
-                "semantic diff targets authored nodes or component instances, not expanded instance occurrence `{raw_id}`"
-            )));
+        match crate::ir::scoped_id::resolve_occurrence_path(doc, &resolved, raw_id) {
+            crate::ir::scoped_id::FoundNode::One(_) => {
+                Err(DesignError::UnsupportedFeature(format!(
+                    "semantic diff targets authored nodes or component instances, not expanded instance occurrence `{raw_id}`"
+                )))
+            }
+            crate::ir::scoped_id::FoundNode::Many(addrs) => Err(DesignError::InvalidParams(
+                crate::ir::scoped_id::ambiguous_node_message(raw_id, &addrs),
+            )),
+            crate::ir::scoped_id::FoundNode::None => Ok(None),
         }
-        Ok(None)
     }
 
     pub(super) fn load_split_project_verified_with_peeked(
@@ -595,6 +591,9 @@ impl DesignEngine {
                 peeked,
             )?;
             let png = if let Some(backend) = render_backend {
+                let resolved_node = node_id
+                    .map(|raw| super::filter::resolve_authored_target_input(&linked.document, raw))
+                    .transpose()?;
                 let req = RenderRequest {
                     backend,
                     ..RenderRequest::default()
@@ -613,7 +612,7 @@ impl DesignEngine {
                 )?;
                 let (_artifact, payload) = self.render_compiled_fig_to_png_payload_with_limits(
                     compiled,
-                    node_id,
+                    resolved_node.as_deref(),
                     &req,
                     &eff_budget,
                     limits,

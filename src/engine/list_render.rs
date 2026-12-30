@@ -31,7 +31,9 @@ use super::cache::list_store::{
     cache_unavailable_diag, lookup_list_entry, store_list_entry,
 };
 use super::compile::CompiledForRender;
-use super::filter::{enforce_frame_surface_limits, validate_render_request};
+use super::filter::{
+    enforce_frame_surface_limits, resolve_authored_target_input, validate_render_request,
+};
 use super::load::is_fig_path;
 use super::render::check_compiled_fig;
 use super::{
@@ -91,6 +93,8 @@ struct ColdAkDesignSource {
     section: FileSection,
     canonical: Option<Result<CanonicalCompile, String>>,
     unkept: Option<UnkeptSource>,
+    resolved_node_id: Option<String>,
+    sources: BTreeMap<NodeId, SourceSpan>,
 }
 
 /// About a compiled file that the design cache could not take.
@@ -135,6 +139,7 @@ struct ColdInputs {
     sources: BTreeMap<NodeId, SourceSpan>,
     canonical: Result<CanonicalCompile, String>,
     unkept_reason: Option<String>,
+    resolved_node_id: Option<String>,
 }
 
 impl DesignEngine {
@@ -323,8 +328,11 @@ impl DesignEngine {
                 compiled,
                 origin,
                 unkept,
+                resolved_node_id,
+                sources,
             } = self.compile_fig_artifact_for_render(
                 file,
+                node_id,
                 req.overlay.as_ref(),
                 req.viewport.as_ref(),
                 &budget,
@@ -349,20 +357,20 @@ impl DesignEngine {
                         section,
                         canonical,
                         unkept: None,
+                        resolved_node_id,
+                        sources,
                     }
                 }
                 Some(UnkeptFig { section, reason }) => {
                     section.preflight_fig(&limits)?;
                     check_compiled_fig(&section, &compiled.artifact)?;
-                    let sources = origin.and_then(Result::ok).map(|origin| origin.sources);
                     ColdAkDesignSource {
                         compiled,
                         section,
                         canonical: None,
-                        unkept: Some(UnkeptSource {
-                            reason,
-                            sources: sources.unwrap_or_default(),
-                        }),
+                        unkept: Some(UnkeptSource { reason, sources }),
+                        resolved_node_id,
+                        sources: BTreeMap::new(),
                     }
                 }
             }))
@@ -544,7 +552,15 @@ impl DesignEngine {
         #[cfg(test)]
         test_hooks::count_layout_and_record();
 
-        let target = node_id.or_else(|| inputs.doc.pages.first().map(|p| p.id.as_str()));
+        let effective_node = match inputs.resolved_node_id {
+            Some(resolved_id) => Some(resolved_id),
+            None => node_id
+                .map(|raw| resolve_authored_target_input(&inputs.doc, raw))
+                .transpose()?,
+        };
+        let target = effective_node
+            .as_deref()
+            .or_else(|| inputs.doc.pages.first().map(|p| p.id.as_str()));
         let resolved = self.resolve_linked_view_scoped(
             &inputs.doc,
             inputs.overlay.as_ref(),
@@ -570,7 +586,7 @@ impl DesignEngine {
             &inputs.doc,
             &resolved,
             &asset_store,
-            node_id,
+            effective_node.as_deref(),
             req,
             &budget,
             &limits,
@@ -789,6 +805,7 @@ fn unpack_cold_source(
                 sources: BTreeMap::new(),
                 canonical,
                 unkept_reason: None,
+                resolved_node_id: None,
             })
         }
         ColdSource::AkDesign(ak) => {
@@ -797,8 +814,11 @@ fn unpack_cold_source(
                 section,
                 canonical,
                 unkept,
+                resolved_node_id,
+                sources: compiled_sources,
             } = *ak;
-            let targets = node_id.as_ref().map(std::slice::from_ref);
+            let scope_target = resolved_node_id.as_deref().or(node_id);
+            let targets = scope_target.as_ref().map(std::slice::from_ref);
             let scope =
                 RenderScope::for_targets(targets, req.viewport.is_some(), req.known_scale());
             let (mut doc, assets) =
@@ -809,7 +829,7 @@ fn unpack_cold_source(
             let (sources, unkept_reason) = match (unkept, &canonical) {
                 (Some(unkept), _) => (unkept.sources, Some(unkept.reason)),
                 (None, Ok(canonical)) => (canonical.sources.clone(), None),
-                (None, Err(_)) => (BTreeMap::new(), None),
+                (None, Err(_)) => (compiled_sources, None),
             };
             Ok(ColdInputs {
                 doc,
@@ -821,6 +841,7 @@ fn unpack_cold_source(
                 sources,
                 canonical,
                 unkept_reason,
+                resolved_node_id,
             })
         }
     }

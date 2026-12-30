@@ -8,7 +8,7 @@ use quick_xml::events::{BytesEnd, BytesStart, Event};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, ExpandedInstance, LayoutBox, NodeId, NodeKind, NodeRecord, OccurrenceId,
-    PageMeta, SourceId, normalize_f32,
+    PageMeta, normalize_f32,
 };
 use crate::limits::DesignLimits;
 use crate::scene::tree::expand_subtree_with_limits;
@@ -315,10 +315,7 @@ impl<'a> XmlEmitCtx<'a> {
         let display_id = if is_expanded_descendant {
             full_occ.as_str()
         } else {
-            node.source_id
-                .as_ref()
-                .map(SourceId::as_str)
-                .unwrap_or_else(|| node.id.as_str())
+            crate::ir::scoped_id::unscoped_source_segment(node)
         };
         let geom = resolve_geometry(
             node,
@@ -382,11 +379,7 @@ impl<'a> XmlEmitCtx<'a> {
             return res;
         }
 
-        let display_id = node
-            .source_id
-            .as_ref()
-            .map(SourceId::as_str)
-            .unwrap_or_else(|| node.id.as_str());
+        let display_id = crate::ir::scoped_id::unscoped_source_segment(node);
         let occ_id = match parent_occ {
             Some(parent) => parent.child(node.id.as_str()),
             None => OccurrenceId::new(node.id.as_str()),

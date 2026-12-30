@@ -1,6 +1,7 @@
 mod eligibility;
 mod match_components;
 mod merkle;
+mod repeats;
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -409,11 +410,12 @@ pub fn lint_duplicates(
     source_index: Option<&ProjectSourceIndex>,
     config: &LintConfig,
 ) -> Vec<LintIssue> {
-    lint_duplicates_scoped(doc, resolved, source_index, config, None)
+    let limits = DesignLimits::default();
+    lint_duplicates_with_limits(doc, resolved, source_index, config, &limits)
 }
 
-/// [`lint_duplicates`], keeping only findings with a copy inside `scope`.
-pub(crate) fn lint_duplicates_scoped(
+/// Every rule about repeated work, keeping only findings with a copy inside `scope`.
+pub(crate) fn lint_reuse_scoped(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
     source_index: Option<&ProjectSourceIndex>,
@@ -421,7 +423,24 @@ pub(crate) fn lint_duplicates_scoped(
     scope: Option<&LintScope>,
 ) -> Vec<LintIssue> {
     let max_nodes = DesignLimits::default().clamped_to_hard_ceilings().max_nodes;
-    match_components::run_lint_duplicates(doc, resolved, source_index, config, max_nodes, scope)
+    let (mut issues, covered) = match_components::run_lint_duplicates(
+        doc,
+        resolved,
+        source_index,
+        config,
+        max_nodes,
+        scope,
+    );
+    let shown = scope.map(|scope| scope.shown_nodes(resolved));
+    let repeats = repeats::Repeats {
+        doc,
+        source_index,
+        config,
+        shown: shown.as_ref(),
+    };
+    issues.extend(repeats.siblings(resolved, &covered));
+    issues.extend(repeats.paints());
+    issues
 }
 
 pub fn lint_duplicates_with_limits(
@@ -440,4 +459,5 @@ pub fn lint_duplicates_with_limits(
         limits.max_nodes,
         None,
     )
+    .0
 }

@@ -131,7 +131,7 @@ pub(crate) fn lint_view_scoped(
     scope: Option<&LintScope>,
 ) -> LintReport {
     let (mut issues, overlaps) = rules::run_rules(doc, resolved, source_index, config, scope);
-    issues.extend(dedup::lint_duplicates_scoped(
+    issues.extend(dedup::lint_reuse_scoped(
         doc,
         resolved,
         source_index,

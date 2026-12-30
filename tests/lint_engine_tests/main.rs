@@ -7,6 +7,7 @@ mod dedup_merkle;
 mod ignored_input;
 mod overlaps;
 mod regressions;
+mod reuse;
 mod rules_contrast;
 mod rules_contrast_components;
 mod rules_contrast_layers;

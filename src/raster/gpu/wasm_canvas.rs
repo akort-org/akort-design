@@ -343,7 +343,8 @@ struct Scene {
 struct FrameCaches {
     pool: TexturePool,
     images: GpuImageCache,
-    pipes: GpuPipelines,
+    /// Made inside the error scopes of the frame that first needs them, because they allocate.
+    pipes: Option<GpuPipelines>,
 }
 
 impl FrameCaches {
@@ -351,8 +352,13 @@ impl FrameCaches {
         Self {
             pool: TexturePool::new(ctx),
             images: GpuImageCache::new(ctx),
-            pipes: GpuPipelines::new(&ctx.device),
+            pipes: None,
         }
+    }
+
+    fn pipes(&mut self, ctx: &GpuContext) -> &mut GpuPipelines {
+        self.pipes
+            .get_or_insert_with(|| GpuPipelines::new(&ctx.device))
     }
 }
 
@@ -420,8 +426,8 @@ impl WasmGpuRenderer {
         let mut frame = self.begin_frame().await?;
         let scene = self.record(source, node_id.as_deref(), scale)?;
         let mut diagnostics = self.adapter_diagnostics();
-        let resources = self.resources(&mut frame.caches, &scene);
         let outcome = run_with_error_scopes(&self.ctx, async {
+            let resources = self.resources(&mut frame.caches, &scene);
             let (pixels, _charge) = render_display_list_to_rgba_async(
                 resources,
                 &scene.list,
@@ -503,8 +509,8 @@ impl WasmGpuRenderer {
                 JsFailure::surface(format!("no 8-bit unorm canvas format among {formats:?}"))
             })?;
         let (caches, present_pipeline, present_params) = run_with_error_scopes(&ctx, async {
-            let caches = FrameCaches::new(&ctx);
-            let present_pipeline = caches.pipes.create_present_pipeline(surface_format)?;
+            let mut caches = FrameCaches::new(&ctx);
+            let present_pipeline = caches.pipes(&ctx).create_present_pipeline(surface_format)?;
             let present_params = ctx.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("akort-present-params"),
                 size: CompositeUniform::SIZE as u64,
@@ -556,7 +562,12 @@ impl WasmGpuRenderer {
                 &mut diagnostics,
             )
             .await?;
-            self.present(&frame.caches.pipes, &image, &scene, &mut diagnostics)
+            self.present(
+                frame.caches.pipes(&self.ctx),
+                &image,
+                &scene,
+                &mut diagnostics,
+            )
         })
         .await;
         self.reset_on_failure(&mut frame.caches, outcome)?;
@@ -574,7 +585,9 @@ impl WasmGpuRenderer {
     ) -> GpuReplayResources<'a> {
         GpuReplayResources {
             ctx: &self.ctx,
-            pipes: &mut caches.pipes,
+            pipes: caches
+                .pipes
+                .get_or_insert_with(|| GpuPipelines::new(&self.ctx.device)),
             pool: &mut caches.pool,
             images: &mut caches.images,
             assets: &scene.assets,

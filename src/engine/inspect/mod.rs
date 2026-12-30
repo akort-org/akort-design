@@ -19,7 +19,7 @@ use crate::raster::display_list::{
 };
 use crate::raster::frame::{FrameHead, render_frame};
 use crate::raster::hit::{HitGrid, HitResult, UnprovenPart, UnprovenReason, hits_at};
-use crate::raster::{RasterOptions, encode_rgba_png_deterministic_budgeted};
+use crate::raster::{PngCompression, RasterOptions, encode_rgba_png_reported};
 
 use super::DesignEngine;
 use super::list_render::Drawn;
@@ -103,8 +103,14 @@ impl DesignEngine {
         let pixel = pixel_for_point(req.x, req.y, scale_applied, picture_size)?;
         let rgba = pixel_rgba(&image, pixel)?;
         let (ctx_origin, ctx_size) = context_rect(pixel, picture_size, req.pad_px);
-        let (context, context_png_res) =
-            crop_and_encode_picture(&mut image, ctx_origin, ctx_size, &budget)?;
+        let (context, context_png_res) = crop_and_encode_picture(
+            &mut image,
+            ctx_origin,
+            ctx_size,
+            &budget,
+            self.png_compression(),
+            &mut diagnostics,
+        )?;
         drop(image);
         let mut held_png_reservations = vec![context_png_res];
 
@@ -232,6 +238,8 @@ impl DesignEngine {
                                         origin,
                                         size,
                                         &budget,
+                                        self.png_compression(),
+                                        &mut diagnostics,
                                     ) {
                                         Ok((pic, png_res)) => {
                                             held_png_reservations.push(png_res);
@@ -397,6 +405,8 @@ fn crop_and_encode_picture(
     origin_px: [u32; 2],
     size: [u32; 2],
     budget: &RequestMemoryBudget,
+    compression: PngCompression,
+    diagnostics: &mut Vec<CapabilityDiagnostic>,
 ) -> DesignResult<(InspectPicture, MemoryReservation)> {
     let [ox, oy] = origin_px;
     let [cw, ch] = size;
@@ -419,7 +429,7 @@ fn crop_and_encode_picture(
         let crop_res = budget.try_reserve(image.pixels.len())?;
         image.budget_guard = ReservationHandle::from_reservation(crop_res);
     }
-    let (png_bytes, png_res) = encode_rgba_png_deterministic_budgeted(image, budget)?;
+    let (png_bytes, png_res) = encode_rgba_png_reported(image, budget, compression, diagnostics)?;
     Ok((
         InspectPicture {
             origin_px,

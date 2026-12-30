@@ -298,7 +298,9 @@ fn a_list_from_elsewhere_draws_the_same_frame() {
         assert!(again.image.pixels == recorded.image.pixels);
         assert_eq!(again.scale, recorded.scale);
 
-        let output = again.into_output(&opts.budget).unwrap();
+        let output = again
+            .into_output(&opts.budget, PngCompression::default())
+            .unwrap();
         assert_eq!(output, raster.render_node(&id, &opts).unwrap());
     });
 }

@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 
 use crate::perf::{self, CacheOutcome, ProfileReport, ProfileSession};
+use crate::raster::PngCompression;
 
 use super::{DesignEngine, ListCacheStatus};
 
@@ -49,6 +50,21 @@ pub(super) fn record_list_cache_outcome(status: ListCacheStatus) {
 }
 
 impl DesignEngine {
+    /// Chooses how the PNG files of later renders are packed ([`PngCompression::Fast`] at first); their pixels stay the same.
+    pub fn set_png_compression(&self, compression: PngCompression) {
+        let is_compact = compression == PngCompression::Compact;
+        self.is_png_compact.store(is_compact, Ordering::Relaxed);
+    }
+
+    /// Returns how this engine packs PNG files.
+    pub fn png_compression(&self) -> PngCompression {
+        if self.is_png_compact.load(Ordering::Relaxed) {
+            PngCompression::Compact
+        } else {
+            PngCompression::Fast
+        }
+    }
+
     /// Enables or disables automatic per-call profiling on public engine entry points.
     pub fn set_profiling(&self, enabled: bool) {
         self.profiling.set_enabled(enabled);

@@ -621,6 +621,7 @@ pub(crate) fn count(counter: Counter, value: u64) {
     }
 }
 
+#[cfg(any(feature = "gpu", test))]
 pub(crate) fn note(code: &str, message: impl FnOnce() -> String) {
     #[cfg(target_arch = "wasm32")]
     {

@@ -57,6 +57,30 @@ fn both_codecs_keep_every_pixel_and_repeat_their_bytes() {
     }
 }
 
+/// The file and how many diagnostics came with it.
+fn chosen(picture: &RgbaImage, compression: PngCompression) -> (Vec<u8>, usize) {
+    let (budget, mut found) = (RequestMemoryBudget::default(), Vec::new());
+    let encoded = encode_rgba_png_reported(picture, &budget, compression, &mut found);
+    assert!(found.iter().all(|d| d.code == "PngCompressionFallback"));
+    (encoded.unwrap().0, found.len())
+}
+
+#[test]
+fn only_a_fast_file_that_became_a_compact_one_is_reported() {
+    let (calm, noisy) = (flat(400, 300), noise(400, 300));
+    let (fast, compact) = (
+        chosen(&calm, PngCompression::Fast),
+        chosen(&calm, PngCompression::Compact),
+    );
+    assert_eq!((fast.1, compact.1), (0, 0));
+    assert!(compact.0.len() < fast.0.len());
+    assert_eq!(decoded(&fast.0), decoded(&compact.0));
+    assert_eq!(chosen(&noise(1, 1), PngCompression::Fast).1, 0);
+    let compact = chosen(&noisy, PngCompression::Compact);
+    assert_eq!(compact.1, 0);
+    assert_eq!(chosen(&noisy, PngCompression::Fast), (compact.0, 1));
+}
+
 #[test]
 fn only_a_picture_that_the_fast_codec_would_enlarge_gets_the_compact_one() {
     let budget = RequestMemoryBudget::default();
@@ -65,15 +89,23 @@ fn only_a_picture_that_the_fast_codec_would_enlarge_gets_the_compact_one() {
         encoded.map(|(png, _)| png)
     };
     let picture = flat(400, 300);
-    let fast = with(PngCodec::Fast, &picture, usize::MAX).unwrap();
+    let fast = with(PngCompression::Fast, &picture, usize::MAX).unwrap();
     assert_eq!(encode_rgba_png_deterministic(&picture).unwrap(), fast);
-    assert_eq!(with(PngCodec::Fast, &picture, fast.len()).unwrap(), fast);
-    assert!(with(PngCodec::Fast, &picture, fast.len() - 1).is_none());
+    assert_eq!(
+        with(PngCompression::Fast, &picture, fast.len()).unwrap(),
+        fast
+    );
+    assert!(with(PngCompression::Fast, &picture, fast.len() - 1).is_none());
 
     let picture = noise(400, 300);
     let raw = picture.pixels.len();
-    let compact = with(PngCodec::Compact, &picture, usize::MAX).unwrap();
-    assert!(with(PngCodec::Fast, &picture, usize::MAX).unwrap().len() > raw * 5 / 4);
+    let compact = with(PngCompression::Compact, &picture, usize::MAX).unwrap();
+    assert!(
+        with(PngCompression::Fast, &picture, usize::MAX)
+            .unwrap()
+            .len()
+            > raw * 5 / 4
+    );
     assert_eq!(encode_rgba_png_deterministic(&picture).unwrap(), compact);
     assert!(
         compact.len() < raw + raw / 100,
@@ -107,7 +139,7 @@ fn a_refused_write_raises_the_flag_but_never_fails() {
 fn every_budget_below_the_peak_fails_cleanly() {
     let picture = flat(53, 31);
     let (png, peak) = encode(&picture, usize::MAX >> 1).unwrap();
-    let scratch = PngCodec::Fast.scratch_bytes(53 * 4);
+    let scratch = PngCompression::Fast.scratch_bytes(53 * 4);
     assert!(peak >= scratch + png.len());
     let mut refused = 0;
     for limit in scratch..=peak {
@@ -129,20 +161,29 @@ fn every_budget_below_the_peak_fails_cleanly() {
 fn a_picture_whose_fast_file_exceeds_the_budget_still_gets_the_compact_one() {
     let picture = image(1024, 1024, |x, y| [(22 * (x + y + 1) % 256) as u8; 4]);
     let budget = RequestMemoryBudget::new(1 << 20);
-    let fast = encode_with(PngCodec::Fast, &picture, &budget, picture.pixels.len());
+    let fast = encode_with(
+        PngCompression::Fast,
+        &picture,
+        &budget,
+        picture.pixels.len(),
+    );
     assert!(matches!(fast, Err(DesignError::LimitExceeded { .. })));
-    let (png, _) = encode(&picture, 1 << 20).unwrap();
+    let mut found = Vec::new();
+    let (png, _res) =
+        encode_rgba_png_reported(&picture, &budget, PngCompression::Fast, &mut found).unwrap();
     assert_eq!(decoded(&png), picture.pixels);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].code, "PngCompressionFallback");
 }
 
 #[test]
 fn every_length_limit_stops_the_fast_codec_cleanly() {
     let picture = flat(53, 31);
     let budget = RequestMemoryBudget::default();
-    let whole = encode_with(PngCodec::Fast, &picture, &budget, usize::MAX);
+    let whole = encode_with(PngCompression::Fast, &picture, &budget, usize::MAX);
     let len = whole.unwrap().unwrap().0.len();
     for max_len in 0..=len {
-        let encoded = encode_with(PngCodec::Fast, &picture, &budget, max_len).unwrap();
+        let encoded = encode_with(PngCompression::Fast, &picture, &budget, max_len).unwrap();
         assert_eq!(encoded.is_some(), max_len == len, "{max_len} of {len}");
     }
     assert_eq!(budget.current_bytes(), 0);

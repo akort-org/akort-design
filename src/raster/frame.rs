@@ -10,7 +10,7 @@ use super::display_list::{
 };
 use super::halo::compute_supersample_halo_pad_seeded;
 use super::supersample::draw_on_cpu;
-use super::surface::{PixelLimit, encode_rgba_png_deterministic_budgeted};
+use super::surface::{PixelLimit, PngCompression, encode_rgba_png_reported};
 use super::transforms::{StandaloneTarget, compute_page_crop_bounds, resolve_standalone_target};
 use super::{ArtboardRender, RasterOptions, RasterOutput, Rasterizer};
 use crate::error::{DesignError, DesignResult};
@@ -89,8 +89,13 @@ pub(crate) struct DrawnFrame {
 }
 
 impl DrawnFrame {
-    pub(crate) fn into_output(self, budget: &RequestMemoryBudget) -> DesignResult<RasterOutput> {
-        let (png_bytes, png_res) = encode_rgba_png_deterministic_budgeted(&self.image, budget)?;
+    pub(crate) fn into_output(
+        mut self,
+        budget: &RequestMemoryBudget,
+        compression: PngCompression,
+    ) -> DesignResult<RasterOutput> {
+        let (png_bytes, png_res) =
+            encode_rgba_png_reported(&self.image, budget, compression, &mut self.diagnostics)?;
         let png_sha256 = hex::encode(Sha256::digest(&png_bytes));
         crate::perf::count(
             crate::perf::Counter::PeakRequestBytes,
@@ -273,7 +278,8 @@ impl Rasterizer<'_> {
         node_id: &NodeId,
         opts: &RasterOptions,
     ) -> DesignResult<RasterOutput> {
-        self.draw(node_id, opts, None)?.into_output(&opts.budget)
+        self.draw(node_id, opts, None)?
+            .into_output(&opts.budget, PngCompression::default())
     }
 
     /// Draws a page or a node as [`Self::render_node`] does. `tap` sees the list, and what it notes changes nothing in the picture.

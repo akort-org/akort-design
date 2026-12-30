@@ -62,8 +62,9 @@ pub use pixel_diff::{
     diff_rgba_with_budget,
 };
 pub use surface::{
-    MAX_DECODED_IMAGE_BUFFER_BYTES, MAX_SURFACE_BYTES, encode_rgba_png_deterministic,
-    encode_rgba_png_deterministic_budgeted,
+    MAX_DECODED_IMAGE_BUFFER_BYTES, MAX_SURFACE_BYTES, PngCompression,
+    encode_rgba_png_deterministic, encode_rgba_png_deterministic_budgeted,
+    encode_rgba_png_reported,
 };
 pub(crate) use surface::{PixelLimit, alloc_budgeted_mask, alloc_budgeted_pixmap};
 pub use svg_export::{SvgExportOutput, export_svg, export_svg_with_assets, export_svg_with_budget};

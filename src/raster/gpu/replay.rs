@@ -6,7 +6,7 @@ use super::device::{GpuContext, PoolTextureFormat, PooledTexture, TexturePool, V
 use super::final_resolve::resolve_root;
 use super::images::GpuImageCache;
 use super::pipelines::GpuPipelines;
-use super::readback::{readback_texture_rgba_async, wait_for_submitted_work_async};
+use super::readback::{READBACK_THREAD_REFUSED, readback_reported, wait_for_submitted_work_async};
 use super::replay_draw::{self, BooleanStroke, DrawPaint, DrawState, PathStroke};
 use super::replay_effects::Region;
 use super::replay_effects::{self, IsolatedLayer, LayerStack, MaskGroup, PassThroughLayer, Shadow};
@@ -827,10 +827,10 @@ async fn render_display_list_to_texture_reported_with_cap(
             result => return result,
         };
         // Comes first, because a refused allocation can also surface as whatever failed after it.
+        let mut has_refused = false;
         let (limit, reason) = if let Some(message) = ctx.take_out_of_memory() {
             *resources.images = GpuImageCache::new(ctx);
-            // One that failed to compile would stay invalid.
-            *resources.pipes = GpuPipelines::new(&ctx.device);
+            has_refused = true;
             (VRAM_LIMIT, out_of_memory_reason(&message))
         } else if let DesignError::LimitExceeded { limit, actual, max } = failed {
             (limit, limit_reason(limit, actual, max))
@@ -841,6 +841,10 @@ async fn render_display_list_to_texture_reported_with_cap(
         // Submissions in flight still hold host budget and VRAM that the retry needs.
         wait_for_submitted_work_async(ctx).await?;
         resources.pool.trim();
+        if has_refused {
+            // One that failed to compile would stay invalid; the new ones allocate, so they come after the memory is free.
+            *resources.pipes = GpuPipelines::new(&ctx.device);
+        }
         super::pass_timer::reset();
         let smaller = match limit {
             VRAM_LIMIT => planner.smaller(&plan)?,
@@ -918,7 +922,17 @@ async fn render_display_list_to_rgba_reported(
     let [width, height] = target.target_size;
     let vram = ctx.vram_budget();
     let (texture, straight) = (texture.texture(), Some(target.rounding));
-    readback_texture_rgba_async(ctx, vram, budget, texture, width, height, straight).await
+    let (size, mut refused) = ([width, height], None);
+    let read = readback_reported(ctx, (vram, budget), texture, size, straight, &mut refused).await;
+    if let Some(message) = refused {
+        let diagnostic = CapabilityDiagnostic {
+            code: READBACK_THREAD_REFUSED.to_owned(),
+            node_id: None,
+            message,
+        };
+        push_diagnostic_dedup_into(diagnostics, diagnostic);
+    }
+    read
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -1,7 +1,7 @@
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{DiffOptions, PixelDiffReport, RgbaImage};
 use crate::limits::{MAX_IMAGE_DECODED_BYTES, MAX_IMAGE_EDGE, ReservationHandle};
-use crate::raster::{RequestMemoryBudget, encode_rgba_png_deterministic_budgeted};
+use crate::raster::{PngCompression, RequestMemoryBudget, encode_rgba_png_reported};
 use crate::traits::PixelComparator;
 
 const LUMA_R: f64 = 0.29889531;
@@ -233,7 +233,8 @@ pub fn diff_rgba_with_bounds_precharged(
             pixels: diff_pixels,
             budget_guard: ReservationHandle::default(),
         };
-        let (bytes, res) = encode_rgba_png_deterministic_budgeted(&diff_img, budget)?;
+        let (bytes, res) =
+            encode_rgba_png_reported(&diff_img, budget, PngCompression::Compact, &mut Vec::new())?;
         (Some(bytes), Some(res))
     } else {
         (None, None)

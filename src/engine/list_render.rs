@@ -458,7 +458,7 @@ impl DesignEngine {
         }
 
         let mut output = drawn
-            .into_output(&budget)
+            .into_output(&budget, self.png_compression())
             .map_err(|err| unavail(format!("cached display-list PNG encoding failed: {err}")))?;
         if !fonts_unchanged(&self.shaper, key_font_state) {
             return Err(unavail(

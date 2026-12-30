@@ -210,7 +210,7 @@ pub(super) fn tight_rows(
     padded_bpr: u32,
 ) -> DesignResult<Vec<u8>> {
     let mut tight = vec![0; RowLayout::new(width, height)?.tight_bytes];
-    copy_rows(padded, [width, height], padded_bpr, None, &mut tight).map(|()| tight)
+    copy_rows(padded, [width, height], padded_bpr, None, &mut tight).map(|_| tight)
 }
 
 /// Bytes worth a thread of their own; a smaller share costs more to hand out than to copy.
@@ -236,14 +236,17 @@ fn spawn<'scope>(
     builder.spawn_scoped(scope, work).map(drop)
 }
 
-/// Fills `tight` with the pixels of `padded` without the padding of its rows, converted if `straight` says how.
+/// Code of the diagnostic for a frame copied by fewer threads than planned.
+pub(super) const READBACK_THREAD_REFUSED: &str = "ReadbackThreadRefused";
+
+/// Fills `tight` with the pixels of `padded` without the padding of its rows, converted if `straight` says how; tells why a thread was refused, if one was.
 fn copy_rows(
     padded: &[u8],
     [width, height]: [u32; 2],
     padded_bpr: u32,
     straight: Option<FigmaRounding>,
     tight: &mut [u8],
-) -> DesignResult<()> {
+) -> DesignResult<Option<String>> {
     let layout = RowLayout::new(width, height)?;
     let pitch = to_usize(u64::from(padded_bpr))?;
     let rows = to_usize(u64::from(height))?;
@@ -277,19 +280,18 @@ fn copy_rows(
             copy(padded, tight);
         }
     };
+    let mut refused = None;
     std::thread::scope(|scope| {
         for _ in 1..copy_threads(layout.tight_bytes) {
             // This thread copies whatever no other one takes, so a refused thread costs only time.
             if let Err(error) = spawn(scope, work) {
-                crate::perf::note("ReadbackThreadRefused", || {
-                    format!("fewer threads copy the frame: {error}")
-                });
+                refused = Some(format!("fewer threads copied the frame: {error}"));
                 break;
             }
         }
         work();
     });
-    Ok(())
+    Ok(refused)
 }
 
 // Rejects invalid copies here because wgpu would report them as a sticky uncaptured error.
@@ -324,13 +326,25 @@ pub async fn readback_texture_rgba_async(
     height: u32,
     straight: Option<FigmaRounding>,
 ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
-    let padded_bpr = RowLayout::new(width, height)?.padded_bpr;
-    let strip = (READBACK_STRIP_BYTES / padded_bpr).max(1);
     let (size, budgets) = ([width, height], (vram, budget));
-    read_in_strips(ctx, budgets, texture, size, straight, strip).await
+    readback_reported(ctx, budgets, texture, size, straight, &mut None).await
 }
 
-/// [`readback_texture_rgba_async`] that copies so many rows at a time.
+/// [`readback_texture_rgba_async`] that tells in `refused` why fewer threads than planned copied the rows.
+pub(super) async fn readback_reported(
+    ctx: &GpuContext,
+    budgets: (&GpuVramBudget, &RequestMemoryBudget),
+    texture: &wgpu::Texture,
+    size: [u32; 2],
+    straight: Option<FigmaRounding>,
+    refused: &mut Option<String>,
+) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+    let padded_bpr = RowLayout::new(size[0], size[1])?.padded_bpr;
+    let strip = (READBACK_STRIP_BYTES / padded_bpr).max(1);
+    read_in_strips(ctx, budgets, texture, size, straight, strip, refused).await
+}
+
+/// [`readback_reported`] that copies so many rows at a time.
 async fn read_in_strips(
     ctx: &GpuContext,
     (vram, budget): (&GpuVramBudget, &RequestMemoryBudget),
@@ -338,6 +352,7 @@ async fn read_in_strips(
     [width, height]: [u32; 2],
     straight: Option<FigmaRounding>,
     strip: u32,
+    refused: &mut Option<String>,
 ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
     let _span = crate::perf::span(crate::perf::Stage::GpuReadback);
     ensure_healthy(ctx)?;
@@ -352,7 +367,8 @@ async fn read_in_strips(
         .zip(pixels.chunks_mut(strip_bytes))
     {
         let rows = (first, strip.min(height - first));
-        read_strip(ctx, (vram, budget), texture, width, rows, straight, pixels).await?;
+        let strip = read_strip(ctx, (vram, budget), texture, width, rows, straight, pixels).await?;
+        *refused = refused.take().or(strip);
     }
     Ok((pixels, output_res))
 }
@@ -366,7 +382,7 @@ async fn read_strip(
     (first, height): (u32, u32),
     straight: Option<FigmaRounding>,
     pixels: &mut [u8],
-) -> DesignResult<()> {
+) -> DesignResult<Option<String>> {
     let layout = RowLayout::new(width, height)?;
     ensure_buffer_size(ctx, &layout)?;
     let charge = Arc::new(StagingCharge::new(
@@ -545,15 +561,17 @@ mod tests {
     }
 
     #[test]
-    fn refused_threads_leave_all_rows_to_the_caller() {
+    fn refused_threads_leave_all_rows_to_the_caller_and_are_reported() {
         let layout = RowLayout::new(700, 1500).unwrap();
         let bytes = 0..layout.staging_bytes;
         let staging: Vec<u8> = bytes.map(|at| (at * at / 7 % 256) as u8).collect();
         let copied = |refuse: bool| {
             REFUSE_THREADS.set(refuse);
-            let tight = tight_rows(&staging, 700, 1500, layout.padded_bpr);
+            let mut tight = vec![0; layout.tight_bytes];
+            let told = copy_rows(&staging, [700, 1500], layout.padded_bpr, None, &mut tight);
             REFUSE_THREADS.set(false);
-            tight.unwrap()
+            assert_eq!(told.unwrap().is_some(), refuse);
+            tight
         };
         assert!(copied(true) == copied(false));
     }
@@ -713,8 +731,9 @@ mod tests {
         for (strip, staging) in [(1, 256), (4, 4 * 256), (6, 1536), (9, 1536)] {
             let budget = RequestMemoryBudget::new(888 + staging);
             let read = |budget| {
-                let size = [WIDTH, HEIGHT];
-                let read = read_in_strips(&ctx, (vram, budget), &texture, size, None, strip);
+                let (size, refused) = ([WIDTH, HEIGHT], &mut None);
+                let read =
+                    read_in_strips(&ctx, (vram, budget), &texture, size, None, strip, refused);
                 futures_executor::block_on(read)
             };
             let (bytes, reservation) = read(&budget).unwrap();

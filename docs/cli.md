@@ -194,6 +194,7 @@ akort-design render card.akd --node card --node card.title -o out/
 | `--rounding` | `export` | `export` (Figma's Export button) or `plugin` (a plugin's `exportAsync`) |
 | `--blur-kernel` | `tent` | `tent` (Figma's look) or `gaussian` |
 | `--dither` | `on` | `on` (Figma's look) or `off` |
+| `--png-compression` | `fast` | `fast` (quick to write) or `compact` (smaller files, for production exports). The pixels are the same. |
 | `--font-dir`, `--emoji` | | See Fonts and emoji. |
 | `--direct` | off | Skip the compiled `.fig` and both caches. |
 | `--no-cache` | off | Skip only the display-list cache. |
@@ -201,7 +202,8 @@ akort-design render card.akd --node card --node card.title -o out/
 | Theme, viewport, matrix flags | | See Theme and viewport flags. |
 
 - PNG without `--out` writes no picture, only the summary. SVG without `--out` goes to stdout.
-- `--backend`, `--rounding`, `--blur-kernel`, `--dither`, `--emoji` and a repeated `--node` are for PNG only.
+- `--backend`, `--rounding`, `--blur-kernel`, `--dither`, `--png-compression`, `--emoji` and a repeated `--node` are for PNG only.
+- A noisy picture that `fast` would make longer than its raw pixels is written as `compact`, with the diagnostic `PngCompressionFallback`.
 - In a file name, characters of the node id other than letters, digits, `.`, `-`, `_` become `_`.
 - If one of several nodes fails, the others are still drawn and the exit code is 1.
 - `--json`, PNG: `{file, format, width, height, scale_applied, png_sha256, compiled_fig_path, compiled_fig_sha256, cache_hit, list_cache, backend_used, out, diagnostics[]}`.
@@ -224,7 +226,7 @@ akort-design inspect-at card.akd --node card --x 32 --y 24 --depth all --out ins
 | `--pad PX` | `24` | Border around the point in the context picture. |
 | `-o`, `--out DIR` | none | Write `context.png` and `element_<n>.png`. |
 
-Also accepts, as `render` does: `--scale`, `--max-edge`, `--backend`, `--rounding`, `--blur-kernel`, `--dither`, `--font-dir`, `--emoji`, `--no-cache` and the theme and viewport flags, but no matrix flags.
+Also accepts, as `render` does: `--scale`, `--max-edge`, `--backend`, `--rounding`, `--blur-kernel`, `--dither`, `--png-compression`, `--font-dir`, `--emoji`, `--no-cache` and the theme and viewport flags, but no matrix flags.
 
 ```text
 pixel (32, 24) point (32, 24) #dbdee2ff | 240x100 @1x | backend cpu | cache hit

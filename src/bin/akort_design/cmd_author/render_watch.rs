@@ -77,6 +77,13 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
             "`--emoji` is not supported for SVG render output",
         ));
     }
+    let explicit_compression = cmd.opt_png_compression()?;
+    if fmt == "svg" && explicit_compression.is_some() {
+        return Err(invalid_param(
+            "`--png-compression` is not supported for SVG render output",
+        ));
+    }
+    engine.set_png_compression(explicit_compression.unwrap_or_default());
     let direct = cmd.has("--direct");
     let no_cache = cmd.has("--no-cache");
     let is_fig = rel.to_ascii_lowercase().ends_with(".fig");

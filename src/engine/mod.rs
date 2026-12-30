@@ -54,6 +54,7 @@ use std::fmt;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
 use serde::{Deserialize, Serialize};
 
@@ -276,6 +277,7 @@ pub struct DesignEngine {
     icons: LucideIconResolver,
     config: DesignEngineConfig,
     profiling: profiling::ProfilingState,
+    is_png_compact: AtomicBool,
 }
 
 impl fmt::Debug for DesignEngine {
@@ -369,6 +371,7 @@ impl DesignEngine {
             icons: LucideIconResolver::new(),
             config,
             profiling: profiling::ProfilingState::default(),
+            is_png_compact: AtomicBool::new(false),
         })
     }
 
@@ -402,6 +405,7 @@ impl DesignEngine {
             icons: LucideIconResolver::new(),
             config,
             profiling: profiling::ProfilingState::default(),
+            is_png_compact: AtomicBool::new(false),
         })
     }
 

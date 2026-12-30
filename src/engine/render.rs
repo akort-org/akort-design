@@ -247,7 +247,7 @@ impl DesignEngine {
         };
         let drawn = draw_target_from_rasterizer(doc, resolved, &rasterizer, node_id, &opts, tap)?;
         let is_budget_bound = drawn.is_budget_bound;
-        let mut output = drawn.into_output(&opts.budget)?;
+        let mut output = drawn.into_output(&opts.budget, self.png_compression())?;
         let fonts = self.shaper.font_diagnostics().to_vec();
         extend_diagnostics_dedup(&mut output.diagnostics, fonts);
         // Reopening re-checks each file identity, in case a decoder hid a mid-render change.

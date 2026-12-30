@@ -42,7 +42,9 @@ pub(super) fn run_inspect(cmd: &ParsedCmd) -> DesignResult<u8> {
     let node = cmd.opt("--node");
     let out_dir = cmd.opt("--out");
 
+    let png_compression = cmd.opt_png_compression()?.unwrap_or_default();
     let (engine, rel) = open_file(cmd)?;
+    engine.set_png_compression(png_compression);
     let req = InspectRequest {
         x,
         y,

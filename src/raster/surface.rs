@@ -4,14 +4,14 @@ use std::io::Write as _;
 use tiny_skia::{Mask, Pixmap, PremultipliedColorU8};
 
 use crate::error::{DesignError, DesignResult};
-use crate::ir::RgbaImage;
+use crate::ir::{CapabilityDiagnostic, RgbaImage};
 use crate::limits::{
     MAX_CPU_RENDER_PIXELS, MAX_IMAGE_DECODED_BYTES, MAX_RENDER_EDGE, MAX_RENDER_PIXELS,
     MemoryReservation, RequestMemoryBudget, ReservationHandle,
 };
 
 use super::exact::unpremultiply_pixels;
-use super::{FigmaRounding, RasterOptions};
+use super::{FigmaRounding, RasterOptions, push_diagnostic_dedup_into};
 
 /// Bytes of the largest surface of the CPU.
 pub const MAX_SURFACE_BYTES: usize = (MAX_CPU_RENDER_PIXELS as usize) * 4;
@@ -163,16 +163,34 @@ impl std::io::Write for BudgetedVecWriter<'_> {
     }
 }
 
-/// How the pixels are packed; the pixels and the memory budget decide which one a picture gets.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PngCodec {
-    /// fdeflate, whose fixed code makes noise up to half as large again.
+/// What a PNG file has beside its pixels at most, so that no small picture counts as one that got longer.
+const PNG_OVERHEAD_BYTES: usize = 1024;
+
+/// How a picture is packed into a PNG file; its pixels are the same either way.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PngCompression {
+    /// Many times faster, with larger files; a picture that it would make longer than its pixels gets [`Self::Compact`].
+    #[default]
     Fast,
-    /// DEFLATE at its default level: many times slower, but never much longer than the pixels.
+    /// DEFLATE at its default level, for small files.
     Compact,
 }
 
-impl PngCodec {
+impl std::str::FromStr for PngCompression {
+    type Err = DesignError;
+
+    fn from_str(value: &str) -> DesignResult<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "fast" => Ok(Self::Fast),
+            "compact" => Ok(Self::Compact),
+            _ => Err(DesignError::InvalidParams(format!(
+                "invalid PNG compression `{value}`: expected `fast` or `compact`"
+            ))),
+        }
+    }
+}
+
+impl PngCompression {
     const STREAM_CHUNK: usize = 32 * 1024;
     /// Window, hash chains and output buffer of flate2 on miniz_oxide, 352,094 bytes when measured.
     const COMPACT_STATE_BYTES: usize = 384 * 1024;
@@ -206,6 +224,16 @@ pub fn encode_rgba_png_deterministic_budgeted(
     rgba: &RgbaImage,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+    encode_rgba_png_reported(rgba, budget, PngCompression::Fast, &mut Vec::new())
+}
+
+/// [`encode_rgba_png_deterministic_budgeted`] with a chosen [`PngCompression`], which adds to `diagnostics` when it had to use another one.
+pub fn encode_rgba_png_reported(
+    rgba: &RgbaImage,
+    budget: &RequestMemoryBudget,
+    compression: PngCompression,
+    diagnostics: &mut Vec<CapabilityDiagnostic>,
+) -> DesignResult<(Vec<u8>, MemoryReservation)> {
     let _span = crate::perf::span(crate::perf::Stage::PngEncode);
     if rgba.width == 0 || rgba.height == 0 {
         return Err(DesignError::InvalidParams(
@@ -222,21 +250,33 @@ pub fn encode_rgba_png_deterministic_budgeted(
             rgba.pixels.len()
         )));
     }
-    let reason = match encode_with(PngCodec::Fast, rgba, budget, expected) {
-        Ok(Some(encoded)) => return Ok(encoded),
-        Ok(None) => format!("needs more than the {expected} bytes of the pixels"),
-        // Its longer file may be all that does not fit.
-        Err(error @ DesignError::LimitExceeded { .. }) => format!("ran out of memory ({error})"),
-        Err(error) => return Err(error),
-    };
-    crate::perf::note("PngCompactCodec", || format!("the fast PNG codec {reason}"));
-    encode_with(PngCodec::Compact, rgba, budget, usize::MAX)?
+    if compression == PngCompression::Fast {
+        let max_len = expected.saturating_add(PNG_OVERHEAD_BYTES);
+        let reason = match encode_with(PngCompression::Fast, rgba, budget, max_len) {
+            Ok(Some(encoded)) => return Ok(encoded),
+            Ok(None) => format!("needs more than the {expected} bytes of the pixels"),
+            // Its longer file may be all that does not fit.
+            Err(error @ DesignError::LimitExceeded { .. }) => {
+                format!("ran out of memory ({error})")
+            }
+            Err(error) => return Err(error),
+        };
+        let diagnostic = CapabilityDiagnostic {
+            code: "PngCompressionFallback".to_owned(),
+            node_id: None,
+            message: format!(
+                "fast PNG compression {reason}; the slower compact one was used, with the same pixels"
+            ),
+        };
+        push_diagnostic_dedup_into(diagnostics, diagnostic);
+    }
+    encode_with(PngCompression::Compact, rgba, budget, usize::MAX)?
         .ok_or_else(|| DesignError::Internal("PNG output length overflow".to_owned()))
 }
 
 /// The file, or `None` once it is longer than `max_len`.
 fn encode_with(
-    codec: PngCodec,
+    codec: PngCompression,
     rgba: &RgbaImage,
     budget: &RequestMemoryBudget,
     max_len: usize,
@@ -252,8 +292,8 @@ fn encode_with(
         encoder.set_compression(codec.compression());
         encoder.set_filter(png::Filter::Paeth);
         let mut writer = encoder.write_header()?;
-        let mut stream = writer.stream_writer_with_size(PngCodec::STREAM_CHUNK)?;
-        for part in rgba.pixels.chunks(PngCodec::STREAM_CHUNK) {
+        let mut stream = writer.stream_writer_with_size(PngCompression::STREAM_CHUNK)?;
+        for part in rgba.pixels.chunks(PngCompression::STREAM_CHUNK) {
             if stopped.get() {
                 return Ok(());
             }

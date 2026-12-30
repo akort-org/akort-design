@@ -300,7 +300,8 @@ python3 scripts/bench.py --compare before.json after.json
 ```text
 akort-design inspect-at <file> --x <f32> --y <f32> [--node ID] [--depth N|all] [--pad PX]
     [-s|--scale S] [--max-edge PX] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>]
-    [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--mode M] [--theme FILE]
+    [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--png-compression <fast|compact>]
+    [--mode M] [--theme FILE]
     [--set K=V] [--viewport WxH] [--no-cache] [-o|--out DIR] [--json]
 ```
 

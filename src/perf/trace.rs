@@ -6,7 +6,7 @@ use serde::Serialize;
 
 use crate::error::{DesignError, DesignResult};
 
-use super::types::{ProfileEventKind, ProfileReport, Stage};
+use super::types::{ProfileEventKind, ProfileReport};
 
 /// Process ID assigned to CPU thread tracks in exported Chrome traces.
 pub const CPU_PID: u32 = 1;
@@ -15,7 +15,7 @@ pub const CPU_PID: u32 = 1;
 pub const GPU_PID: u32 = 2;
 
 /// Annotation placed on GPU pass events because GPU and CPU clocks are not correlated.
-pub const GPU_CLOCK_NOTE: &str = "uncorrelated; anchored to CPU gpu_encode start";
+pub const GPU_CLOCK_NOTE: &str = "uncorrelated; placed at frame CPU start plus GPU pass offset";
 
 /// Top-level Chrome Trace Event JSON document.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -64,10 +64,9 @@ pub struct CompleteEvent {
 }
 
 /// Extra arguments attached to GPU pass events to explain clock placement.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct GpuPassArgs {
     pub clock_correlation: &'static str,
-    pub raw_gpu_start_us: f64,
 }
 
 /// Builds a typed [`ChromeTrace`] from a [`ProfileReport`].
@@ -135,41 +134,19 @@ pub fn build_chrome_trace(report: &ProfileReport) -> ChromeTrace {
         }));
     }
 
-    if !report.gpu_passes.is_empty() {
-        let anchor_us = gpu_encode_anchor_us(report);
-        let min_gpu_start_us = report
-            .gpu_passes
-            .iter()
-            .map(|pass| pass.start_us)
-            .filter(|v| v.is_finite())
-            .fold(f64::INFINITY, f64::min);
-        let base_gpu_us = if min_gpu_start_us.is_finite() {
-            min_gpu_start_us
-        } else {
-            0.0
-        };
-
-        for pass in &report.gpu_passes {
-            let raw_start = if pass.start_us.is_finite() {
-                pass.start_us
-            } else {
-                base_gpu_us
-            };
-            let offset_us = (raw_start - base_gpu_us).max(0.0);
-            trace_events.push(ChromeTraceEvent::Complete(CompleteEvent {
-                name: pass.label.clone(),
-                cat: "gpu_pass",
-                ph: "X",
-                ts: anchor_us + offset_us,
-                dur: sanitize_non_negative(pass.duration_us),
-                pid: GPU_PID,
-                tid: 0,
-                args: Some(GpuPassArgs {
-                    clock_correlation: GPU_CLOCK_NOTE,
-                    raw_gpu_start_us: raw_start,
-                }),
-            }));
-        }
+    for pass in &report.gpu_passes {
+        trace_events.push(ChromeTraceEvent::Complete(CompleteEvent {
+            name: pass.label.clone(),
+            cat: "gpu_pass",
+            ph: "X",
+            ts: sanitize_non_negative(pass.start_us),
+            dur: sanitize_non_negative(pass.duration_us),
+            pid: GPU_PID,
+            tid: 0,
+            args: Some(GpuPassArgs {
+                clock_correlation: GPU_CLOCK_NOTE,
+            }),
+        }));
     }
 
     ChromeTrace {
@@ -193,23 +170,6 @@ fn metadata_event(name: &'static str, pid: u32, tid: u32, track_name: String) ->
         tid,
         args: MetadataNameArgs { name: track_name },
     })
-}
-
-fn gpu_encode_anchor_us(report: &ProfileReport) -> f64 {
-    let from_events = report
-        .events
-        .iter()
-        .filter(|event| event.kind == ProfileEventKind::Stage(Stage::GpuEncode))
-        .map(|event| sanitize_non_negative(event.start_us))
-        .reduce(f64::min);
-    if let Some(ts) = from_events {
-        return ts;
-    }
-    report
-        .stages
-        .iter()
-        .find(|stat| stat.stage == Stage::GpuEncode)
-        .map_or(0.0, |stat| sanitize_non_negative(stat.start_ms) * 1_000.0)
 }
 
 fn sanitize_non_negative(value: f64) -> f64 {

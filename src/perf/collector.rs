@@ -21,6 +21,9 @@ pub const MAX_EVENTS: usize = 65_536;
 /// Note code emitted when a session exceeds [`MAX_EVENTS`].
 pub const NOTE_EVENTS_CAPPED: &str = "EventsCapped";
 
+/// Note code emitted when a span guard is dropped on a different thread than the one that created it.
+pub const NOTE_SPAN_MOVED_THREAD: &str = "SpanMovedThread";
+
 /// Note code emitted on `wasm32` targets where `Instant::now` is unavailable.
 pub const NOTE_WASM_UNAVAILABLE: &str = "ProfilingUnavailableOnWasm";
 
@@ -216,7 +219,23 @@ impl Collector {
         if state.finished {
             return;
         }
-        state.cache = Some(outcome);
+        match outcome {
+            CacheOutcome::Hit => {
+                state.counters.cache_hits = state.counters.cache_hits.saturating_add(1);
+            }
+            CacheOutcome::Miss => {
+                state.counters.cache_misses = state.counters.cache_misses.saturating_add(1);
+            }
+            CacheOutcome::Bypass => {
+                state.counters.cache_bypasses = state.counters.cache_bypasses.saturating_add(1);
+            }
+            CacheOutcome::Mixed => {}
+        }
+        state.cache = match (state.cache, outcome) {
+            (None, next) => Some(next),
+            (Some(prev), next) if prev == next => Some(prev),
+            (Some(_), _) => Some(CacheOutcome::Mixed),
+        };
     }
 
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "gpu", test)))]

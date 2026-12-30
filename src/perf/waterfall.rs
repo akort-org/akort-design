@@ -196,7 +196,7 @@ fn write_gpu_passes(out: &mut String, passes: &[super::types::GpuPass]) {
 }
 
 fn write_counters(out: &mut String, counters: &ProfileCounters) {
-    let entries: [(&str, u64, bool); 9] = [
+    let entries: [(&str, u64, bool); 12] = [
         (
             "display_list_commands",
             counters.display_list_commands,
@@ -210,6 +210,9 @@ fn write_counters(out: &mut String, counters: &ProfileCounters) {
         ("peak_surfaces", counters.peak_surfaces, false),
         ("peak_vram_bytes", counters.peak_vram_bytes, true),
         ("peak_request_bytes", counters.peak_request_bytes, true),
+        ("cache_hits", counters.cache_hits, false),
+        ("cache_misses", counters.cache_misses, false),
+        ("cache_bypasses", counters.cache_bypasses, false),
     ];
 
     if entries.iter().all(|(_, value, _)| *value == 0) {

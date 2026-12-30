@@ -22,6 +22,7 @@ use super::profile::{CliProfiler, print_inspect_json};
 const MAX_TEXT_PREVIEW_CHARS: usize = 80;
 
 pub(super) fn run_inspect(cmd: &ParsedCmd) -> DesignResult<u8> {
+    let profiler = CliProfiler::start(cmd)?;
     let x = required_f32(cmd, "--x")?;
     let y = required_f32(cmd, "--y")?;
     let depth = parse_depth(cmd.opt("--depth"))?;
@@ -41,7 +42,6 @@ pub(super) fn run_inspect(cmd: &ParsedCmd) -> DesignResult<u8> {
     let node = cmd.opt("--node");
     let out_dir = cmd.opt("--out");
 
-    let profiler = CliProfiler::start(cmd);
     let (engine, rel) = open_file(cmd)?;
     let req = InspectRequest {
         x,

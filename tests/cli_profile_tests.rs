@@ -3,6 +3,7 @@
 
 use std::fs;
 use std::io::Read;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
@@ -60,7 +61,6 @@ struct TraceMetaArgs {
 #[derive(Debug, Deserialize)]
 struct TraceGpuArgs {
     clock_correlation: String,
-    raw_gpu_start_us: f64,
 }
 
 fn drain<R: Read + Send + 'static>(mut reader: R) -> JoinHandle<String> {
@@ -213,7 +213,6 @@ fn assert_valid_trace_file(path: &Path) {
                 if *pid == 2 {
                     let gpu_args = args.as_ref().expect("GPU pass event must have args");
                     assert!(gpu_args.clock_correlation.contains("uncorrelated"));
-                    assert!(gpu_args.raw_gpu_start_us.is_finite());
                 }
             }
         }
@@ -478,6 +477,11 @@ fn all_render_json_forms_batch_matrix_svg_inline_and_svg_file() {
     assert_waterfall_stderr(&batch_prof.stderr);
     assert_valid_trace_file(&batch_trace);
     assert_json_profile_matches_baseline(&batch_base.stdout, &batch_prof.stdout);
+    let batch_prof_val: Value = serde_json::from_str(&batch_prof.stdout).expect("batch json");
+    let batch_report: ProfileReport =
+        serde_json::from_value(batch_prof_val["profile"].clone()).expect("batch profile");
+    assert_eq!(batch_report.cache, Some(CacheOutcome::Bypass));
+    assert_eq!(batch_report.counters.cache_bypasses, 2);
 
     // Matrix render (--all-modes).
     let matrix_base = run_akort_ok(&[
@@ -769,92 +773,186 @@ fn trace_write_error_fails_nonzero_and_command_failure_prints_partial_waterfall(
 fn cold_render_has_fig_encode_and_file_write_and_warm_omits_fig_encode() {
     let dir = setup_minimal_workspace();
     let root = dir.path().to_str().expect("utf8");
-    let out_png = dir.path().join("out.png");
-    let out_arg = out_png.to_str().expect("utf8");
-
+    let out_arg = dir.path().join("out.png").to_string_lossy().into_owned();
     let parse_profile = |stdout: &str| -> ProfileReport {
         let mut obj: Value = serde_json::from_str(stdout).expect("parse render JSON");
         let prof = obj
             .as_object_mut()
-            .expect("JSON object")
+            .expect("object")
             .remove("profile")
-            .expect("profile field");
+            .expect("profile");
         serde_json::from_value(prof).expect("ProfileReport")
     };
+    let run_in = |spec: &str| {
+        let mut args: Vec<&str> = vec!["--root", root];
+        args.extend(spec.split_whitespace());
+        run_akort_ok(&args)
+    };
 
-    let cold = run_akort_ok(&[
-        "--root",
-        root,
-        "--json",
-        "render",
-        "minimal.akdesign",
-        "--node",
-        "header",
-        "--backend",
-        "cpu",
-        "--profile",
-        "-o",
-        out_arg,
-    ]);
+    let render_args = format!(
+        "--json render minimal.akdesign --node header --backend cpu --profile -o {out_arg}"
+    );
+    let cold = run_in(&render_args);
     let cold_report = parse_profile(&cold.stdout);
     assert_eq!(cold_report.cache, Some(CacheOutcome::Miss));
     assert!(
         cold_report
             .stages
             .iter()
-            .any(|s| s.stage == Stage::FigEncode),
-        "cold render must record fig_encode: {:?}",
-        cold_report.stages
+            .any(|s| s.stage == Stage::FigEncode)
     );
     assert!(
         cold_report
             .stages
             .iter()
-            .any(|s| s.stage == Stage::FileWrite),
-        "cold render with --out must record file_write: {:?}",
-        cold_report.stages
+            .any(|s| s.stage == Stage::FileWrite)
     );
     assert!(
         cold_report.unattributed_ms >= 0.0 && cold_report.unattributed_ms <= cold_report.wall_ms
     );
-    assert!(cold.stderr.contains("fig_encode"), "{}", cold.stderr);
-    assert!(cold.stderr.contains("file_write"), "{}", cold.stderr);
-    assert!(cold.stderr.contains("unattributed"), "{}", cold.stderr);
-    assert!(cold.stderr.contains("% of wall)"), "{}", cold.stderr);
+    for needle in ["fig_encode", "file_write", "unattributed", "% of wall)"] {
+        assert!(
+            cold.stderr.contains(needle),
+            "missing `{needle}`:\n{}",
+            cold.stderr
+        );
+    }
 
-    let warm = run_akort_ok(&[
-        "--root",
-        root,
-        "--json",
-        "render",
-        "minimal.akdesign",
-        "--node",
-        "header",
-        "--backend",
-        "cpu",
-        "--profile",
-        "-o",
-        out_arg,
-    ]);
+    let warm = run_in(&render_args);
     let warm_report = parse_profile(&warm.stdout);
     assert_eq!(warm_report.cache, Some(CacheOutcome::Hit));
     assert!(
         warm_report
             .stages
             .iter()
-            .all(|s| s.stage != Stage::FigEncode),
-        "warm render must not record fig_encode: {:?}",
-        warm_report.stages
+            .all(|s| s.stage != Stage::FigEncode)
     );
     assert!(
         warm_report
             .stages
             .iter()
-            .any(|s| s.stage == Stage::FileWrite),
-        "warm render with --out must record file_write: {:?}",
-        warm_report.stages
+            .any(|s| s.stage == Stage::FileWrite)
     );
     assert!(!warm.stderr.contains("fig_encode"), "{}", warm.stderr);
-    assert!(warm.stderr.contains("file_write"), "{}", warm.stderr);
-    assert!(warm.stderr.contains("unattributed"), "{}", warm.stderr);
+    assert!(warm.stderr.contains("file_write") && warm.stderr.contains("unattributed"));
+
+    run_in("render minimal.akdesign --node header --mode dark --backend cpu");
+    let mixed =
+        run_in("--json render minimal.akdesign --node header --all-modes --backend cpu --profile");
+    let mixed_report = parse_profile(&mixed.stdout);
+    assert_eq!(mixed_report.cache, Some(CacheOutcome::Mixed));
+    assert_eq!(mixed_report.counters.cache_hits, 1);
+    assert_eq!(mixed_report.counters.cache_misses, 1);
+}
+
+#[test]
+fn trace_out_rejects_input_output_dir_symlinks_and_project_sources() {
+    let dir = setup_minimal_workspace();
+    let root = dir.path().to_str().expect("utf8");
+    let input_path = dir.path().join("minimal.akdesign");
+    let orig_input = fs::read(&input_path).expect("read input");
+
+    symlink(&input_path, dir.path().join("link_to_input.json")).expect("symlink input");
+    let out_dir = dir.path().join("out_dir");
+    fs::create_dir(&out_dir).expect("mkdir out_dir");
+    symlink(&out_dir, dir.path().join("link_out_dir")).expect("symlink dir");
+    let existing_png = dir.path().join("keep.png");
+    fs::write(&existing_png, b"PNG_KEEP").expect("seed png");
+
+    let cases: &[(&str, Option<&str>, &str)] = &[
+        (
+            "render minimal.akdesign --backend cpu",
+            Some("keep.png"),
+            "./keep.png",
+        ),
+        (
+            "render minimal.akdesign --backend cpu",
+            Some("keep.png"),
+            "nope/../keep.png",
+        ),
+        (
+            "render minimal.akdesign --node does-not-exist --backend cpu",
+            None,
+            "minimal.akdesign",
+        ),
+        ("check minimal.akdesign", None, "link_to_input.json"),
+        ("check minimal.akdesign", None, "other.akd"),
+        ("check minimal.akdesign", None, "other.fig"),
+        ("check minimal.akdesign", None, "akdesign.toml"),
+        ("build minimal.akdesign", Some("out.fig"), "out.fig"),
+        (
+            "build minimal.akdesign --all-modes",
+            Some("bmat"),
+            "bmat/trace.json",
+        ),
+        (
+            "render minimal.akdesign --all-modes --backend cpu",
+            Some("rmat"),
+            "rmat/sub/trace.json",
+        ),
+        (
+            "render minimal.akdesign --node header --node divider --backend cpu",
+            Some("out_dir"),
+            "link_out_dir/trace.json",
+        ),
+        (
+            "inspect-at minimal.akdesign --x 10 --y 10 --backend cpu",
+            Some("insp"),
+            "insp/trace.json",
+        ),
+    ];
+
+    for &(base, out_rel, trace_rel) in cases {
+        let mut args: Vec<String> = vec!["--root".into(), root.into()];
+        args.extend(base.split_whitespace().map(str::to_owned));
+        if let Some(o) = out_rel {
+            args.push("-o".into());
+            args.push(dir.path().join(o).to_string_lossy().into_owned());
+        }
+        args.push("--trace-out".into());
+        args.push(dir.path().join(trace_rel).to_string_lossy().into_owned());
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_akort(&refs);
+        assert_eq!(out.status.code(), Some(2), "{args:?}: {}", out.stderr);
+    }
+
+    assert_eq!(fs::read(&input_path).expect("input"), orig_input);
+    assert_eq!(fs::read(&existing_png).expect("png"), b"PNG_KEEP");
+    for absent in [
+        "other.akd",
+        "other.fig",
+        "akdesign.toml",
+        "out_dir/trace.json",
+        "bmat",
+        "rmat",
+        "insp",
+    ] {
+        assert!(
+            !dir.path().join(absent).exists(),
+            "{absent} must not be created"
+        );
+    }
+
+    // Relative `./` and `..` paths to a not-yet-existing output file.
+    for rel_trace in ["./new.png", "sub/../new.png"] {
+        let mut cmd = Command::new(AKORT_BIN);
+        cmd.current_dir(dir.path())
+            .args([
+                "render",
+                "minimal.akdesign",
+                "--backend",
+                "cpu",
+                "-o",
+                "new.png",
+                "--trace-out",
+                rel_trace,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn relative");
+        let status = wait_bounded(&mut child, CMD_TIMEOUT, "relative trace-out");
+        assert_eq!(status.code(), Some(2), "relative {rel_trace}");
+    }
+    assert!(!dir.path().join("new.png").exists());
 }

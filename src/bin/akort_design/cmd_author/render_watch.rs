@@ -27,7 +27,7 @@ use super::render_batch::{BatchArgs, run_render_batch};
 use super::{cell_slug, matrix_opts, open_file};
 
 pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
-    let profiler = CliProfiler::start(cmd);
+    let profiler = CliProfiler::start(cmd)?;
     let (engine, rel) = open_file(cmd)?;
     let (ov, vp, out) = (
         cmd.theme.to_overlay()?,

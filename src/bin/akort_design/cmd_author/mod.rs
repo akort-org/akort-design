@@ -81,7 +81,7 @@ pub(super) fn warn_raised_limits(engine: &DesignEngine) -> DesignResult<()> {
 }
 
 fn run_check(cmd: &ParsedCmd) -> DesignResult<u8> {
-    let profiler = CliProfiler::start(cmd);
+    let profiler = CliProfiler::start(cmd)?;
     let (engine, rel) = open_file(cmd)?;
     let mode = if cmd.has("--lossless") {
         ValidationMode::LosslessImport
@@ -114,7 +114,7 @@ fn run_check(cmd: &ParsedCmd) -> DesignResult<u8> {
 }
 
 fn run_build(cmd: &ParsedCmd) -> DesignResult<u8> {
-    let profiler = CliProfiler::start(cmd);
+    let profiler = CliProfiler::start(cmd)?;
     let (engine, rel) = open_file(cmd)?;
     let (ov, vp, out) = (
         cmd.theme.to_overlay()?,

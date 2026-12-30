@@ -25,7 +25,6 @@ struct ParsedTraceEvent {
 struct ParsedArgs {
     name: Option<String>,
     clock_correlation: Option<String>,
-    raw_gpu_start_us: Option<f64>,
 }
 
 fn sample_full_report() -> ProfileReport {
@@ -100,6 +99,9 @@ fn sample_full_report() -> ProfileReport {
             peak_surfaces: 4,
             peak_vram_bytes: 0,
             peak_request_bytes: 2_097_152,
+            cache_hits: 0,
+            cache_misses: 1,
+            cache_bypasses: 0,
         },
         cache: Some(CacheOutcome::Miss),
         notes: vec![ProfileNote {
@@ -275,9 +277,9 @@ fn chrome_trace_serializes_metadata_cpu_events_and_anchored_gpu_passes() {
         .filter(|e| e.pid == GPU_PID)
         .collect();
     assert_eq!(gpu_events.len(), 3);
-    assert_eq!(gpu_events[0].ts, Some(10_000.0));
-    assert_eq!(gpu_events[1].ts, Some(10_650.0));
-    assert_eq!(gpu_events[2].ts, Some(10_900.0));
+    assert_eq!(gpu_events[0].ts, Some(100.0));
+    assert_eq!(gpu_events[1].ts, Some(750.0));
+    assert_eq!(gpu_events[2].ts, Some(1_000.0));
     for ev in gpu_events {
         let args = ev.args.as_ref().expect("GPU pass args");
         assert!(
@@ -286,7 +288,72 @@ fn chrome_trace_serializes_metadata_cpu_events_and_anchored_gpu_passes() {
                 .is_some_and(|s| s.contains("uncorrelated")),
             "expected uncorrelated clock note: {args:?}"
         );
-        assert!(args.raw_gpu_start_us.is_some());
+    }
+}
+
+#[test]
+fn chrome_trace_places_two_frames_gpu_passes_without_overlap() {
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    let session = ProfileSession::start("two-gpu-frames");
+    let frame1_start = Instant::now();
+    record_gpu_passes(
+        frame1_start,
+        vec![
+            GpuPass {
+                label: "frame1_draw".to_owned(),
+                start_us: 0.0,
+                duration_us: 400.0,
+            },
+            GpuPass {
+                label: "frame1_resolve".to_owned(),
+                start_us: 400.0,
+                duration_us: 200.0,
+            },
+        ],
+    );
+    thread::sleep(Duration::from_millis(10));
+    let frame2_start = Instant::now();
+    record_gpu_passes(
+        frame2_start,
+        vec![
+            GpuPass {
+                label: "frame2_draw".to_owned(),
+                start_us: 0.0,
+                duration_us: 300.0,
+            },
+            GpuPass {
+                label: "frame2_resolve".to_owned(),
+                start_us: 300.0,
+                duration_us: 150.0,
+            },
+        ],
+    );
+    let report = session.finish();
+
+    let json = format_chrome_trace(&report).expect("serialize two-frame trace");
+    let parsed: ParsedTrace = serde_json::from_str(&json).expect("deserialize two-frame trace");
+    let gpu_events: Vec<&ParsedTraceEvent> = parsed
+        .trace_events
+        .iter()
+        .filter(|e| e.ph == "X" && e.pid == GPU_PID)
+        .collect();
+    assert_eq!(gpu_events.len(), 4);
+
+    let f1_end = gpu_events[1].ts.expect("f1 ts") + gpu_events[1].dur.expect("f1 dur");
+    let f2_start = gpu_events[2].ts.expect("f2 ts");
+    assert!(
+        f1_end < f2_start,
+        "frame 2 passes ({f2_start} us) must start after frame 1 passes end ({f1_end} us)"
+    );
+    for ev in gpu_events {
+        let note = ev
+            .args
+            .as_ref()
+            .and_then(|a| a.clock_correlation.as_deref())
+            .expect("clock_correlation arg");
+        assert!(note.contains("uncorrelated"), "missing clock note: {note}");
     }
 }
 

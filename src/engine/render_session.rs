@@ -19,6 +19,7 @@ use crate::traits::ParitySession;
 use super::compile::DirectRenderDoc;
 use super::filter::{build_parity_overlay, format_capability_diagnostics, validate_render_request};
 use super::load::is_fig_path;
+use super::profiling::record_list_cache_outcome;
 use super::{
     CompileFigOptions, DesignEngine, ListCacheStatus, RenderRequest, RenderResult,
     SSIM_CHECK_DISABLED, diff_rgba_normalized, into_png_payload,
@@ -312,6 +313,7 @@ impl RenderSession<'_> {
         self.engine
             .tx
             .with_read_lock(|| self.fence.verify(self.engine))?;
+        record_list_cache_outcome(ListCacheStatus::Off);
         Ok(RenderResult {
             artifact: self.artifact.clone(),
             output,

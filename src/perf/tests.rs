@@ -524,3 +524,141 @@ fn exact_stage_names_and_categories() {
         assert_eq!(round_trip, stage);
     }
 }
+
+#[test]
+fn guard_send_bounds_match_contract() {
+    trait NotSendFallback {
+        const IS_SEND: bool = false;
+    }
+    struct Check<T>(std::marker::PhantomData<T>);
+    impl<T> NotSendFallback for Check<T> {}
+    impl<T: Send> Check<T> {
+        const IS_SEND: bool = true;
+    }
+
+    const {
+        assert!(Check::<SpanGuard>::IS_SEND, "SpanGuard must be Send");
+        assert!(Check::<OpGuard>::IS_SEND, "OpGuard must be Send");
+        assert!(
+            Check::<ProfileHandle>::IS_SEND,
+            "ProfileHandle must be Send"
+        );
+        assert!(
+            !Check::<ProfileSession>::IS_SEND,
+            "ProfileSession must be !Send"
+        );
+        assert!(
+            !Check::<ProfileEnterGuard>::IS_SEND,
+            "ProfileEnterGuard must be !Send"
+        );
+    }
+}
+
+#[test]
+fn cross_thread_span_and_op_drop_records_note_without_disturbing_parents() {
+    let session = ProfileSession::start("cross-thread-drop");
+    let handle_for_peer = handle();
+
+    {
+        let _outer = span(Stage::GpuEncode);
+        thread::sleep(Duration::from_millis(6));
+        let moved_same_stage = span(Stage::GpuEncode);
+        let moved_op = op(PaintOp::Blur);
+
+        // Drop on a worker that ALSO has the same session entered and its own active frame #1.
+        let peer = thread::spawn(move || {
+            let _entered = handle_for_peer.enter();
+            let _peer_own = span(Stage::CpuReplay);
+            thread::sleep(Duration::from_millis(8));
+            drop(moved_same_stage);
+            drop(moved_op);
+            thread::sleep(Duration::from_millis(4));
+        });
+
+        {
+            let _child = span(Stage::GpuUpload);
+            thread::sleep(Duration::from_millis(8));
+        }
+        peer.join().expect("join peer");
+        thread::sleep(Duration::from_millis(6));
+    }
+
+    // A later GpuEncode on the origin thread must still record its own total_ms cleanly.
+    {
+        let _second = span(Stage::GpuEncode);
+        thread::sleep(Duration::from_millis(8));
+    }
+
+    let report = session.finish();
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.code == NOTE_SPAN_MOVED_THREAD),
+        "expected SpanMovedThread note: {:?}",
+        report.notes
+    );
+    assert!(
+        report.ops.iter().all(|o| o.op != PaintOp::Blur),
+        "moved op guard must not record timing: {:?}",
+        report.ops
+    );
+
+    let encode = report
+        .stages
+        .iter()
+        .find(|s| s.stage == Stage::GpuEncode)
+        .expect("GpuEncode stat");
+    let upload = report
+        .stages
+        .iter()
+        .find(|s| s.stage == Stage::GpuUpload)
+        .expect("GpuUpload stat");
+    let replay = report
+        .stages
+        .iter()
+        .find(|s| s.stage == Stage::CpuReplay)
+        .expect("peer CpuReplay stat");
+
+    assert_eq!(encode.count, 2, "only the 2 unmoved GpuEncode spans count");
+    assert_eq!(upload.count, 1);
+    assert_eq!(replay.count, 1, "peer thread's own frame must stay intact");
+    assert!(replay.total_ms >= 8.0);
+    assert!(
+        encode.total_ms >= 20.0,
+        "outer + second GpuEncode totals must not be lost: {encode:?}"
+    );
+    assert!(
+        (encode.total_ms - encode.self_ms - upload.total_ms).abs() < 1.5,
+        "child duration must be subtracted from outer self_ms despite abandoned middle frame: encode={encode:?} upload={upload:?}"
+    );
+}
+
+#[test]
+fn cache_aggregation_tracks_single_mixed_and_counters() {
+    let s_hit = ProfileSession::start("all-hits");
+    set_cache(CacheOutcome::Hit);
+    set_cache(CacheOutcome::Hit);
+    let r_hit = s_hit.finish();
+    assert_eq!(r_hit.cache, Some(CacheOutcome::Hit));
+    assert_eq!(r_hit.counters.cache_hits, 2);
+    assert_eq!(r_hit.counters.cache_misses, 0);
+    assert_eq!(r_hit.counters.cache_bypasses, 0);
+
+    let s_mixed = ProfileSession::start("mixed");
+    set_cache(CacheOutcome::Miss);
+    set_cache(CacheOutcome::Hit);
+    set_cache(CacheOutcome::Bypass);
+    let r_mixed = s_mixed.finish();
+    assert_eq!(r_mixed.cache, Some(CacheOutcome::Mixed));
+    assert_eq!(r_mixed.counters.cache_hits, 1);
+    assert_eq!(r_mixed.counters.cache_misses, 1);
+    assert_eq!(r_mixed.counters.cache_bypasses, 1);
+
+    let s_bypass = ProfileSession::start("bypasses");
+    set_cache(CacheOutcome::Bypass);
+    set_cache(CacheOutcome::Bypass);
+    let r_bypass = s_bypass.finish();
+    assert_eq!(r_bypass.cache, Some(CacheOutcome::Bypass));
+    assert_eq!(r_bypass.counters.cache_bypasses, 2);
+}

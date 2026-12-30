@@ -5,7 +5,9 @@ mod trace;
 mod types;
 mod waterfall;
 
-pub use collector::{MAX_EVENTS, NOTE_EVENTS_CAPPED, NOTE_WASM_UNAVAILABLE};
+pub use collector::{
+    MAX_EVENTS, NOTE_EVENTS_CAPPED, NOTE_SPAN_MOVED_THREAD, NOTE_WASM_UNAVAILABLE,
+};
 pub use trace::{
     CPU_PID, ChromeTrace, ChromeTraceEvent, CompleteEvent, GPU_CLOCK_NOTE, GPU_PID, GpuPassArgs,
     MetadataEvent, MetadataNameArgs, build_chrome_trace, format_chrome_trace,
@@ -21,10 +23,14 @@ use std::cell::Cell;
 #[cfg(not(target_arch = "wasm32"))]
 use std::cell::RefCell;
 use std::fmt;
+use std::marker::PhantomData;
+use std::rc::Rc;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
 #[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(not(target_arch = "wasm32"))]
+use std::thread::{self, ThreadId};
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
@@ -42,6 +48,7 @@ struct SpanFrame<T> {
     kind: T,
     start: Instant,
     child_ns: u64,
+    abandoned: Arc<AtomicBool>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -62,9 +69,21 @@ struct InstalledSession {
     tid: u32,
     next_frame_id: u64,
     stage_stack: Vec<SpanFrame<Stage>>,
-    stage_depth: [u32; Stage::COUNT],
     op_stack: Vec<SpanFrame<PaintOp>>,
-    op_depth: [u32; PaintOp::COUNT],
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn evict_abandoned<T>(stack: &mut Vec<SpanFrame<T>>) {
+    let mut i = stack.len();
+    while i > 0 {
+        i -= 1;
+        if stack[i].abandoned.load(Ordering::Acquire) {
+            let removed = stack.remove(i);
+            if i > 0 {
+                stack[i - 1].child_ns = stack[i - 1].child_ns.saturating_add(removed.child_ns);
+            }
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -76,27 +95,27 @@ impl InstalledSession {
             tid,
             next_frame_id: 1,
             stage_stack: Vec::new(),
-            stage_depth: [0; Stage::COUNT],
             op_stack: Vec::new(),
-            op_depth: [0; PaintOp::COUNT],
         }
     }
 
-    fn push_stage(&mut self, stage: Stage, start: Instant) -> u64 {
+    fn push_stage(&mut self, stage: Stage, start: Instant) -> (u64, Arc<AtomicBool>) {
+        evict_abandoned(&mut self.stage_stack);
         let frame_id = self.next_frame_id;
         self.next_frame_id = self.next_frame_id.wrapping_add(1);
-        let idx = stage.index();
-        self.stage_depth[idx] = self.stage_depth[idx].saturating_add(1);
+        let abandoned = Arc::new(AtomicBool::new(false));
         self.stage_stack.push(SpanFrame {
             frame_id,
             kind: stage,
             start,
             child_ns: 0,
+            abandoned: Arc::clone(&abandoned),
         });
-        frame_id
+        (frame_id, abandoned)
     }
 
     fn pop_stage(&mut self, frame_id: u64, end: Instant) -> Option<SpanCommit<Stage>> {
+        evict_abandoned(&mut self.stage_stack);
         let pos = if self
             .stage_stack
             .last()
@@ -114,10 +133,7 @@ impl InstalledSession {
             self.stage_stack.remove(pos)
         };
         let stage = frame.kind;
-        let idx = stage.index();
-        let prev_depth = self.stage_depth[idx];
-        self.stage_depth[idx] = prev_depth.saturating_sub(1);
-        let count_total = prev_depth <= 1;
+        let count_total = !self.stage_stack[..pos].iter().any(|f| f.kind == stage);
         let start_ns = duration_to_ns(
             frame
                 .start
@@ -140,21 +156,23 @@ impl InstalledSession {
         })
     }
 
-    fn push_op(&mut self, op: PaintOp, start: Instant) -> u64 {
+    fn push_op(&mut self, op: PaintOp, start: Instant) -> (u64, Arc<AtomicBool>) {
+        evict_abandoned(&mut self.op_stack);
         let frame_id = self.next_frame_id;
         self.next_frame_id = self.next_frame_id.wrapping_add(1);
-        let idx = op.index();
-        self.op_depth[idx] = self.op_depth[idx].saturating_add(1);
+        let abandoned = Arc::new(AtomicBool::new(false));
         self.op_stack.push(SpanFrame {
             frame_id,
             kind: op,
             start,
             child_ns: 0,
+            abandoned: Arc::clone(&abandoned),
         });
-        frame_id
+        (frame_id, abandoned)
     }
 
     fn pop_op(&mut self, frame_id: u64, end: Instant) -> Option<SpanCommit<PaintOp>> {
+        evict_abandoned(&mut self.op_stack);
         let pos = if self.op_stack.last().is_some_and(|f| f.frame_id == frame_id) {
             self.op_stack.len() - 1
         } else {
@@ -166,10 +184,7 @@ impl InstalledSession {
             self.op_stack.remove(pos)
         };
         let op = frame.kind;
-        let idx = op.index();
-        let prev_depth = self.op_depth[idx];
-        self.op_depth[idx] = prev_depth.saturating_sub(1);
-        let count_total = prev_depth <= 1;
+        let count_total = !self.op_stack[..pos].iter().any(|f| f.kind == op);
         let start_ns = duration_to_ns(
             frame
                 .start
@@ -227,6 +242,7 @@ pub struct ProfileSession {
     collector: Option<Arc<Collector>>,
     #[cfg(target_arch = "wasm32")]
     label: Option<String>,
+    _not_send: PhantomData<Rc<()>>,
 }
 
 impl fmt::Debug for ProfileSession {
@@ -242,7 +258,10 @@ impl ProfileSession {
         #[cfg(target_arch = "wasm32")]
         {
             let _ = WASM_SESSION_DEPTH.try_with(|d| d.set(d.get().saturating_add(1)));
-            Self { label: Some(label) }
+            Self {
+                label: Some(label),
+                _not_send: PhantomData,
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -253,6 +272,7 @@ impl ProfileSession {
             SESSIONS.with(|cell| cell.borrow_mut().push(installed));
             Self {
                 collector: Some(collector),
+                _not_send: PhantomData,
             }
         }
     }
@@ -331,6 +351,7 @@ impl fmt::Debug for ProfileHandle {
 pub struct ProfileEnterGuard {
     #[cfg(not(target_arch = "wasm32"))]
     session_id: Option<u64>,
+    _not_send: PhantomData<Rc<()>>,
 }
 
 impl fmt::Debug for ProfileEnterGuard {
@@ -344,15 +365,23 @@ impl ProfileHandle {
     pub fn enter(&self) -> ProfileEnterGuard {
         #[cfg(target_arch = "wasm32")]
         {
-            ProfileEnterGuard {}
+            ProfileEnterGuard {
+                _not_send: PhantomData,
+            }
         }
         #[cfg(not(target_arch = "wasm32"))]
         {
             if ACTIVE.load(Ordering::Relaxed) == 0 {
-                return ProfileEnterGuard { session_id: None };
+                return ProfileEnterGuard {
+                    session_id: None,
+                    _not_send: PhantomData,
+                };
             }
             let Some(collector) = &self.collector else {
-                return ProfileEnterGuard { session_id: None };
+                return ProfileEnterGuard {
+                    session_id: None,
+                    _not_send: PhantomData,
+                };
             };
             let target_id = collector.session_id();
             let already_current = SESSIONS
@@ -363,7 +392,10 @@ impl ProfileHandle {
                 })
                 .unwrap_or(false);
             if already_current {
-                return ProfileEnterGuard { session_id: None };
+                return ProfileEnterGuard {
+                    session_id: None,
+                    _not_send: PhantomData,
+                };
             }
             let tid = collector.register_current_thread();
             let installed = InstalledSession::new(Arc::clone(collector), tid);
@@ -372,6 +404,7 @@ impl ProfileHandle {
                 .is_ok();
             ProfileEnterGuard {
                 session_id: pushed.then_some(target_id),
+                _not_send: PhantomData,
             }
         }
     }
@@ -407,6 +440,9 @@ pub fn handle() -> ProfileHandle {
 struct ActiveSpan {
     session_id: u64,
     frame_id: u64,
+    origin_thread: ThreadId,
+    collector: Arc<Collector>,
+    abandoned: Arc<AtomicBool>,
 }
 
 /// RAII guard for a timed [`Stage`] span; ends the span when dropped.
@@ -429,11 +465,23 @@ pub(crate) struct OpGuard {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn abandon_moved_span(active: ActiveSpan) {
+    active.abandoned.store(true, Ordering::Release);
+    active.collector.record_note(NOTE_SPAN_MOVED_THREAD, || {
+        "a profiling span was dropped on a different thread than the one that started it and was discarded".to_owned()
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl Drop for SpanGuard {
     fn drop(&mut self) {
         let Some(active) = self.active.take() else {
             return;
         };
+        if thread::current().id() != active.origin_thread {
+            abandon_moved_span(active);
+            return;
+        }
         let end = Instant::now();
         let commit = SESSIONS
             .try_with(|cell| {
@@ -465,6 +513,10 @@ impl Drop for OpGuard {
         let Some(active) = self.active.take() else {
             return;
         };
+        if thread::current().id() != active.origin_thread {
+            abandon_moved_span(active);
+            return;
+        }
         let end = Instant::now();
         let commit = SESSIONS
             .try_with(|cell| {
@@ -502,14 +554,18 @@ pub fn span(stage: Stage) -> SpanGuard {
         if ACTIVE.load(Ordering::Relaxed) == 0 {
             return SpanGuard { active: None };
         }
+        let origin_thread = thread::current().id();
         let active = SESSIONS
             .try_with(|cell| {
                 let mut stack = cell.borrow_mut();
                 let session = stack.last_mut()?;
-                let frame_id = session.push_stage(stage, Instant::now());
+                let (frame_id, abandoned) = session.push_stage(stage, Instant::now());
                 Some(ActiveSpan {
                     session_id: session.session_id,
                     frame_id,
+                    origin_thread,
+                    collector: Arc::clone(&session.collector),
+                    abandoned,
                 })
             })
             .ok()
@@ -529,14 +585,18 @@ pub(crate) fn op(op: PaintOp) -> OpGuard {
         if ACTIVE.load(Ordering::Relaxed) == 0 {
             return OpGuard { active: None };
         }
+        let origin_thread = thread::current().id();
         let active = SESSIONS
             .try_with(|cell| {
                 let mut stack = cell.borrow_mut();
                 let session = stack.last_mut()?;
-                let frame_id = session.push_op(op, Instant::now());
+                let (frame_id, abandoned) = session.push_op(op, Instant::now());
                 Some(ActiveSpan {
                     session_id: session.session_id,
                     frame_id,
+                    origin_thread,
+                    collector: Arc::clone(&session.collector),
+                    abandoned,
                 })
             })
             .ok()
@@ -561,6 +621,7 @@ pub(crate) fn count(counter: Counter, value: u64) {
     }
 }
 
+#[cfg(any(feature = "gpu", test))]
 pub(crate) fn note(code: &str, message: impl FnOnce() -> String) {
     #[cfg(target_arch = "wasm32")]
     {

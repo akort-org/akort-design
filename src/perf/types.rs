@@ -272,6 +272,7 @@ pub enum CacheOutcome {
     Hit,
     Miss,
     Bypass,
+    Mixed,
 }
 
 impl CacheOutcome {
@@ -280,6 +281,7 @@ impl CacheOutcome {
             Self::Hit => "hit",
             Self::Miss => "miss",
             Self::Bypass => "bypass",
+            Self::Mixed => "mixed",
         }
     }
 }
@@ -302,6 +304,12 @@ pub struct ProfileCounters {
     pub peak_surfaces: u64,
     pub peak_vram_bytes: u64,
     pub peak_request_bytes: u64,
+    #[serde(default)]
+    pub cache_hits: u64,
+    #[serde(default)]
+    pub cache_misses: u64,
+    #[serde(default)]
+    pub cache_bypasses: u64,
 }
 
 #[cfg(not(target_arch = "wasm32"))]

@@ -670,6 +670,7 @@ pub(super) fn import_fig_inner(
         budget,
         &mut preserved_reservation,
     )?;
+    let plain_forms = std::mem::take(&mut resources.plain_forms);
     import_diagnostics.merge(resources.into_diagnostics());
     import_diagnostics.merge(asset_diagnostics);
     import_diagnostics.merge(absent_refs.into_diagnostics());
@@ -723,7 +724,7 @@ pub(super) fn import_fig_inner(
     preserved_reservation.absorb(container_reservation);
     preserved_reservation.absorb(wire_store_res);
 
-    opacity_units::restore_fractions(&mut doc);
+    opacity_units::restore_fractions(&mut doc, &plain_forms);
     if purpose == ImportPurpose::Editable {
         populate_baseline_digests(&mut preserved, &doc);
     }

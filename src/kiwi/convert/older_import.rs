@@ -62,7 +62,7 @@ fn image_records(doc: &AkDesignDocument) -> BTreeMap<WireGuid, Option<&str>> {
 }
 
 /// Calls `visit` with the stored record of each of `guids`.
-fn read_records<T>(
+pub(super) fn read_records<T>(
     preserved: &PreservedFigData,
     guids: impl IntoIterator<Item = (WireGuid, T)>,
     budget: &RequestMemoryBudget,

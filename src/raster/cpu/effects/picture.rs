@@ -47,6 +47,7 @@ impl CpuTinySkiaBackend<'_> {
         radius: f32,
         memo: &mut super::TextureSourceMemo<'d>,
     ) -> DesignResult<()> {
+        let _op = crate::perf::op(crate::perf::PaintOp::Blur);
         let corner = view.frame.texel();
         let (width, height) = (layer.width(), layer.height());
         let (top, bottom) = self.surface_rows(view, height).unwrap_or((0, height));

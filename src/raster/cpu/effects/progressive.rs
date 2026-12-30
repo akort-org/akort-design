@@ -133,6 +133,7 @@ impl CpuTinySkiaBackend<'_> {
         if width == 0 || top >= bottom {
             return Ok(());
         }
+        let _op = crate::perf::op(crate::perf::PaintOp::Blur);
         let texel = |axis: usize, by: u32| {
             // A range cut short at the end of the grid would not hold a step for every pixel.
             corner[axis]

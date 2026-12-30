@@ -73,6 +73,7 @@ impl CpuTinySkiaBackend<'_> {
         let Some(xform) = GlassTransform::from_canvas_ts(viewport, spec.transform) else {
             return Ok(());
         };
+        let _op = crate::perf::op(crate::perf::PaintOp::Glass);
         let lattice = GlassLattice::new(spec.params, f64::from(self.eff_scale));
         let taps_h = lattice.tent_taps();
         let taps_v = lattice.tent_taps_v();

@@ -414,8 +414,12 @@ impl CpuTinySkiaBackend<'_> {
         if opacity <= 0.0 || !self.blurs_backdrop(blur) {
             return Ok(());
         }
+        let Some(bounds) = self.backdrop_blur_bounds(surfaces, blur) else {
+            return Ok(());
+        };
+        let _op = crate::perf::op(crate::perf::PaintOp::BackdropBlur);
         let Some((region, blurred, _res)) =
-            self.blurred_backdrop(dl, surfaces, None, blur, node)?
+            self.blurred_backdrop(dl, surfaces, None, blur, node, bounds)?
         else {
             return Ok(());
         };
@@ -533,9 +537,13 @@ impl CpuTinySkiaBackend<'_> {
             if self.background_blur_region(blur, size, 0).is_none() {
                 continue;
             }
+            let Some(bounds) = self.backdrop_blur_bounds(surfaces, blur) else {
+                continue;
+            };
+            let _op = crate::perf::op(crate::perf::PaintOp::BackdropBlur);
             let scratch = Some((&pixmap, whole));
             let Some((region, blurred, _blurred_res)) =
-                self.blurred_backdrop(dl, surfaces, scratch, blur, node)?
+                self.blurred_backdrop(dl, surfaces, scratch, blur, node, bounds)?
             else {
                 continue;
             };

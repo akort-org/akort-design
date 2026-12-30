@@ -4,6 +4,7 @@ mod glyph_runs;
 mod images;
 mod pattern;
 mod replay;
+mod replay_perf;
 mod row_cull;
 mod svg_images;
 

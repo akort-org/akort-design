@@ -204,6 +204,7 @@ impl CpuTinySkiaBackend<'_> {
         if width == 0 || top >= bottom {
             return Ok(());
         }
+        let _op = crate::perf::op(crate::perf::PaintOp::Noise);
         let corner = view.frame.texel();
         let painted_origin = [corner[0], corner[1].wrapping_add_unsigned(top)];
         if spec.density.is_finite()
@@ -320,6 +321,7 @@ impl CpuTinySkiaBackend<'_> {
         if width == 0 || top >= bottom {
             return Ok(());
         }
+        let _op = crate::perf::op(crate::perf::PaintOp::Blur);
         let corner = view.frame.texel();
         let painted_origin = [corner[0], corner[1].wrapping_add_unsigned(top)];
         if map.area_exceeds_lattice_limit(painted_origin, [width, bottom - top]) {

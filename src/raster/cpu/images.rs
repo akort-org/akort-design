@@ -36,7 +36,7 @@ use crate::raster::{
 
 use super::CpuTinySkiaBackend;
 use levels::{LevelWriter, StraightImage, finished_asset};
-#[cfg(all(test, feature = "gpu"))]
+#[cfg(test)]
 pub(crate) use tests::assets as test_assets;
 
 const CPU_IMAGE_CACHE_CAP_BYTES: usize = 64 * 1024 * 1024;
@@ -229,6 +229,7 @@ impl CpuTinySkiaBackend<'_> {
         &mut self,
         bytes: &[u8],
     ) -> DesignResult<Result<StraightImage, ImageRejection>> {
+        let _span = crate::perf::span(crate::perf::Stage::ImageDecode);
         let encoded_scratch_res = self.try_reserve_evicting(bytes.len())?;
         let reader = ImageReader::new(Cursor::new(bytes))
             .with_guessed_format()
@@ -764,6 +765,7 @@ fn read_asset_stream(
     let mut reader = Cursor::new(header).chain(reader);
 
     if let Some(levels) = png_size.and_then(|(w, h)| ImageLevels::new([w, h])) {
+        let _span = crate::perf::span(crate::perf::Stage::ImageDecode);
         let stream = AssetStream {
             byte_len,
             reader: Box::new(reader),

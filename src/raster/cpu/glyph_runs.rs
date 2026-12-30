@@ -152,6 +152,7 @@ impl CpuTinySkiaBackend<'_> {
         if !any_shared {
             return Ok(false);
         }
+        let _op = crate::perf::op(crate::perf::PaintOp::Fill);
         drop((glyph, glyph_res));
 
         let mut apart = shared;

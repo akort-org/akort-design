@@ -33,6 +33,7 @@ pub(super) fn stream_png_alpha_mask(
     let Some((w, h)) = streamable_png_size(&header) else {
         return Ok(None);
     };
+    let _span = crate::perf::span(crate::perf::Stage::ImageDecode);
     let mut writer = ImageAlphaMaskWriter::new([w, h], budget)?;
     let stream = AssetStream {
         byte_len,

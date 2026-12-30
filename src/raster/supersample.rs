@@ -402,6 +402,7 @@ pub(super) fn draw_on_cpu(
     let (px_w, px_h, scale) = head.surface_size(opts)?;
     let (mut canvas, canvas_res) = alloc_budgeted_pixmap(&opts.budget, px_w, px_h)?;
     let mut list = record()?;
+    let _span = crate::perf::span(crate::perf::Stage::CpuReplay);
 
     let mut scene = Scene {
         backend: CpuTinySkiaBackend::new(assets, opts.budget.clone()),

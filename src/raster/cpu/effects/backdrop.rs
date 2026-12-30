@@ -61,6 +61,26 @@ enum BlurredCells {
 }
 
 impl CpuTinySkiaBackend<'_> {
+    pub(super) fn backdrop_blur_bounds(
+        &self,
+        surfaces: &SurfaceStack<'_>,
+        blur: &ResolvedBgBlur,
+    ) -> Option<([f64; 4], PixelRegion)> {
+        let view = surfaces.view();
+        let corner = view.frame.texel();
+        let (width, height) = surfaces.size();
+        let [left, top] = corner.map(f64::from);
+        let own = blur.place.bounds_of(&blur.path);
+        let on_canvas = own.map(|[x0, y0, x1, y1]| [x0 + left, y0 + top, x1 + left, y1 + top]);
+        let glass = on_canvas.and_then(|glass| surfaces.within_clips(glass))?;
+        let [x0, y0, x1, y1] = glass;
+        let in_surface = [x0 - left, y0 - top, x1 - left, y1 - top];
+        let region = PixelRegion::around(in_surface, (0.0, 0.0), 0, width, height)?;
+        let rows = self.surface_rows(view, height);
+        let region = region.within_rows(rows)?;
+        Some((glass, region))
+    }
+
     /// The stored colours of a glass and the pixels of the innermost surface that they belong to; those without a colour are 0. `None` where the glass shows nothing.
     ///
     /// `below` is the command that starts its node, and it is `in_layer` if it belongs to a layer, open or not.
@@ -71,23 +91,10 @@ impl CpuTinySkiaBackend<'_> {
         scratch: Option<Scratch<'_>>,
         blur: &ResolvedBgBlur,
         (below, in_layer): (usize, bool),
+        (glass, region): ([f64; 4], PixelRegion),
     ) -> DesignResult<Option<(PixelRegion, Pixmap, MemoryReservation)>> {
         let view = surfaces.view();
         let corner = view.frame.texel();
-        let (width, height) = surfaces.size();
-        let [left, top] = corner.map(f64::from);
-        let own = blur.place.bounds_of(&blur.path);
-        let on_canvas = own.map(|[x0, y0, x1, y1]| [x0 + left, y0 + top, x1 + left, y1 + top]);
-        let Some(glass) = on_canvas.and_then(|glass| surfaces.within_clips(glass)) else {
-            return Ok(None);
-        };
-        let [x0, y0, x1, y1] = glass;
-        let in_surface = [x0 - left, y0 - top, x1 - left, y1 - top];
-        let region = PixelRegion::around(in_surface, (0.0, 0.0), 0, width, height);
-        let rows = self.surface_rows(view, height);
-        let Some(region) = region.and_then(|region| region.within_rows(rows)) else {
-            return Ok(None);
-        };
         let on_root = |axis: usize, [low, high]: [i64; 2]| {
             corner[axis].saturating_add(low as i32)..corner[axis].saturating_add(high as i32)
         };

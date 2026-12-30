@@ -193,6 +193,7 @@ impl CpuTinySkiaBackend<'_> {
                 idx = after;
                 continue;
             }
+            let _op = super::replay_perf::cmd_op(cmd);
             match cmd {
                 PaintCmd::BeginSubtree {
                     cull_bounds,

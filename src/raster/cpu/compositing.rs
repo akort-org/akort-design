@@ -429,6 +429,7 @@ impl CpuTinySkiaBackend<'_> {
         let (width, height) = s.size();
         let mask_type = match kind {
             MaskKind::Vector => {
+                let _op = crate::perf::op(crate::perf::PaintOp::Mask);
                 let nothing = PathData::empty();
                 let shape = vector_mask.unwrap_or_else(|| Shape {
                     outline: (&nothing).into(),
@@ -493,6 +494,7 @@ impl CpuTinySkiaBackend<'_> {
         let LayerKind::MaskSource { mask_type } = kind else {
             return Err(unbalanced("BeginMaskContent"));
         };
+        let _op = crate::perf::op(crate::perf::PaintOp::Mask);
         let mask_bytes = (source.width() as usize).saturating_mul(source.height() as usize);
         let mask_res = self.try_reserve_evicting(mask_bytes)?;
         let mut mask = Mask::from_pixmap(source.as_ref(), MaskType::Alpha);
@@ -526,6 +528,7 @@ impl CpuTinySkiaBackend<'_> {
         let LayerKind::MaskContent { mask, _mask_res } = kind else {
             return Err(unbalanced("PopMaskGroup"));
         };
+        let _op = crate::perf::op(crate::perf::PaintOp::Mask);
         let (target, _) = s.target_and_clip();
         let below = target.data_mut().as_chunks_mut::<4>().0.iter_mut();
         let shown = group.data().as_chunks::<4>().0.iter().zip(mask.data());

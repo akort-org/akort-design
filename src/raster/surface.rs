@@ -225,7 +225,6 @@ pub fn encode_rgba_png_deterministic_budgeted(
     if let Some(encoded) = encode_with(PngCodec::Fast, rgba, budget, expected)? {
         return Ok(encoded);
     }
-    #[cfg(feature = "gpu")]
     crate::perf::note("PngCompactCodec", || {
         format!("the fast PNG codec needs more than the {expected} bytes of the pixels")
     });

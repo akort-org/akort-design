@@ -313,6 +313,7 @@ fn apply_resolved_style_to_node(
         });
     if let Some(snapshot) = effect_snapshot {
         node.to_mut().effects = snapshot.effects.clone();
+        authority.owns_effects = true;
     }
 
     if node.text.is_some() {

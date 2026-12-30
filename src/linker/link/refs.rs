@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    LayoutGuide, ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind,
-    TextStyle, VariableCollection, is_file_reference, was_imported,
+    Effect, LayoutGuide, ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind,
+    TextStyle, TokenAlpha, VariableCollection, VariableType, authored_ref, is_file_reference,
+    join_ref, split_ref, was_imported,
 };
 use crate::linker::graph::ProjectGraph;
 
@@ -25,27 +26,94 @@ fn file_reference<'r>(
 }
 
 pub(super) fn resolve_token_ref(
-    raw_ref: &str,
+    stored_ref: &str,
     module_path: &str,
     graph: &ProjectGraph,
     alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> DesignResult<String> {
-    if let Some(id) = file_reference(raw_ref, module_path, alias_tables) {
-        return Ok(id.to_owned());
+    let (base, alpha) = split_ref(stored_ref)?;
+    if let Some(id) = file_reference(base, module_path, alias_tables) {
+        return Ok(join_ref(id, alpha));
     }
-    let (col_key, var_key) = resolve_token_ref_parts(raw_ref, module_path, graph, alias_tables)?;
-    Ok(format!("{col_key}.{var_key}"))
+    let found = resolve_token_ref_parts(stored_ref, module_path, graph, alias_tables)?;
+    let name = format!("{}.{}", found.collection, found.name);
+    Ok(join_ref(&name, found.alpha))
+}
+
+/// Like [`resolve_token_ref`], for a place that takes nothing but a colour.
+pub(super) fn resolve_color_token_ref(
+    stored_ref: &str,
+    place: &str,
+    module_path: &str,
+    graph: &ProjectGraph,
+    alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
+) -> DesignResult<String> {
+    let linked = resolve_token_ref(stored_ref, module_path, graph, alias_tables)?;
+    let (base, _) = split_ref(&linked)?;
+    let var_type = base
+        .split_once('.')
+        .and_then(|(collection, name)| declared_type(graph, collection, name));
+    match var_type.filter(|found| *found != VariableType::Color) {
+        Some(found) => Err(DesignError::Link(format!(
+            "token `{}` in `{module_path}` is {found:?}, but {place} takes a colour",
+            authored_ref(stored_ref)
+        ))),
+        None => Ok(linked),
+    }
+}
+
+fn declared_type(graph: &ProjectGraph, collection: &str, name: &str) -> Option<VariableType> {
+    graph.modules.values().find_map(|module| {
+        let own = module.parsed.document.collections.get(collection)?;
+        own.variables.get(name).map(|var| var.var_type)
+    })
+}
+
+/// The variable that a reference leads to, and the alpha it puts on it.
+pub(super) struct LinkedToken {
+    pub(super) collection: String,
+    pub(super) name: String,
+    pub(super) alpha: Option<TokenAlpha>,
 }
 
 pub(super) fn resolve_token_ref_parts(
+    stored_ref: &str,
+    module_path: &str,
+    graph: &ProjectGraph,
+    alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
+) -> DesignResult<LinkedToken> {
+    let (base, alpha) = split_ref(stored_ref)?;
+    let shown = match alpha {
+        Some(_) => authored_ref(stored_ref),
+        None => stored_ref.to_owned(),
+    };
+    let (collection, name) = find_token(base, &shown, module_path, graph, alias_tables)?;
+    if alpha.is_some()
+        && let Some(found) = declared_type(graph, &collection, &name)
+        && found != VariableType::Color
+    {
+        return Err(DesignError::Link(format!(
+            "token `{shown}` in `{module_path}` is {found:?}; an alpha works only on a colour"
+        )));
+    }
+    Ok(LinkedToken {
+        collection,
+        name,
+        alpha,
+    })
+}
+
+/// `raw_ref` is the reference as messages show it, `base` the same without an alpha.
+fn find_token(
+    base: &str,
     raw_ref: &str,
     module_path: &str,
     graph: &ProjectGraph,
     alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
 ) -> DesignResult<(String, String)> {
-    let (had_sigil, body) = match raw_ref.strip_prefix('$') {
+    let (had_sigil, body) = match base.strip_prefix('$') {
         Some(s) => (true, s),
-        None => (false, raw_ref),
+        None => (false, base),
     };
     if body.is_empty() {
         return Err(DesignError::Link(format!(
@@ -437,6 +505,7 @@ pub(super) fn rewrite_node_refs(
     for stroke in &mut node.strokes {
         rewrite_paint_tokens(&mut stroke.paint, module_path, graph, alias_tables)?;
     }
+    rewrite_effect_tokens(&mut node.effects, module_path, graph, alias_tables)?;
     if let Some(text) = &mut node.text {
         rewrite_text_style_tokens(&mut text.default_style, module_path, graph, alias_tables)?;
         for run in &mut text.runs {
@@ -463,14 +532,18 @@ pub(super) fn rewrite_node_refs(
                 *comp_id = comp_root_id.clone();
                 swapped_components.push((comp_module_path, comp_root_id));
             }
+            OverrideValue::Layer(layer) => {
+                if let Some(effects) = layer.visual.as_mut().and_then(|own| own.effects_mut()) {
+                    rewrite_effect_tokens(effects, module_path, graph, alias_tables)?;
+                }
+            }
             OverrideValue::Text(_)
             | OverrideValue::Icon(_)
             | OverrideValue::ImageAsset(_)
             | OverrideValue::Visible(_)
             | OverrideValue::Property(_)
             | OverrideValue::Opacity(_)
-            | OverrideValue::Size { .. }
-            | OverrideValue::Layer(_) => {}
+            | OverrideValue::Size { .. } => {}
         }
     }
     for style_val in node.style_refs.values_mut() {
@@ -504,6 +577,7 @@ pub(super) fn rewrite_paint_tokens(
         PaintKind::Solid { token_ref, .. } => {
             if let Some(tok) = token_ref {
                 *tok = resolve_token_ref(tok, module_path, graph, alias_tables)?;
+                fold_opacity(tok, &mut paint.opacity)?;
             }
         }
         PaintKind::GradientLinear { stops, .. }
@@ -520,6 +594,39 @@ pub(super) fn rewrite_paint_tokens(
         | PaintKind::Pattern { .. }
         | PaintKind::Video { .. }
         | PaintKind::Custom { .. } => {}
+    }
+    Ok(())
+}
+
+/// Moves the opacity of a solid paint into a faded reference; a plain token replaces it instead, as in Figma.
+fn fold_opacity(token: &mut String, opacity: &mut f32) -> DesignResult<()> {
+    let (base, alpha) = split_ref(token)?;
+    // The colour stored beside a variable that the file lacks is drawn as it is, so its opacity stays.
+    let Some(alpha) = alpha.filter(|_| *opacity != 1.0 && !is_file_reference(base)) else {
+        return Ok(());
+    };
+    let factor = TokenAlpha::from_factor(*opacity).map_err(|error| {
+        DesignError::Link(format!(
+            "opacity of the paint `{}`: {error}",
+            authored_ref(token)
+        ))
+    })?;
+    *token = join_ref(base, Some(alpha.multiply(factor)));
+    *opacity = 1.0;
+    Ok(())
+}
+
+pub(super) fn rewrite_effect_tokens(
+    effects: &mut [Effect],
+    module_path: &str,
+    graph: &ProjectGraph,
+    alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
+) -> DesignResult<()> {
+    for token in effects
+        .iter_mut()
+        .filter_map(|own| own.color_token.as_mut())
+    {
+        *token = resolve_color_token_ref(token, "a shadow", module_path, graph, alias_tables)?;
     }
     Ok(())
 }

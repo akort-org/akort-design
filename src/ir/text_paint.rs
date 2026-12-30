@@ -6,6 +6,8 @@ use crate::ir::{AkDesignDocument, CapabilityDiagnostic, TextStyle, is_file_refer
 use crate::scene::tree::is_stroke_style_key;
 use crate::variables::resolve::{normalize_token_key, resolve_alias_target};
 
+use super::token_alpha::{TokenAlpha, authored_ref, split_ref};
+
 const FILL_STYLE_SLOTS: [&str; 5] = ["fill", "fills", "fill_style", "fillStyle", "paint"];
 const TEXT_STYLE_SLOTS: [&str; 4] = ["text", "text_style", "textStyle", "style"];
 const CHANNEL_EPSILON: f32 = 1e-3;
@@ -350,6 +352,9 @@ pub(crate) fn same_text_color_source(
 ) -> bool {
     match (a.1, b.1) {
         (Some(ta), Some(tb)) => {
+            let Some((ta, tb)) = equally_faded(ta, tb) else {
+                return false;
+            };
             match (lookup_variable_key(doc, ta), lookup_variable_key(doc, tb)) {
                 (Some(ka), Some(kb)) => ka == kb,
                 _ => normalize_token_key(ta) == normalize_token_key(tb),
@@ -360,7 +365,19 @@ pub(crate) fn same_text_color_source(
     }
 }
 
+/// The references without their alphas if those are the same; no alpha is 100%.
+fn equally_faded<'a>(a: &'a str, b: &'a str) -> Option<(&'a str, &'a str)> {
+    let (Ok((base_a, alpha_a)), Ok((base_b, alpha_b))) = (split_ref(a), split_ref(b)) else {
+        return (a == b).then_some((a, b));
+    };
+    let factor = |alpha: Option<TokenAlpha>| alpha.map_or(1.0, TokenAlpha::factor);
+    (factor(alpha_a) == factor(alpha_b)).then_some((base_a, base_b))
+}
+
 fn tokens_equivalent(doc: &AkDesignDocument, a: &str, b: &str) -> bool {
+    let Some((a, b)) = equally_faded(a, b) else {
+        return false;
+    };
     if normalize_token_key(a) == normalize_token_key(b) {
         return true;
     }
@@ -374,7 +391,7 @@ fn tokens_equivalent(doc: &AkDesignDocument, a: &str, b: &str) -> bool {
 }
 
 fn token_label(token: &str) -> String {
-    format!("${}", token.strip_prefix('$').unwrap_or(token))
+    authored_ref(token)
 }
 
 fn style_label(style_ref: &str) -> String {

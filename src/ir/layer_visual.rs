@@ -538,6 +538,20 @@ impl LayerVisualOverride {
         &self.fields
     }
 
+    pub(crate) fn effects(&self) -> Option<&[Effect]> {
+        self.fields.iter().find_map(|field| match field {
+            VisualField::Effects(effects) => Some(&**effects),
+            _ => None,
+        })
+    }
+
+    pub(crate) fn effects_mut(&mut self) -> Option<&mut [Effect]> {
+        self.fields.iter_mut().find_map(|field| match field {
+            VisualField::Effects(effects) => Some(&mut **effects),
+            _ => None,
+        })
+    }
+
     /// Turns `-0.0` into `0.0`.
     pub fn normalize(&mut self) {
         self.fields.iter_mut().for_each(VisualField::normalize);
@@ -630,7 +644,8 @@ fn overridden_corners(
 }
 
 fn effect_heap_bytes(effect: &Effect) -> usize {
-    match &effect.kind {
+    let token = effect.color_token.as_ref().map_or(0, String::capacity);
+    let kind = match &effect.kind {
         EffectKind::Exotic { kind, raw } => {
             let metadata = raw.metadata.as_ref();
             kind.capacity()
@@ -641,7 +656,8 @@ fn effect_heap_bytes(effect: &Effect) -> usize {
         | EffectKind::InnerShadow { .. }
         | EffectKind::LayerBlur { .. }
         | EffectKind::BackgroundBlur { .. } => 0,
-    }
+    };
+    token + kind
 }
 
 fn effect_floats(effect: &Effect) -> Vec<f32> {

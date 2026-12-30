@@ -5,9 +5,10 @@ use std::collections::BTreeMap;
 
 use crate::ir::{
     AkDesignDocument, ColorRgba, NodeId, OccurrenceId, Paint, PaintKind, ResolvedView,
-    ThemeOverlay, VariableValue,
+    ThemeOverlay, VariableValue, split_ref,
 };
 use crate::layout::materialize_node_bindings;
+use crate::variables::resolve::{shadow_color_mut, shadow_token};
 
 fn find_matching_token_override<'a>(
     overrides: &'a BTreeMap<String, VariableValue>,
@@ -40,6 +41,15 @@ fn find_matching_token_override<'a>(
 }
 
 fn lookup_resolved_color(
+    token_ref: &str,
+    tokens: &BTreeMap<String, VariableValue>,
+) -> Option<ColorRgba> {
+    let (base, alpha) = split_ref(token_ref).ok()?;
+    let own = lookup_variable_color(base, tokens)?;
+    Some(alpha.map_or(own, |alpha| alpha.apply(own)))
+}
+
+fn lookup_variable_color(
     token_ref: &str,
     tokens: &BTreeMap<String, VariableValue>,
 ) -> Option<ColorRgba> {
@@ -202,6 +212,14 @@ pub(in crate::engine) fn apply_effective_theme_to_doc(
     for style in doc.styles.values_mut() {
         for paint in &mut style.paints {
             materialize_paint_color_from_tokens(paint, &resolved.tokens.values);
+        }
+        for effect in &mut style.effects {
+            if let Some(token) = shadow_token(effect)
+                && let Some(resolved) = lookup_resolved_color(token, &resolved.tokens.values)
+                && let Some(color) = shadow_color_mut(&mut effect.kind)
+            {
+                *color = resolved;
+            }
         }
     }
 

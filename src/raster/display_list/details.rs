@@ -10,6 +10,7 @@ use crate::ir::{
 };
 use crate::layout::{ResolvedOccurrence, allow_style_slot, binding_fallback_keys};
 use crate::raster::{TextPaintPlan, first_solid_fill_color, plan_text_paint};
+use crate::variables::resolve::shadow_token;
 
 /// Describes the effective node as the recorder resolved it (overrides, bindings, styles, modes).
 pub(super) fn details_of(
@@ -215,6 +216,11 @@ fn collect_tokens(node: &NodeRecord) -> BTreeMap<String, String> {
     }
     for (i, stroke) in node.strokes.iter().enumerate() {
         collect_paint_tokens(&format!("strokes[{i}]"), &stroke.paint, &mut tokens);
+    }
+    for (i, effect) in node.effects.iter().enumerate() {
+        if let Some(token) = shadow_token(effect) {
+            tokens.insert(format!("effects[{i}].color"), token.to_owned());
+        }
     }
     if let Some(text) = &node.text {
         if let Some(token) = &text.default_style.color_token {

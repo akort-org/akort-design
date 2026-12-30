@@ -28,6 +28,7 @@ use crate::limits::MemoryReservation;
 use crate::raster::surface::ceil_surface_edge;
 use crate::raster::{RequestMemoryBudget, compute_page_crop_bounds, resolve_standalone_target};
 use crate::traits::{AssetLookup, IconResolver, TextShaper};
+use crate::variables::resolve::page_background;
 
 use xml_util::{
     BudgetedStringBuf, assemble_svg_document, blend_mode_to_css, color_hex_rgb, detect_image_mime,
@@ -260,7 +261,7 @@ fn export_page_svg(
     };
     ctx.extend_diagnostics_dedup(&resolved.diagnostics, None);
     let mut body = BudgetedStringBuf::new(budget)?;
-    if let Some(bg) = page.background {
+    if let Some(bg) = page_background(doc, &resolved.tokens, page)? {
         let mut attrs = BTreeMap::new();
         attrs.insert("fill", color_hex_rgb(bg));
         let alpha = bg.a.clamp(0.0, 1.0);

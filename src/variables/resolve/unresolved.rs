@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 
 use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, Paint, PaintKind, absent_style, absent_token, file_id,
+    split_ref,
 };
 
 const MAX_SAMPLE_REFS: usize = 5;
@@ -57,7 +58,8 @@ pub(in crate::variables) struct UnresolvedRefs {
 impl UnresolvedRefs {
     /// Records `raw_ref` and returns `true` when it is a GUID that names no variable of `doc`.
     pub(super) fn record_token(&mut self, doc: &AkDesignDocument, raw_ref: &str) -> bool {
-        let Some(id) = absent_token(doc, raw_ref) else {
+        let base = split_ref(raw_ref).map(|(base, _)| base);
+        let Some(id) = base.ok().and_then(|base| absent_token(doc, base)) else {
             return false;
         };
         self.tokens.record(id);
@@ -75,7 +77,10 @@ impl UnresolvedRefs {
         matches!(
             &paint.kind,
             PaintKind::Solid { token_ref: Some(raw_ref), .. }
-                if file_id(raw_ref).is_some_and(|id| self.tokens.ids.contains(id))
+                if split_ref(raw_ref)
+                    .ok()
+                    .and_then(|(base, _)| file_id(base))
+                    .is_some_and(|id| self.tokens.ids.contains(id))
         )
     }
 

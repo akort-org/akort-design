@@ -10,7 +10,7 @@ use crate::ir::{
 };
 use crate::text_icons::close_names;
 
-use super::overlay::{parse_token_ref_target, resolve_alias_target};
+use super::overlay::{parse_token_ref_target, resolve_alias_target, shown_ref};
 
 const MAX_SUGGESTIONS: usize = 3;
 
@@ -139,7 +139,8 @@ impl<'a> Scan<'a, '_> {
                     format!("; did you mean `{}`?", close.join("`, `"))
                 };
                 format!(
-                    "unknown field `{field}` in `bind`; the binding to `{token}` is ignored{hint}"
+                    "unknown field `{field}` in `bind`; the binding to `{}` is ignored{hint}",
+                    shown_ref(token)
                 )
             });
             return;

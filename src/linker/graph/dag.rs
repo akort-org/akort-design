@@ -55,6 +55,7 @@ pub(crate) fn is_synthetic_default_page(parsed: &ParsedModule, page: &PageMeta) 
     page.id.as_str() == "page.default"
         && page.name == "Page 1"
         && page.background.is_none()
+        && page.background_token.is_none()
         && !parsed.spans.contains_key(&page.id)
 }
 

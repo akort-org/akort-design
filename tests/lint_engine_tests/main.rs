@@ -3,6 +3,7 @@
 mod autofix;
 mod common;
 mod dedup_merkle;
+mod ignored_input;
 mod overlaps;
 mod regressions;
 mod rules_contrast;

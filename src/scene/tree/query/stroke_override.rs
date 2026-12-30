@@ -178,6 +178,7 @@ mod tests {
             .map(|value| ScopedOverride {
                 target_path: "n".to_owned(),
                 value,
+                origin: None,
             })
             .collect();
         apply_matching_overrides(node, "n", "n", "n", complete_record, &overrides);

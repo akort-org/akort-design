@@ -1,4 +1,5 @@
 mod checks;
+mod ignored_input;
 mod overlap;
 #[cfg(test)]
 mod tests;
@@ -19,6 +20,7 @@ use crate::ir::{
 use crate::limits::{MAX_OVERLAP_CHECKS, MAX_OVERLAP_REPORTS};
 
 pub(crate) use checks::run_rules;
+pub(crate) use ignored_input::ignored_input_issues;
 pub use overlap::{
     OverlapAnalysis, detect_overlaps, detect_overlaps_scoped, detect_overlaps_scoped_with_limits,
 };
@@ -42,6 +44,13 @@ pub const RULE_NO_OVERLAPPING_SIBLINGS: &str = "no-overlapping-siblings";
 pub const RULE_NO_PARENT_OVERFLOW: &str = "no-parent-overflow";
 pub const RULE_PREFER_EXISTING_COMPONENT: &str = "prefer-existing-component";
 pub const RULE_NO_DUPLICATE_SUBTREE: &str = "no-duplicate-subtree";
+pub const RULE_OVERRIDE_TARGET_NOT_FOUND: &str = "override-target-not-found";
+pub const RULE_OVERRIDE_TARGET_NOT_SHOWN: &str = "override-target-not-shown";
+pub const RULE_OVERRIDE_PROPERTY_MISSING: &str = "override-property-missing";
+pub const RULE_OVERRIDES_NOT_CHECKED: &str = "overrides-not-checked";
+pub const RULE_UNKNOWN_BIND_FIELD: &str = "unknown-bind-field";
+pub const RULE_TOKEN_TYPE_MISMATCH: &str = "token-type-mismatch";
+pub const RULE_GRADIENT_INTERPOLATION_NOT_DRAWN: &str = "gradient-interpolation-not-drawn";
 
 pub const OPENPENCIL_RULE_IDS: &[&str] = &[
     RULE_WCAG_CONTRAST,
@@ -83,6 +92,13 @@ pub const ALL_RULE_IDS: &[&str] = &[
     RULE_NO_PARENT_OVERFLOW,
     RULE_PREFER_EXISTING_COMPONENT,
     RULE_NO_DUPLICATE_SUBTREE,
+    RULE_OVERRIDE_TARGET_NOT_FOUND,
+    RULE_OVERRIDE_TARGET_NOT_SHOWN,
+    RULE_OVERRIDE_PROPERTY_MISSING,
+    RULE_OVERRIDES_NOT_CHECKED,
+    RULE_UNKNOWN_BIND_FIELD,
+    RULE_TOKEN_TYPE_MISMATCH,
+    RULE_GRADIENT_INTERPOLATION_NOT_DRAWN,
 ];
 
 /// Rule-selection and severity preset for [`LintConfig`].

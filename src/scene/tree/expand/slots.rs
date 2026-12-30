@@ -124,19 +124,23 @@ pub(super) struct OpenSlotContent {
 /// The id of the frame that the last matching override puts into the slot layer `node`.
 fn stated_content<'a>(node: &NodeRecord, overrides: &'a [ScopedOverride]) -> Option<&'a str> {
     let def = node.component_prop_refs.get(SLOT_CONTENT_REF)?;
-    overrides.iter().rev().find_map(|ov| {
+    let mut content = None;
+    for ov in overrides {
         if ov.target_path.strip_prefix("@prop:") != Some(def.as_str()) {
-            return None;
+            continue;
         }
+        ov.mark_used();
         let OverrideValue::Layer(layer) = &ov.value else {
-            return None;
+            continue;
         };
         let mut fields = layer.visual.iter().flat_map(|visual| visual.fields());
-        fields.find_map(|field| match field {
+        let stated = fields.find_map(|field| match field {
             VisualField::SlotContent(id) => Some(&**id),
             _ => None,
-        })
-    })
+        });
+        content = stated.or(content);
+    }
+    content
 }
 
 impl<'a> ExpandCtx<'a> {

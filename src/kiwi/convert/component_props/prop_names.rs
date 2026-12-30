@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, DiagnosticList, InstanceOverride, NodeId, NodeKind,
-    NodeRecord, OverrideValue as OV, WireGuid,
+    AkDesignDocument, DiagnosticList, InstanceOverride, NodeId, NodeKind, NodeRecord,
+    OverrideValue as OV, WireGuid, override_property_missing,
 };
 use crate::kiwi::convert::component_props_merge::unwritable_prop_layer;
 use crate::kiwi::wire::reserve_additional;
@@ -13,8 +13,6 @@ use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::prop_refs::SWAP_FIELD;
 use super::{ComponentPropIdMap, NODE_PAIR_ENTRY, parse_wire_guid_str, split_prop, with_map};
-
-const UNKNOWN_NAME: &str = "OverridePropertyMissing";
 
 /// What decides which components an override may reach; empty unless the document calls a property by its name.
 #[derive(Debug, Default)]
@@ -176,14 +174,7 @@ pub(in crate::kiwi::convert) fn with_def_ids(
         let defs = with_map(|ids| Some(ids.names.defs(ids, &node.id, path, key)));
         let defs = defs.unwrap_or_default();
         if defs.is_empty() {
-            diagnostics.push(CapabilityDiagnostic {
-                code: UNKNOWN_NAME.to_owned(),
-                node_id: Some(node.id.as_str().to_owned()),
-                message: format!(
-                    "override `{}` has no effect: the component there has no property `{key}`",
-                    ov.target_path
-                ),
-            });
+            diagnostics.push(override_property_missing(node, &ov.target_path, key));
             overrides.push(ov.clone());
         }
         let at = &ov.target_path[..ov.target_path.len() - key.len()];

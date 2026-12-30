@@ -1,4 +1,5 @@
 mod bindings;
+mod ignored;
 mod overlay;
 mod report;
 mod unresolved;
@@ -21,6 +22,7 @@ pub use bindings::{
     resolve_node_value, resolve_shared_style, resolve_token_ref, resolve_tokens,
     resolve_view_bindings, resolve_view_bindings_with_diagnostics,
 };
+pub(crate) use ignored::report_ignored_values;
 pub(crate) use overlay::{
     build_override_map, collection_mode_ids, find_collection, lookup_effective_raw_value,
     normalize_token_key, resolve_alias_target,

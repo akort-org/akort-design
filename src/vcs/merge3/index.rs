@@ -47,11 +47,15 @@ pub(super) struct MergeDocIndex<'a> {
 }
 
 impl<'a> MergeDocIndex<'a> {
-    pub(super) fn build(doc: &'a AkDesignDocument, scope_plan: &ScopeKeyPlan) -> Self {
+    pub(super) fn build(
+        doc_idx: usize,
+        doc: &'a AkDesignDocument,
+        scope_plan: &ScopeKeyPlan,
+    ) -> Self {
         let mut by_key = BTreeMap::new();
         let mut key_of_id = BTreeMap::new();
         for (id, node) in &doc.nodes {
-            let key = scope_plan.disambiguated_node_key(doc, id, node);
+            let key = scope_plan.disambiguated_node_key(doc_idx, doc, id, node);
             key_of_id.insert(id, key.clone());
             by_key.insert(key, node);
         }

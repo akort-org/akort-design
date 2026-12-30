@@ -10,7 +10,8 @@ use crate::limits::DesignLimits;
 
 use super::inherit::{ComponentChange, adopt_stroke_geometry};
 use super::inherit_component_properties;
-use super::override_use::{OverrideOrigin, OverrideUses, with_property_ids};
+use super::override_use::{OverrideOrigin, OverrideUses};
+use super::properties::{declared_property, split_property_target, with_property_ids};
 use super::query::{
     OverrideFlags, ScopedOverride, apply_matching_overrides, build_nested_overrides,
     empty_slot_override_name, select_component_variant,
@@ -474,8 +475,7 @@ impl<'a> ExpandCtx<'a> {
         let used = self.uses.open(inst);
         let is_kept = |ov: &InstanceOverride| {
             !comp_swapped
-                || ov.target_path.starts_with("@prop:")
-                || ov.target_path.contains("/@prop:")
+                || split_property_target(&ov.target_path).is_some()
                 || matches!(ov.value, OverrideValue::Property(_))
         };
         let own = inst.instance_overrides.iter().enumerate();
@@ -558,12 +558,15 @@ impl<'a> ExpandCtx<'a> {
 
         let is_from_outside = combined_overrides.len() > local_count;
         let combined_overrides: Rc<[ScopedOverride]> = Rc::from(with_property_ids(
+            self.doc,
             combined_overrides,
-            &[target_node, resolved_comp],
+            target_node,
+            resolved_comp,
         ));
         for own in combined_overrides.iter() {
             if matches!(own.value, OverrideValue::Property(_))
-                && declares_property(&[target_node, resolved_comp], &own.target_path)
+                && declared_property(self.doc, target_node, [resolved_comp], &own.target_path)
+                    .is_some()
             {
                 own.mark_used();
             }
@@ -806,14 +809,6 @@ impl<'a> ExpandCtx<'a> {
         }
         Ok(())
     }
-}
-
-/// Whether one of `components` declares the property `name`; imports append the id of the definition to it.
-fn declares_property(components: &[&NodeRecord], name: &str) -> bool {
-    components.iter().any(|comp| {
-        let mut declared = comp.component_props.keys();
-        declared.any(|own| own == name || own.split_once('#').is_some_and(|(own, _)| own == name))
-    })
 }
 
 fn dedup_diagnostics(diagnostics: Vec<CapabilityDiagnostic>) -> Vec<CapabilityDiagnostic> {

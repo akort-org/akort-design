@@ -11,6 +11,7 @@ use crate::ir::{
     VisualField,
 };
 
+use super::super::properties::own_property;
 use super::super::query::{ScopedOverride, slot_anchor_override_info};
 use super::{ExpandCtx, ExpandScope, StepAction};
 
@@ -126,7 +127,7 @@ fn stated_content<'a>(node: &NodeRecord, overrides: &'a [ScopedOverride]) -> Opt
     let def = node.component_prop_refs.get(SLOT_CONTENT_REF)?;
     let mut content = None;
     for ov in overrides {
-        if ov.target_path.strip_prefix("@prop:") != Some(def.as_str()) {
+        if own_property(&ov.target_path) != Some(def.as_str()) {
             continue;
         }
         ov.mark_used();

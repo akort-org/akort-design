@@ -10,6 +10,7 @@ use crate::limits::DesignLimits;
 
 use super::inherit::select_bindings;
 use super::override_use::OverrideOrigin;
+use super::properties::own_property;
 use super::{
     is_fill_binding_field, is_fill_style_key, is_opacity_binding_field, is_size_binding_field,
     is_stroke_binding_field, is_stroke_style_key,
@@ -467,7 +468,7 @@ pub(super) fn apply_matching_overrides(
         ..OverrideFlags::default()
     };
     for ov in overrides {
-        if let Some(def_id) = ov.target_path.strip_prefix("@prop:") {
+        if let Some(def_id) = own_property(&ov.target_path) {
             match &ov.value {
                 OverrideValue::Text(content)
                     if node

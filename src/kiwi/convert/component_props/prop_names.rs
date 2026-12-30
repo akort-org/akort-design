@@ -10,9 +10,10 @@ use crate::ir::{
 use crate::kiwi::convert::component_props_merge::unwritable_prop_layer;
 use crate::kiwi::wire::reserve_additional;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
+use crate::scene::tree::split_property_target;
 
 use super::prop_refs::SWAP_FIELD;
-use super::{ComponentPropIdMap, NODE_PAIR_ENTRY, parse_wire_guid_str, split_prop, with_map};
+use super::{ComponentPropIdMap, NODE_PAIR_ENTRY, parse_wire_guid_str, with_map};
 
 /// What decides which components an override may reach; empty unless the document calls a property by its name.
 #[derive(Debug, Default)]
@@ -27,7 +28,7 @@ pub(super) struct PropNames {
 }
 
 fn named(ov: &InstanceOverride) -> Option<(&str, &str)> {
-    split_prop(&ov.target_path).filter(|(_, key)| parse_wire_guid_str(key).is_none())
+    split_property_target(&ov.target_path).filter(|(_, key)| parse_wire_guid_str(key).is_none())
 }
 
 impl PropNames {
@@ -90,7 +91,7 @@ impl PropNames {
                     continue;
                 };
                 let mut swapped: BTreeSet<NodeId> = BTreeSet::new();
-                if let Some((path, key)) = split_prop(&ov.target_path) {
+                if let Some((path, key)) = split_property_target(&ov.target_path) {
                     let hosts = out.hosts(id, path).into_iter();
                     let owners = hosts.filter_map(|host| ids.instance_components.get(host));
                     let defs = owners.flat_map(|owner| out.defs_of(ids, owner, key));

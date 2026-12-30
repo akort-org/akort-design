@@ -241,6 +241,111 @@ fn a_property_is_found_by_name_and_by_id_in_both_paths() {
     assert_eq!(pixels("label#1:5", "1:5", by_id), hot);
 }
 
+/// The picture of the screen, which must be the same with and without `--direct`, and nothing reported about it.
+fn agreed_pixels(source: &str) -> Vec<u8> {
+    assert_eq!(reported(source), [], "{source}");
+    let (_dir, engine) = project(source);
+    same_pixels(&engine)
+}
+
+fn same_pixels(engine: &DesignEngine) -> Vec<u8> {
+    let req = RenderRequest {
+        backend: RenderBackend::Cpu,
+        ..RenderRequest::default()
+    };
+    let compiled = engine.render(FILE, Some("s"), &req).expect("render");
+    let direct = engine.render_direct(FILE, Some("s"), &req).expect("direct");
+    assert_eq!(compiled.output.png_bytes, direct.output.png_bytes);
+    direct.output.png_bytes
+}
+
+const TAGS: &str = r##"component-set "Tag" id="tag" w=200 h=32 {
+    prop "label#1:5" type=text default="Off"
+    component "State=Off" id="tag.off" w=80 h=32 { text "Off" id="tag.off.t" size=14 fill=#000000 { prop-ref TEXT_DATA="1:5" } }
+    component "State=On" id="tag.on" x=100 w=80 h=32 { text "On" id="tag.on.t" size=14 fill=#000000 { prop-ref TEXT_DATA="1:5" } }
+  }
+  component "Row" id="row" y=100 w=80 h=32 { instance "tag.on" id="row.tag" }"##;
+
+#[test]
+fn a_property_of_the_set_is_found_from_a_variant() {
+    for (component, by_name, by_layer) in [
+        ("tag.on", "@prop:label", "tag.on.t"),
+        ("tag", "@prop:label", "tag.off.t"),
+        ("row", "row.tag/@prop:label", "row.tag/tag.on.t"),
+    ] {
+        let shown = |ov: &str| {
+            let screen = format!("instance \"{component}\" id=\"s.i\" {{ {ov} }}");
+            agreed_pixels(&design(TAGS, &screen))
+        };
+        let named = shown(&format!("override \"{by_name}\" text=\"WWWW\""));
+        assert_ne!(named, shown(""), "{component}");
+        let direct = shown(&format!("override \"{by_layer}\" text=\"WWWW\""));
+        assert_eq!(named, direct, "{component}");
+    }
+}
+
+#[test]
+fn a_property_of_the_set_is_found_after_an_import() {
+    let screen = r#"instance "tag.on" id="s.a" {}
+    instance "row" id="s.b" y=50 {}"#;
+    let (dir, engine) = project(&design(TAGS, screen));
+    let (built, _) = engine
+        .compile_to_fig_reported(FILE, None, None)
+        .expect("build");
+    let dir = dir.path();
+    std::fs::copy(dir.join(&built.path), dir.join("built.fig")).expect("copy");
+    std::fs::remove_file(dir.join(FILE)).expect("old source");
+    engine.import("built.fig", FILE).expect("import");
+    let text = std::fs::read_to_string(dir.join(FILE)).expect("imported");
+    let before = same_pixels(&engine);
+    let mut edited = text;
+    for (id, target) in [("s.a", "@prop:label"), ("s.b", "row.tag/@prop:label")] {
+        let at = edited.find(&format!("id=\"{id}\"")).expect("instance");
+        let end = at + edited[at..].find(['{', '\n']).expect("end of the header");
+        let line = format!("override \"{target}\" text=\"WWWW\"");
+        if edited[end..].starts_with('{') {
+            edited.insert_str(end + 1, &format!("\n{line}\n"));
+        } else {
+            edited.insert_str(end, &format!(" {{\n{line}\n}}"));
+        }
+    }
+    std::fs::write(dir.join(FILE), edited).expect("edit");
+    assert_eq!(checked(&engine), []);
+    assert_ne!(same_pixels(&engine), before);
+}
+
+#[test]
+fn a_property_name_may_hold_a_slash() {
+    let components = r##"component "Badge" id="badge" w=80 h=24 {
+    prop "label/primary" type=text default="New"
+    text "New" id="badge.label" size=14 fill=#000000 { prop-ref TEXT_DATA="label/primary" }
+  }
+  component "Row" id="row" y=40 w=80 h=32 { instance "badge" id="row.badge" }"##;
+    for (component, target) in [
+        ("badge", "@prop:label/primary"),
+        ("row", "row.badge/@prop:label/primary"),
+    ] {
+        let source = |ov: &str| {
+            let screen = format!("instance \"{component}\" id=\"s.i\" {{ {ov} }}");
+            design(components, &screen)
+        };
+        let set = agreed_pixels(&source(&format!("override \"{target}\" text=\"x\"")));
+        assert_ne!(set, agreed_pixels(&source("")), "{target}");
+        let gone = target.replace("primary", "gone");
+        let message = only(
+            &source(&format!("override \"{gone}\" text=\"x\"")),
+            PROP,
+            "s.i",
+        );
+        assert_eq!(
+            message,
+            format!(
+                "override `{gone}` has no effect: the component there has no property `label/gone`"
+            )
+        );
+    }
+}
+
 #[test]
 fn an_unknown_bind_field_is_reported() {
     let source = |bind: &str| design("", &format!("rect \"R\" id=\"s.r\" w=10 h=10 {{ {bind} }}"));

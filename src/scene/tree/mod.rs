@@ -10,12 +10,14 @@ use crate::limits::MAX_AST_DEPTH;
 mod expand;
 mod inherit;
 mod override_use;
+mod properties;
 mod query;
 
 pub(crate) use expand::expand_page_roots;
 use inherit::inherit_component_properties;
 pub(crate) use inherit::with_component_properties;
 pub(crate) use override_use::OverrideUses;
+pub(crate) use properties::split_property_target;
 pub(crate) use query::variant_name_parts;
 
 pub use expand::{

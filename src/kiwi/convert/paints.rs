@@ -901,7 +901,7 @@ pub(super) fn export_node_fills_strokes_effects(
         let effs: Vec<KiwiValue> = node
             .effects
             .iter()
-            .map(|e| effect_to_kiwi(e, schema))
+            .map(|e| effect_to_kiwi(e, schema, resolve_var_guid))
             .collect::<DesignResult<_>>()?;
         nc.insert("effects".to_owned(), KiwiValue::Array(effs));
     }

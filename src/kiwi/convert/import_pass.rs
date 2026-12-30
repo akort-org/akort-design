@@ -32,7 +32,6 @@ use super::layer_kinds::unused_in_slices;
 use super::layout::extract_grid_track_guids;
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::older_import::thumbnail_names;
-use super::opacity_units;
 use super::override_paths::OverridePathIndex;
 use super::paints::resolve_imported_image_hash;
 use super::render_facts;
@@ -42,6 +41,7 @@ use super::unsaid;
 use super::utf::{
     color_from_kiwi, disambiguate_source_id, guid_from_kiwi, plugin_data_from_nc, read_akort_plugin,
 };
+use super::{faded_colors, opacity_units};
 
 const ABSENT_MESSAGE: &str = "a component, style or variable is not in the file; what uses it keeps the reference and shows what it states itself, and a build names each one";
 
@@ -726,6 +726,7 @@ pub(super) fn import_fig_inner(
     preserved_reservation.absorb(wire_store_res);
 
     opacity_units::restore_fractions(&mut doc, &plain_forms);
+    faded_colors::restore_faded(&mut doc, &mut preserved, &plain_forms);
     if purpose == ImportPurpose::Editable {
         populate_baseline_digests(&mut preserved, &doc);
     }

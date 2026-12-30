@@ -365,7 +365,7 @@ pub(super) fn project_node_record_from_nc(
         .and_then(KiwiValue::as_array)
         .map(|arr| {
             arr.iter()
-                .map(|e| effect_for(e, ctx.schema, ctx.purpose))
+                .map(|e| effect_for(e, ctx.schema, ctx.var_guid_to_token, ctx.purpose))
                 .collect()
         })
         .unwrap_or_default();

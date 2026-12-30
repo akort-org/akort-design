@@ -46,6 +46,9 @@ pub enum BindingField {
     StrokeStop { paint: usize, stop: usize },
 }
 
+/// Key of an opacity binding whose variable holds percent, as in Figma; under any other opacity key it holds the fraction.
+pub const OPACITY_PERCENT_KEY: &str = "opacity_percent";
+
 /// What a raw key addresses, from most specific (`Field`) to least specific (`AllShorthand`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BindingKeyTarget {
@@ -195,7 +198,7 @@ fn named_field(raw: &str) -> Option<BindingField> {
         | "bottom_left_radius"
         | "bottomLeftRadius"
         | "RECTANGLE_BOTTOM_LEFT_CORNER_RADIUS" => BindingField::CornerRadiusBottomLeft,
-        "opacity" | "OPACITY" => BindingField::Opacity,
+        "opacity" | "OPACITY" | OPACITY_PERCENT_KEY => BindingField::Opacity,
         "visible" | "VISIBLE" => BindingField::Visible,
         "stroke_weight" | "strokeWeight" | "STROKE_WEIGHT" => BindingField::StrokeWeight,
         "border_top_weight" | "borderTopWeight" | "BORDER_TOP_WEIGHT" => {
@@ -347,7 +350,7 @@ mod tests {
             "corner_radius.bottom_left corner_radii.bottom_left bottom_left_radius \
              bottomLeftRadius RECTANGLE_BOTTOM_LEFT_CORNER_RADIUS",
         ),
-        (F::Opacity, "opacity OPACITY"),
+        (F::Opacity, "opacity OPACITY opacity_percent"),
         (F::Visible, "visible VISIBLE"),
         (F::StrokeWeight, "stroke_weight strokeWeight STROKE_WEIGHT"),
         (

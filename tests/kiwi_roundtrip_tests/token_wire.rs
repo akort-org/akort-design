@@ -531,7 +531,7 @@ fn shorthand_bindings_expand_on_the_wire_and_after_reimport() {
         ),
         (
             &[("gap", "a"), ("opacity", "b")],
-            &[("STACK_SPACING", "a"), ("OPACITY", "b")],
+            &[("STACK_SPACING", "a"), ("OPACITY", "b-opacity-percent")],
         ),
     ];
     let ir_name = |wire: &str| match wire {
@@ -575,7 +575,10 @@ fn shorthand_bindings_expand_on_the_wire_and_after_reimport() {
         assert_eq!(wire.bindings(&name), on_wire, "{bindings:?}");
         let in_ir: BTreeMap<String, String> = expected
             .iter()
-            .map(|(field, var)| (ir_name(field).to_owned(), format!("Theme/{var}")))
+            .map(|(field, var)| {
+                let var = var.trim_end_matches("-opacity-percent");
+                (ir_name(field).to_owned(), format!("Theme/{var}"))
+            })
             .collect();
         assert_eq!(
             imported.nodes[&NodeId::new(name.as_str())]

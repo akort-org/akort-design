@@ -440,7 +440,7 @@ pub(crate) fn resolve_alias_target(
     )))
 }
 
-pub(super) fn parse_token_ref_target(
+pub(crate) fn parse_token_ref_target(
     doc: &AkDesignDocument,
     raw_ref: &str,
 ) -> DesignResult<(String, String)> {

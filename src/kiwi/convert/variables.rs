@@ -2,9 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, BindingField, BindingKeyTarget, NodeId, NodeRecord, PreservedFigData,
-    SharedStyleKind, TEXT_LEVEL, TextCase, TextDecoration, TextStyle, Transform2D, VariableMode,
-    VariableType, VariableValue, WireGuid, binding_key, effective_binding, expand_shorthand_fields,
+    AkDesignDocument, BindingField, BindingKeyTarget, NodeId, NodeRecord, OPACITY_PERCENT_KEY,
+    PreservedFigData, SharedStyleKind, TEXT_LEVEL, TextCase, TextDecoration, TextStyle,
+    Transform2D, VariableMode, VariableType, VariableValue, WireGuid, binding_key,
+    effective_binding, expand_shorthand_fields,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::stream::WireStoreReader;
@@ -57,7 +58,7 @@ pub(super) fn variable_field_to_ir(vf: &str) -> String {
         "GRID_COLUMN_GAP" => "grid_column_gap".to_owned(),
         "TEXT_DATA" => "text".to_owned(),
         "VISIBLE" => "visible".to_owned(),
-        "OPACITY" => "opacity".to_owned(),
+        "OPACITY" => OPACITY_PERCENT_KEY.to_owned(),
         "WIDTH" => "width".to_owned(),
         "HEIGHT" => "height".to_owned(),
         "MIN_WIDTH" => "min_width".to_owned(),

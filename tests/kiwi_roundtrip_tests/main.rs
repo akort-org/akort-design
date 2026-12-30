@@ -22,6 +22,7 @@ mod newer_looks;
 mod nodes_paints;
 mod noise_seed;
 mod odd_values;
+mod opacity_tokens;
 mod override_keys;
 mod plugin_data;
 mod preserved_dirty_export;

@@ -80,15 +80,16 @@ pub(super) fn apply_root_fills(
             comp.id.as_str() == path || comp.source_id.as_ref().is_some_and(|s| s.as_str() == path)
         })
     };
-    let Some(found) = overrides
-        .iter()
-        .rfind(|ov| matches!(ov.value, OverrideValue::Fills(_)) && is_component(&ov.target_path))
-    else {
+    let mut last = None;
+    for ov in overrides {
+        if matches!(ov.value, OverrideValue::Fills(_)) && is_component(&ov.target_path) {
+            ov.mark_used();
+            last = Some(ov);
+        }
+    }
+    let Some(last) = last else {
         return false;
     };
-    let root = ScopedOverride {
-        target_path: at.rel_path.to_owned(),
-        value: found.value.clone(),
-    };
+    let root = ScopedOverride::untracked(at.rel_path, &last.value);
     apply_all_but_layers(inst, at, std::slice::from_ref(&root)).fills_overridden
 }

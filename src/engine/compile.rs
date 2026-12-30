@@ -36,6 +36,7 @@ use super::cache::{
 };
 use super::filter::{resolve_target_node_id, validate_render_request};
 use super::load::{apply_effective_theme_to_doc, is_fig_path};
+use super::resolve::ignored_values;
 use super::{
     CompileFigOptions, CompiledFig, CompiledFigBytes, DesignEngine, RenderRequest,
     scope_cache_key_for_limits,
@@ -912,6 +913,8 @@ impl DesignEngine {
                 extend_diagnostics_dedup(&mut diagnostics, prep.diagnostics.clone());
             }
             extend_diagnostics_dedup(&mut diagnostics, bake_diagnostics);
+        } else {
+            extend_diagnostics_dedup(&mut diagnostics, ignored_values(&doc));
         }
 
         let rebuilt =

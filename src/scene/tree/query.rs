@@ -9,6 +9,7 @@ use crate::ir::{
 use crate::limits::DesignLimits;
 
 use super::inherit::select_bindings;
+use super::override_use::OverrideOrigin;
 use super::{
     is_fill_binding_field, is_fill_style_key, is_opacity_binding_field, is_size_binding_field,
     is_stroke_binding_field, is_stroke_style_key,
@@ -284,10 +285,37 @@ pub(super) struct OverrideFlags {
 pub(super) struct ScopedOverride {
     pub(super) target_path: String,
     pub(super) value: OverrideValue,
+    /// `None` where nobody asks whether the override reaches something.
+    pub(super) origin: Option<OverrideOrigin>,
+}
+
+impl ScopedOverride {
+    pub(super) fn untracked(target_path: &str, value: &OverrideValue) -> Self {
+        Self {
+            target_path: target_path.to_owned(),
+            value: value.clone(),
+            origin: None,
+        }
+    }
+
+    pub(super) fn mark_used(&self) {
+        if let Some(origin) = &self.origin {
+            origin.mark_used();
+        }
+    }
+
+    /// The same override for a nested instance, where it aims at `target_path`.
+    fn moved_to(&self, target_path: &str) -> Self {
+        Self {
+            target_path: target_path.to_owned(),
+            value: self.value.clone(),
+            origin: self.origin.clone(),
+        }
+    }
 }
 
 pub(super) fn build_nested_overrides(
-    local_overrides: &[InstanceOverride],
+    local_overrides: Vec<ScopedOverride>,
     outer_overrides: &[ScopedOverride],
     inst_rel_path: &str,
     inst_source_rel_path: &str,
@@ -295,13 +323,7 @@ pub(super) fn build_nested_overrides(
     source_segment: &str,
 ) -> Vec<ScopedOverride> {
     // Inner/local overrides apply first; outer overrides apply second so outer wins.
-    let mut combined = Vec::with_capacity(local_overrides.len() + outer_overrides.len());
-    for ov in local_overrides {
-        combined.push(ScopedOverride {
-            target_path: ov.target_path.clone(),
-            value: ov.value.clone(),
-        });
-    }
+    let mut combined = local_overrides;
     let id_prefix = format!("{inst_rel_path}/");
     let src_prefix =
         (inst_source_rel_path != inst_rel_path).then(|| format!("{inst_source_rel_path}/"));
@@ -312,41 +334,26 @@ pub(super) fn build_nested_overrides(
         .then(|| format!("{source_segment}/"));
     for outer in outer_overrides {
         if let Some(rest) = outer.target_path.strip_prefix(&id_prefix) {
-            combined.push(ScopedOverride {
-                target_path: rest.to_owned(),
-                value: outer.value.clone(),
-            });
+            combined.push(outer.moved_to(rest));
         } else if let Some(prefix) = &src_prefix
             && let Some(rest) = outer.target_path.strip_prefix(prefix.as_str())
         {
-            combined.push(ScopedOverride {
-                target_path: rest.to_owned(),
-                value: outer.value.clone(),
-            });
+            combined.push(outer.moved_to(rest));
         } else if let Some(prefix) = &seg_prefix
             && let Some(rest) = outer.target_path.strip_prefix(prefix.as_str())
         {
-            combined.push(ScopedOverride {
-                target_path: rest.to_owned(),
-                value: outer.value.clone(),
-            });
+            combined.push(outer.moved_to(rest));
         } else if let Some(prefix) = &src_seg_prefix
             && let Some(rest) = outer.target_path.strip_prefix(prefix.as_str())
         {
-            combined.push(ScopedOverride {
-                target_path: rest.to_owned(),
-                value: outer.value.clone(),
-            });
+            combined.push(outer.moved_to(rest));
         } else if (outer.target_path == inst_rel_path
             || outer.target_path == inst_source_rel_path
             || (!outer.target_path.contains('/')
                 && (outer.target_path == segment || outer.target_path == source_segment)))
             && matches!(outer.value, OverrideValue::Property(_))
         {
-            combined.push(ScopedOverride {
-                target_path: String::new(),
-                value: outer.value.clone(),
-            });
+            combined.push(outer.moved_to(""));
         }
     }
     combined
@@ -469,6 +476,7 @@ pub(super) fn apply_matching_overrides(
                         .map(String::as_str)
                         == Some(def_id) =>
                 {
+                    ov.mark_used();
                     apply_text_override(node, content, complete_record);
                 }
                 OverrideValue::Layer(layer)
@@ -478,12 +486,14 @@ pub(super) fn apply_matching_overrides(
                         .map(String::as_str)
                         == Some(def_id) =>
                 {
+                    ov.mark_used();
                     layer.apply_to(node);
                 }
                 OverrideValue::Visible(visible)
                     if node.component_prop_refs.get("VISIBLE").map(String::as_str)
                         == Some(def_id) =>
                 {
+                    ov.mark_used();
                     node.visible = *visible;
                 }
                 OverrideValue::ComponentSwap(comp_id)
@@ -493,6 +503,7 @@ pub(super) fn apply_matching_overrides(
                         .map(String::as_str)
                         == Some(def_id) =>
                 {
+                    ov.mark_used();
                     node.component_id = Some(comp_id.clone());
                     flags.component_swapped = true;
                 }
@@ -503,6 +514,7 @@ pub(super) fn apply_matching_overrides(
         if !override_matches(node, &ov.target_path, rel_path, source_rel_path, segment) {
             continue;
         }
+        ov.mark_used();
         match &ov.value {
             OverrideValue::Text(content) => apply_text_override(node, content, complete_record),
             OverrideValue::Icon(name) => {
@@ -585,6 +597,24 @@ fn parse_variant_pairs(name: &str) -> BTreeMap<String, String> {
     map
 }
 
+/// Notes the overrides that choose among `variants` by a property that at least one of them has.
+fn mark_known_properties(overrides: &[ScopedOverride], variants: &[&NodeRecord]) {
+    let pairs = variants.iter().map(|own| parse_variant_pairs(&own.name));
+    let known: BTreeSet<String> = pairs.flat_map(BTreeMap::into_keys).collect();
+    for ov in overrides {
+        let is_known = match &ov.value {
+            OverrideValue::Property(PropertyValue::Object(own)) => {
+                own.keys().any(|key| known.contains(key))
+            }
+            OverrideValue::Property(_) => known.contains(&ov.target_path),
+            _ => false,
+        };
+        if is_known {
+            ov.mark_used();
+        }
+    }
+}
+
 pub(super) fn select_component_variant<'a>(
     doc: &'a AkDesignDocument,
     set_node: &'a NodeRecord,
@@ -639,6 +669,7 @@ pub(super) fn select_component_variant<'a>(
     };
 
     if !requested.is_empty() {
+        mark_known_properties(overrides, &variants);
         let mut best: Option<(usize, &NodeRecord)> = None;
         for variant in &variants {
             let pairs = parse_variant_pairs(&variant.name);
@@ -725,6 +756,7 @@ mod tests {
         let overrides = [ScopedOverride {
             target_path: "n".to_owned(),
             value: OverrideValue::Layer(Box::new(layer)),
+            origin: None,
         }];
         apply_matching_overrides(node, "n", "n", "n", false, &overrides);
         let fields = &node.variable_bindings.fields;
@@ -840,6 +872,7 @@ mod tests {
         let text = |content: &str| ScopedOverride {
             target_path: "@prop:1:9".to_owned(),
             value: OverrideValue::Text(content.to_owned()),
+            origin: None,
         };
         let runs = |def: &str| {
             let run = TextRunOverride {
@@ -853,6 +886,7 @@ mod tests {
                 value: OverrideValue::Layer(Box::new(visual(vec![VisualField::TextRuns(
                     [run].into(),
                 )]))),
+                origin: None,
             }
         };
         let master_run = TextRun {

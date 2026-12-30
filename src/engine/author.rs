@@ -7,8 +7,8 @@ use crate::inspector_bridge::{
     validate_inspector_v1_json,
 };
 use crate::ir::{
-    AkDesignDocument, AssetStore, EditPlan, FilePrecondition, LintFixPlan, LintSeverity,
-    ModuleKind, ParseMode, ParsedModule, PlannedFileWrite, ThemeOverlay, ViewportSpec,
+    AkDesignDocument, AssetStore, EditPlan, FilePrecondition, LintFixPlan, ModuleKind, ParseMode,
+    ParsedModule, PlannedFileWrite, ThemeOverlay, ViewportSpec,
 };
 use crate::kiwi::convert::{
     FigImportSource, import_fig_source_with_budget_and_limits, import_fig_with_budget_and_limits,
@@ -386,13 +386,7 @@ impl DesignEngine {
                 &lint_config,
             );
             if lint.error_count > 0 {
-                let messages: Vec<String> = lint
-                    .issues
-                    .iter()
-                    .filter(|issue| issue.severity == LintSeverity::Error)
-                    .map(|issue| format!("[{}] {}", issue.rule, issue.message))
-                    .collect();
-                return Err(DesignError::Validation(messages.join("; ")));
+                return Err(DesignError::Validation(lint.error_summary()));
             }
             Ok(CheckReport {
                 validation,

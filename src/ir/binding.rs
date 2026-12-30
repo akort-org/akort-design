@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use super::VariableType;
+
 /// One concrete node property that a variable can drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BindingField {
@@ -46,6 +48,101 @@ pub enum BindingField {
     StrokeStop { paint: usize, stop: usize },
 }
 
+impl BindingField {
+    /// The only type of variable that has an effect on the field.
+    pub fn value_type(self) -> VariableType {
+        match self {
+            Self::Visible => VariableType::Boolean,
+            Self::FontFamily | Self::FontStyle | Self::TextContent => VariableType::String,
+            Self::TextColor
+            | Self::TextRunColor(_)
+            | Self::Fill(_)
+            | Self::Stroke(_)
+            | Self::FillStop { .. }
+            | Self::StrokeStop { .. } => VariableType::Color,
+            Self::Width
+            | Self::Height
+            | Self::MinWidth
+            | Self::MaxWidth
+            | Self::MinHeight
+            | Self::MaxHeight
+            | Self::Gap
+            | Self::CounterAxisSpacing
+            | Self::GridRowGap
+            | Self::GridColumnGap
+            | Self::PaddingTop
+            | Self::PaddingRight
+            | Self::PaddingBottom
+            | Self::PaddingLeft
+            | Self::CornerRadiusTopLeft
+            | Self::CornerRadiusTopRight
+            | Self::CornerRadiusBottomRight
+            | Self::CornerRadiusBottomLeft
+            | Self::Opacity
+            | Self::StrokeWeight
+            | Self::BorderTopWeight
+            | Self::BorderRightWeight
+            | Self::BorderBottomWeight
+            | Self::BorderLeftWeight
+            | Self::FontSize
+            | Self::LineHeight
+            | Self::LetterSpacing
+            | Self::ParagraphSpacing
+            | Self::ParagraphIndent => VariableType::Float,
+        }
+    }
+}
+
+/// One name of each field and shorthand, to suggest in place of an unknown one.
+pub(crate) const BINDING_FIELD_NAMES: &[&str] = &[
+    "width",
+    "height",
+    "size",
+    "min_width",
+    "max_width",
+    "min_height",
+    "max_height",
+    "gap",
+    "counter_axis_spacing",
+    "grid_row_gap",
+    "grid_column_gap",
+    "padding",
+    "padding.x",
+    "padding.y",
+    "padding.top",
+    "padding.right",
+    "padding.bottom",
+    "padding.left",
+    "corner_radius",
+    "corner_radius.top_left",
+    "corner_radius.top_right",
+    "corner_radius.bottom_right",
+    "corner_radius.bottom_left",
+    "opacity",
+    "visible",
+    "stroke_weight",
+    "border_top_weight",
+    "border_right_weight",
+    "border_bottom_weight",
+    "border_left_weight",
+    "font_size",
+    "line_height",
+    "letter_spacing",
+    "paragraph_spacing",
+    "paragraph_indent",
+    "font_family",
+    "font_style",
+    "text.content",
+    "text.color",
+    "text.runs[0].color",
+    "fill",
+    "fills[0].color",
+    "fills[0].stops[0].color",
+    "stroke",
+    "strokes[0].color",
+    "strokes[0].stops[0].color",
+];
+
 /// What a raw key addresses, from most specific (`Field`) to least specific (`AllShorthand`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BindingKeyTarget {
@@ -76,6 +173,14 @@ impl BindingKeyTarget {
         match self {
             Self::Field(own) => *own == field,
             Self::AxisShorthand(fields) | Self::AllShorthand(fields) => fields.contains(&field),
+        }
+    }
+
+    /// Every shorthand stands for numbers.
+    pub fn value_type(&self) -> VariableType {
+        match self {
+            Self::Field(own) => own.value_type(),
+            Self::AxisShorthand(_) | Self::AllShorthand(_) => VariableType::Float,
         }
     }
 
@@ -497,6 +602,21 @@ mod tests {
         "text.runs[0]",
         "text.runs[0].font_size",
     ];
+
+    #[test]
+    fn every_suggested_name_is_known() {
+        for name in BINDING_FIELD_NAMES {
+            assert!(binding_key(name).is_some(), "{name}");
+        }
+        for (field, aliases) in FIELD_ALIASES {
+            let mut known = BINDING_FIELD_NAMES.iter();
+            assert!(
+                known.any(|name| aliases.split_whitespace().any(|own| own == *name))
+                    || !matches!(field.value_type(), VariableType::Float),
+                "{field:?} has no name to suggest"
+            );
+        }
+    }
 
     fn map(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
         entries

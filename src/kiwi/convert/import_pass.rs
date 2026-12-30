@@ -32,6 +32,7 @@ use super::layer_kinds::unused_in_slices;
 use super::layout::extract_grid_track_guids;
 use super::node_import::{NodeProjectionCtx, project_node_record_from_nc};
 use super::older_import::thumbnail_names;
+use super::opacity_units;
 use super::override_paths::OverridePathIndex;
 use super::paints::resolve_imported_image_hash;
 use super::render_facts;
@@ -722,6 +723,7 @@ pub(super) fn import_fig_inner(
     preserved_reservation.absorb(container_reservation);
     preserved_reservation.absorb(wire_store_res);
 
+    opacity_units::restore_fractions(&mut doc);
     if purpose == ImportPurpose::Editable {
         populate_baseline_digests(&mut preserved, &doc);
     }

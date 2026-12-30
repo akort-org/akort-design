@@ -22,6 +22,7 @@ mod node_export;
 mod node_import;
 mod older_import;
 mod older_text;
+mod opacity_units;
 mod override_paths;
 pub(crate) mod page_layers;
 mod paints;

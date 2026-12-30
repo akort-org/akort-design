@@ -164,24 +164,23 @@ fn a_style_leaves_the_tokens_of_the_other_slot_alone() {
 }
 
 #[test]
-fn opacity_variables_are_percent_only_on_wire_nodes() {
-    for (wire, value, expected) in [
-        (WIRE, 8.0, 0.08),
-        (WIRE, 0.5, 0.005),
-        (WIRE, 100.0, 1.0),
-        (WIRE, 250.0, 1.0),
-        (WIRE, -5.0, 0.0),
-        (None, 0.5, 0.5),
-        (None, 8.0, 1.0),
+fn the_key_of_an_opacity_binding_tells_its_unit() {
+    for (key, value, expected) in [
+        ("opacity_percent", 8.0, 0.08),
+        ("opacity_percent", 0.5, 0.005),
+        ("opacity_percent", 100.0, 1.0),
+        ("opacity_percent", 250.0, 1.0),
+        ("opacity_percent", -5.0, 0.0),
+        ("opacity", 0.5, 0.5),
+        ("opacity", 8.0, 1.0),
+        ("OPACITY", 0.5, 0.5),
     ] {
-        let mut node = rect(wire);
-        bind(&mut node, "opacity", "Theme.dim");
-        let out = materialize(node, value);
-        assert!(
-            (out.opacity - expected).abs() < 1e-6,
-            "{wire:?} {value}: {}",
-            out.opacity
-        );
+        for wire in [WIRE, None] {
+            let mut node = rect(wire);
+            bind(&mut node, key, "Theme.dim");
+            let out = materialize(node, value);
+            assert_eq!(out.opacity, expected, "{key} {wire:?} {value}");
+        }
     }
 }
 

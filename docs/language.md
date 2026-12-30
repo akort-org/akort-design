@@ -149,7 +149,7 @@ Lint and `check` reject placeholder names such as "Rectangle 1" and "Frame 12".
 | `name` | string; replaces the positional name | |
 | `visible` | bool | true |
 | `locked` | bool, for the editor only | false |
-| `opacity` | 0 to 1, or `$token` (see the warning below) | 1 |
+| `opacity` | 0 to 1, or `$token` | 1 |
 | `blend`, `mask` | see `akort-design docs paints` | `pass-through`, none |
 | `clip` (alias `clips`; CSS `overflow: hidden`) | bool; children are **not** clipped by default | false |
 | `mode` | `"Collection:mode"`, see `akort-design docs tokens` | |
@@ -158,7 +158,7 @@ Lint and `check` reject placeholder names such as "Rectangle 1" and "Frame 12".
 
 Position, size and rotation: `akort-design docs layout`. Fills: `docs paints`. Strokes and `radius`: `docs strokes`.
 
-**Avoid `opacity=$token` in 1.2.0.** The default `render` goes through a compiled `.fig` and reads the token as a percentage (0.5 is 0.5 %), while `render --direct` reads it as a fraction (0.5 is 50 %). Write a number instead.
+`opacity=$token` takes a fraction from 0 to 1, like the number: 0.5 is 50 %. Figma reads opacity variables as percentages, so the `.fig` binds a generated variable `<token>-opacity-percent` instead. Bindings from a Figma file read `bind opacity_percent $token`, where 8 means 0.08.
 
 ### Body directives
 A body holds child nodes and these directives, in any order:
@@ -658,6 +658,7 @@ All others take literals, among them `x`, `y`, `weight`, `line-height`, `padding
 | `corner_radius.top_left`, `.top_right`, `.bottom_right`, `.bottom_left` | number |
 | `border_top_weight`, `border_right_weight`, `border_bottom_weight`, `border_left_weight` | number |
 | `grid_row_gap`, `grid_column_gap` | number |
+| `opacity_percent` | number, 0 to 100, as Figma stores it |
 | `font_family`, `font_style`, `line_height`, `letter_spacing`, `paragraph_spacing`, `paragraph_indent` | kept for the `.fig`, not applied by the renderer |
 
 An unknown field does nothing: `check` fails with `unknown-bind-field`, `render` warns with `UnknownBindField`.

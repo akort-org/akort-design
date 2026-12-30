@@ -25,7 +25,7 @@ pub use bindings::{
 pub(crate) use ignored::report_ignored_values;
 pub(crate) use overlay::{
     build_override_map, collection_mode_ids, find_collection, lookup_effective_raw_value,
-    normalize_token_key, resolve_alias_target,
+    normalize_token_key, parse_token_ref_target, resolve_alias_target,
 };
 pub use overlay::{merge_theme_overlays, merge_theme_overlays_for_doc, parse_token_override_value};
 pub use report::{
@@ -34,9 +34,7 @@ pub use report::{
     get_variable_defs_with_limits,
 };
 
-use self::overlay::{
-    find_style, lookup_mode_value, parse_token_ref_target, value_matches_type, value_type_name,
-};
+use self::overlay::{find_style, lookup_mode_value, value_matches_type, value_type_name};
 use self::unresolved::UnresolvedRefs;
 
 pub const MAX_ALIAS_HOPS: usize = 64;

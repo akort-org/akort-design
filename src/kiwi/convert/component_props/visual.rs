@@ -758,7 +758,7 @@ mod tests {
         ];
         let expected = names(&[
             ("gap", Some("Theme/size")),
-            ("opacity", None),
+            ("opacity_percent", None),
             ("top_left_radius", Some("1:31")),
             ("width", None),
         ]);

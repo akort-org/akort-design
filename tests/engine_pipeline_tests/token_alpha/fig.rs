@@ -75,3 +75,36 @@ fn paints_and_shadows_survive_fig_roundtrips() {
 fn gradients_survive_fig_roundtrips() {
     survives(gradients(), assert_linear);
 }
+
+#[test]
+fn a_page_background_token_is_written_as_its_colour_with_a_warning() {
+    let source = r##"design "B" version=1 {
+  tokens "Theme" modes=[light, dark] default=light {
+    color bg = #c8c8c8 dark=#282828
+  }
+  page "Home" id="home" bg=$bg {
+    rect "a" id="a" w=10 h=10 fill=#ff00ff
+    rect "b" id="b" x=30 y=30 w=10 h=10 fill=#ff00ff
+  }
+}
+"##;
+    let dir = workspace(&[("a.akd", source)]);
+    let engine = DesignEngine::new(dir.path()).expect("engine");
+    let (_, diagnostics) = engine
+        .compile_to_fig_reported("a.akd", None, None)
+        .expect("build");
+    let codes: Vec<_> = diagnostics.iter().map(|d| d.code.as_str()).collect();
+    assert_eq!(codes, ["PageBackgroundTokenNotExported"]);
+
+    fs::write(
+        dir.path().join("in.fig"),
+        build(dir.path(), &engine, "a.akd"),
+    )
+    .expect("fig");
+    engine.import("in.fig", "back").expect("import");
+    for mode in MODES {
+        let req = request(mode, Cpu);
+        let image = render(&engine, "back.akd", None, &req, false).output.image;
+        assert_eq!(rgba(&image, 20, 20), [200, 200, 200, 255], "{mode}");
+    }
+}

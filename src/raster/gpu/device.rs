@@ -342,6 +342,8 @@ async fn request_device_timed(
         .request_device(&wgpu::DeviceDescriptor {
             required_features,
             required_limits: required_limits(&adapter.limits()),
+            // The default's 256 MiB blocks outgrow the VRAM of integrated GPUs, where the kernel then takes tens of milliseconds to create one.
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
             ..Default::default()
         })
         .await

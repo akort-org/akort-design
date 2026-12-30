@@ -1,6 +1,8 @@
 //! Budgeted uploads, submission and memory reclaim of a [`GpuReplaySession`].
 
 use std::collections::HashMap;
+#[cfg(not(target_arch = "wasm32"))]
+use std::collections::VecDeque;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -11,7 +13,7 @@ use super::pipelines::paint_uniform_stride;
 use super::readback::ensure_healthy;
 #[cfg(not(target_arch = "wasm32"))]
 use super::readback::wait_for_submission;
-use super::replay_state::{GpuReplaySession, StrokeCache, internal};
+use super::replay_state::{GpuReplaySession, RecordedLoad, StrokeCache, internal};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::CapabilityDiagnostic;
 use crate::limits::MemoryReservation;
@@ -151,6 +153,39 @@ fn split_retained<T>(retained: &mut Vec<Arc<T>>) -> Vec<Arc<T>> {
     let shared = used.iter().filter(|item| Arc::strong_count(item) > 1);
     retained.extend(shared.cloned());
     used
+}
+
+/// Early submissions the GPU may still run, oldest first; together they hold less than one full submission, or there is only one.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug)]
+pub(super) struct InFlight<I = wgpu::SubmissionIndex> {
+    submissions: VecDeque<(I, RecordedLoad)>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<I> Default for InFlight<I> {
+    fn default() -> Self {
+        let submissions = VecDeque::new();
+        Self { submissions }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl<I> InFlight<I> {
+    /// Adds the latest submission; the caller must wait for the returned one, which ends all before it too.
+    pub(super) fn push(&mut self, submission: Option<I>, load: RecordedLoad) -> Option<I> {
+        self.submissions.push_back((submission?, load));
+        let mut wait_for = None;
+        while self.submissions.len() > 1 && self.load().is_full() {
+            wait_for = self.submissions.pop_front().map(|(earlier, _)| earlier);
+        }
+        wait_for
+    }
+
+    fn load(&self) -> RecordedLoad {
+        let loads = self.submissions.iter().map(|(_, load)| *load);
+        loads.fold(RecordedLoad::default(), RecordedLoad::plus)
+    }
 }
 
 fn is_reclaimable(error: &DesignError) -> bool {
@@ -349,9 +384,9 @@ impl GpuReplaySession<'_> {
         self.submit().map(|_| ())
     }
 
-    /// Submits a long recording early; on native targets at most one such submission is still in flight afterwards.
+    /// Submits a recording that keeps the GPU busy while the next one is made; [`InFlight`] bounds what native targets have under way.
     pub(super) fn submit_full(&mut self) -> DesignResult<()> {
-        if !self.encoder.is_full() {
+        if !self.encoder.is_worth_submitting() {
             return Ok(());
         }
         self.submit_bounded()
@@ -366,26 +401,26 @@ impl GpuReplaySession<'_> {
     }
 
     fn submit_bounded(&mut self) -> DesignResult<()> {
-        let submission = self.submit()?;
+        let (submission, load) = self.submit()?;
         #[cfg(not(target_arch = "wasm32"))]
-        if let Some(earlier) = std::mem::replace(&mut self.in_flight, submission) {
+        if let Some(earlier) = self.in_flight.push(submission, load) {
             wait_for_submission(self.ctx, Some(earlier))?;
         }
         #[cfg(target_arch = "wasm32")]
-        drop(submission);
+        drop((submission, load));
         Ok(())
     }
 
-    fn submit(&mut self) -> DesignResult<Option<wgpu::SubmissionIndex>> {
+    fn submit(&mut self) -> DesignResult<(Option<wgpu::SubmissionIndex>, RecordedLoad)> {
         ensure_healthy(self.ctx)?;
-        let (recorded, texels) = self.encoder.replaced(new_encoder(self.ctx));
-        self.ctx.submissions().record_texels(texels);
+        let (recorded, load) = self.encoder.replaced(new_encoder(self.ctx));
+        self.ctx.submissions().record_texels(load.texels);
         let submission = self.ctx.submit([recorded.finish()]);
         super::pass_timer::commit_submitted();
         self.pool.recording_submitted();
         self.hold_retained();
         ensure_healthy(self.ctx)?;
-        Ok(submission)
+        Ok((submission, load))
     }
 
     /// Hands what this session retains to the latest submission, which must include its writes.
@@ -406,8 +441,8 @@ impl GpuReplaySession<'_> {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn flush_and_wait(&mut self) -> DesignResult<()> {
-        let submission = self.submit()?;
-        self.in_flight = None;
+        let (submission, _) = self.submit()?;
+        self.in_flight = InFlight::default();
         wait_for_submission(self.ctx, submission)
     }
 

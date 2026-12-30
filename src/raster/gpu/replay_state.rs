@@ -23,6 +23,8 @@ use super::pack::CompositeUniform;
 use super::pipelines::{GpuPipelines, MSAA_SAMPLES};
 use super::readback::ensure_healthy;
 use super::replay_effects::Region;
+#[cfg(not(target_arch = "wasm32"))]
+use super::replay_upload::InFlight;
 use super::replay_upload::{GradientTables, UploadArenas, new_encoder};
 pub use super::replay_upload::{UPLOAD_CHUNK_BYTES, UploadKind, UploadSlice};
 use crate::error::{DesignError, DesignResult};
@@ -234,11 +236,17 @@ impl MsaaReadGroups {
 }
 
 /// The driver and wgpu keep the memory of every recording for the next one, about 90 KiB for each pass, so none may grow without bound.
-const MAX_RECORDED_PASSES: u32 = 512;
+pub(super) const MAX_RECORDED_PASSES: u32 = 512;
 /// The same for draws, about 12 KiB for each, because thousands of them can share one pass.
 const MAX_RECORDED_DRAWS: u64 = 4096;
 /// Most weighted texel ops recorded in one GPU submission, keeping every job far below the kernel ring timeout on integrated GPUs.
 pub(in crate::raster::gpu) const MAX_SUBMIT_TEXEL_OPS: u64 = 200_000_000;
+/// Recorded passes worth handing to an otherwise idle GPU, because `finish` encodes them on the CPU and would delay the whole frame.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const EARLY_SUBMIT_PASSES: u32 = 24;
+/// Browsers encode in their GPU process, so only the caps split a recording there.
+#[cfg(target_arch = "wasm32")]
+pub(super) const EARLY_SUBMIT_PASSES: u32 = MAX_RECORDED_PASSES;
 /// Most weighted texel ops encoded in a single draw before splitting it into disjoint scissored strips.
 pub(in crate::raster::gpu) const MAX_DRAW_TEXEL_OPS: u64 = MAX_SUBMIT_TEXEL_OPS / 2;
 
@@ -269,6 +277,34 @@ pub(in crate::raster::gpu) fn strip_areas(
         })
 }
 
+/// What a recording or some submissions hold, in the units of the caps on one submission.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(super) struct RecordedLoad {
+    /// Passes and copies, or a few more.
+    pub(super) passes: u32,
+    pub(super) draws: u64,
+    /// Weighted texel ops.
+    pub(super) texels: u64,
+}
+
+impl RecordedLoad {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn plus(self, other: Self) -> Self {
+        Self {
+            passes: self.passes.saturating_add(other.passes),
+            draws: self.draws.saturating_add(other.draws),
+            texels: self.texels.saturating_add(other.texels),
+        }
+    }
+
+    /// Whether one submission has reached the most it may hold.
+    pub(super) fn is_full(self) -> bool {
+        self.passes >= MAX_RECORDED_PASSES
+            || self.draws >= MAX_RECORDED_DRAWS
+            || self.texels >= MAX_SUBMIT_TEXEL_OPS
+    }
+}
+
 /// Encoder that keeps one render pass open for successive draws into the current frame.
 ///
 /// Any other use goes through `DerefMut`, which ends that pass, so commands stay in order.
@@ -277,12 +313,8 @@ pub struct FrameEncoder {
     // Declared first, because a pass must end before its encoder is dropped.
     frame_pass: Option<wgpu::RenderPass<'static>>,
     commands: wgpu::CommandEncoder,
-    /// Passes and copies recorded since the last submission, or a few more.
-    recorded: u32,
-    /// Draws charged since the last submission.
-    draws: u64,
-    /// Weighted texel ops charged since the last submission.
-    texels: u64,
+    /// Recorded or charged since the last submission.
+    load: RecordedLoad,
 }
 
 impl FrameEncoder {
@@ -290,9 +322,7 @@ impl FrameEncoder {
         Self {
             frame_pass: None,
             commands,
-            recorded: 0,
-            draws: 0,
-            texels: 0,
+            load: RecordedLoad::default(),
         }
     }
 
@@ -300,31 +330,31 @@ impl FrameEncoder {
         self.frame_pass = None;
     }
 
-    /// Hands out what was recorded and its weighted texel ops, and starts over with `next`.
-    pub(super) fn replaced(&mut self, next: wgpu::CommandEncoder) -> (wgpu::CommandEncoder, u64) {
+    /// Hands out what was recorded and its load, and starts over with `next`.
+    pub(super) fn replaced(
+        &mut self,
+        next: wgpu::CommandEncoder,
+    ) -> (wgpu::CommandEncoder, RecordedLoad) {
         self.end_frame_pass();
-        let texels = self.texels;
-        (self.recorded, self.draws, self.texels) = (0, 0, 0);
-        (std::mem::replace(&mut self.commands, next), texels)
+        let commands = std::mem::replace(&mut self.commands, next);
+        (commands, std::mem::take(&mut self.load))
     }
 
     /// Whether so much is recorded that it had better be submitted.
-    pub(super) fn is_full(&self) -> bool {
-        self.recorded >= MAX_RECORDED_PASSES
-            || self.draws >= MAX_RECORDED_DRAWS
-            || self.texels >= MAX_SUBMIT_TEXEL_OPS
+    pub(super) fn is_worth_submitting(&self) -> bool {
+        self.load.is_full() || self.load.passes >= EARLY_SUBMIT_PASSES
     }
 
     /// Whether adding `incoming_texels` would push a non-empty recording past the per-submission bound.
     pub(super) fn would_overflow(&self, incoming_texels: u64) -> bool {
-        self.is_full()
-            || (self.texels > 0
-                && self.texels.saturating_add(incoming_texels) > MAX_SUBMIT_TEXEL_OPS)
+        self.load.is_full()
+            || (self.load.texels > 0
+                && self.load.texels.saturating_add(incoming_texels) > MAX_SUBMIT_TEXEL_OPS)
     }
 
     fn frame_pass(&mut self, frame: &TargetFrame) -> &mut wgpu::RenderPass<'static> {
         self.frame_pass.get_or_insert_with(|| {
-            self.recorded += 1;
+            self.load.passes += 1;
             let ts = super::pass_timer::next("frame");
             let pass = self
                 .commands
@@ -351,7 +381,7 @@ impl Deref for FrameEncoder {
 impl DerefMut for FrameEncoder {
     fn deref_mut(&mut self) -> &mut Self::Target {
         self.end_frame_pass();
-        self.recorded += 1;
+        self.load.passes += 1;
         &mut self.commands
     }
 }
@@ -439,9 +469,8 @@ pub struct GpuReplaySession<'a> {
     pub(super) stroke_cache: StrokeCache,
     pub(super) gradient_tables: GradientTables,
     pub(super) arenas: UploadArenas,
-    /// Of the last submission that [`Self::submit_full`] made.
     #[cfg(not(target_arch = "wasm32"))]
-    pub(super) in_flight: Option<wgpu::SubmissionIndex>,
+    pub(super) in_flight: InFlight,
 }
 
 impl<'a> GpuReplaySession<'a> {
@@ -479,7 +508,7 @@ impl<'a> GpuReplaySession<'a> {
             gradient_tables: GradientTables::default(),
             arenas: UploadArenas::default(),
             #[cfg(not(target_arch = "wasm32"))]
-            in_flight: None,
+            in_flight: InFlight::default(),
         })
     }
 
@@ -651,8 +680,9 @@ impl<'a> GpuReplaySession<'a> {
         }
         self.work.charge(cost.draws, cost.texels)?;
         self.submit_before(cost.submit_ops)?;
-        self.encoder.draws = self.encoder.draws.saturating_add(cost.draws);
-        self.encoder.texels = self.encoder.texels.saturating_add(cost.submit_ops);
+        let load = &mut self.encoder.load;
+        load.draws = load.draws.saturating_add(cost.draws);
+        load.texels = load.texels.saturating_add(cost.submit_ops);
         Ok(())
     }
 

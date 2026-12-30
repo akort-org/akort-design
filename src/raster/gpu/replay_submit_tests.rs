@@ -2,9 +2,14 @@ use std::io::Cursor;
 
 use tiny_skia::{PathBuilder, Rect};
 
+use super::readback::{ensure_healthy, wait_for_submission};
 use super::replay::tests::{MIB, Rig, fill};
 use super::replay::{GpuReplayTarget, render_display_list_to_rgba_blocking};
-use super::replay_state::MAX_SUBMIT_TEXEL_OPS;
+use super::replay_state::{
+    EARLY_SUBMIT_PASSES, MAX_RECORDED_PASSES, MAX_SUBMIT_TEXEL_OPS, RecordedLoad,
+};
+use super::replay_state_tests::{BLACK, Rig as SessionRig, SIZE};
+use super::replay_upload::InFlight;
 use crate::ir::{
     BlendMode, BlurKernel, BlurLook, ColorRgba, FigmaRounding, ImageFilters, ImageScaleMode,
     Transform2D,
@@ -378,6 +383,56 @@ fn cpu_2x_rgba(dl: &DisplayList, tgt: GpuReplayTarget, assets: &dyn AssetLookup)
     let mut rgba = out.data().to_vec();
     crate::raster::exact::unpremultiply_pixels(&mut rgba, tgt.rounding);
     rgba
+}
+
+#[test]
+fn submissions_in_flight_hold_less_than_one_full_submission() {
+    let passes = |passes| RecordedLoad {
+        passes,
+        ..Default::default()
+    };
+    let texels = |texels| RecordedLoad {
+        texels,
+        ..Default::default()
+    };
+    let half = MAX_RECORDED_PASSES / 2;
+    let mut in_flight = InFlight::default();
+    assert_eq!(in_flight.push(Some(1), passes(half - 1)), None);
+    assert_eq!(in_flight.push(Some(2), passes(half)), None);
+    assert_eq!(in_flight.push(Some(3), passes(1)), Some(1));
+    assert_eq!(in_flight.push(None, passes(MAX_RECORDED_PASSES)), None);
+    assert_eq!(
+        in_flight.push(Some(4), texels(MAX_SUBMIT_TEXEL_OPS)),
+        Some(3)
+    );
+    assert_eq!(in_flight.push(Some(5), texels(1)), Some(4));
+    assert_eq!(in_flight.push(Some(6), texels(1)), None);
+
+    let mut full = InFlight::default();
+    assert_eq!(full.push(Some(1), texels(u64::MAX)), None);
+    assert_eq!(full.push(Some(2), texels(u64::MAX)), Some(1));
+}
+
+#[test]
+fn gpu_long_recordings_are_submitted_early_and_release_their_charges() {
+    let Some(mut rig) = SessionRig::new("gpu_long_recordings_are_submitted_early", MIB) else {
+        return;
+    };
+    let submissions = rig.ctx.submissions().clone();
+    let mut session = rig.session();
+    for frame in 1..=3 * EARLY_SUBMIT_PASSES {
+        session.push_target_frame(SIZE, [0, 0], BLACK).unwrap();
+        drop(session.pop_target_frame().unwrap());
+        session.submit_full().unwrap();
+        let expected = frame / EARLY_SUBMIT_PASSES;
+        assert_eq!(submissions.submitted(), u64::from(expected));
+    }
+    assert_eq!(session.pool.live_count(), 2, "one frame serves them all");
+    session.finish().unwrap();
+    wait_for_submission(&rig.ctx, None).unwrap();
+    rig.pool.trim();
+    assert_eq!(rig.charged(), (0, 0));
+    ensure_healthy(&rig.ctx).unwrap();
 }
 
 #[test]

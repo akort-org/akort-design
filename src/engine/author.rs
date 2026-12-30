@@ -95,6 +95,7 @@ impl DesignEngine {
             &effective_budget,
         )?;
         report.diagnostics = diagnostics;
+        report.diagnostics.extend(budgeted.diagnostics);
         report.diagnostics.extend(peeked.raised_limits.clone());
         let unread = unreadable_texts(&budgeted.plan, &peeked.effective_limits);
         report.diagnostics.extend(unread);

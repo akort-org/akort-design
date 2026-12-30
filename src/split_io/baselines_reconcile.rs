@@ -204,6 +204,7 @@ fn lookup_old_id_by_file_local<'a>(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn reconcile_preserved_baselines(
     preserved: &PreservedFigData,
     doc: &AkDesignDocument,
@@ -211,6 +212,7 @@ pub(super) fn reconcile_preserved_baselines(
     source_baselines: &SourceBaselines<'_>,
     indices: &OldNodeIndices<'_>,
     tracked_source_to_wire_guids: &BTreeSet<WireGuid>,
+    new_to_old_id: Option<&BTreeMap<NodeId, NodeId>>,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<Charged<ReconciledBaselines<'static>>> {
     let mut meter = HeapMeter::new(budget)?;
@@ -219,21 +221,23 @@ pub(super) fn reconcile_preserved_baselines(
     let mut new_source_to_wire: BTreeMap<NodeId, WireGuid> = BTreeMap::new();
     let active_page_ids: BTreeSet<&NodeId> = doc.pages.iter().map(|p| &p.id).collect();
     for page in &doc.pages {
-        let direct_wg = preserved.source_to_wire.get(&page.id).copied().or_else(|| {
-            project_preservation.and_then(|pp| pp.source_to_wire.get(&page.id).copied())
+        let lookup_page_wg =
+            |id: &NodeId| {
+                preserved.source_to_wire.get(id).copied().or_else(|| {
+                    project_preservation.and_then(|pp| pp.source_to_wire.get(id).copied())
+                })
+            };
+        let direct_wg = lookup_page_wg(&page.id).or_else(|| {
+            new_to_old_id
+                .and_then(|map| map.get(&page.id))
+                .and_then(lookup_page_wg)
         });
         if let Some(wg) = direct_wg {
             meter.charge_insert(&new_source_to_wire, page.id.as_str().len())?;
             new_source_to_wire.insert(page.id.clone(), wg);
         } else if let Some(&old_page_id) = indices.old_page_name_to_id.get(page.name.as_str())
             && !active_page_ids.contains(old_page_id)
-            && let Some(wg) = preserved
-                .source_to_wire
-                .get(old_page_id)
-                .copied()
-                .or_else(|| {
-                    project_preservation.and_then(|pp| pp.source_to_wire.get(old_page_id).copied())
-                })
+            && let Some(wg) = lookup_page_wg(old_page_id)
         {
             meter.charge_insert(&new_source_to_wire, page.id.as_str().len())?;
             new_source_to_wire.insert(page.id.clone(), wg);
@@ -288,6 +292,22 @@ pub(super) fn reconcile_preserved_baselines(
             } else {
                 (Some(wg), Some(new_id), None)
             }
+        } else if let Some(old_id) = new_to_old_id.and_then(|map| map.get(new_id))
+            && !is_old_id_claimed_by_other(old_id, new_id)
+        {
+            let wg = indices.old_id_to_wg.get(old_id).copied();
+            let digest = source_baselines.nodes.get(old_id).or_else(|| {
+                wg.and_then(|g| {
+                    lookup_baseline_for_wg(
+                        g,
+                        old_id,
+                        &indices.wg_to_old_ids,
+                        source_baselines.nodes,
+                    )
+                    .map(|(_, d)| d)
+                })
+            });
+            (wg, Some(old_id), digest)
         } else if let Some(old_id) = lookup_old_id_by_file_local(new_id, doc, indices)
             && (old_id == new_id || !doc.nodes.contains_key(old_id))
             && !is_old_id_claimed_by_other(old_id, new_id)

@@ -46,6 +46,17 @@ impl LocalizeReport {
             .collect()
     }
 
+    /// Returns a map from every pre-localization id to its final id for single-file remapping.
+    pub(crate) fn old_to_new_ids(&self) -> BTreeMap<NodeId, NodeId> {
+        self.final_locations
+            .iter()
+            .filter_map(|(old_id, loc)| {
+                loc.as_ref()
+                    .map(|(_, new_id)| (old_id.clone(), new_id.clone()))
+            })
+            .collect()
+    }
+
     /// Formats a pre-localization node id for `akdesign.toml` (`page_root_order` / `child_order`): bare if globally unique, else `path#id`.
     pub(crate) fn format_manifest_id(&self, raw: &str) -> String {
         let key = NodeId::new(raw);
@@ -85,6 +96,120 @@ impl LocalizeReport {
 struct FilePlan {
     remap: BTreeMap<NodeId, NodeId>,
     disambiguated_sources: BTreeMap<NodeId, SourceId>,
+}
+
+/// Returns `true` if `doc` contains any file-scoped node or page id in declarations or references.
+pub(crate) fn doc_has_scoped_ids(doc: &crate::ir::AkDesignDocument) -> bool {
+    if doc.pages.iter().any(|page| {
+        split_scoped_id(page.id.as_str()).is_some()
+            || page
+                .root_children
+                .iter()
+                .any(|id| split_scoped_id(id.as_str()).is_some())
+    }) {
+        return true;
+    }
+    if doc
+        .nodes
+        .keys()
+        .any(|id| split_scoped_id(id.as_str()).is_some())
+    {
+        return true;
+    }
+    if doc
+        .code_connect
+        .iter()
+        .any(|(k, entry)| split_scoped_id(k).is_some() || split_scoped_id(&entry.node_id).is_some())
+    {
+        return true;
+    }
+    for style in doc.styles.values() {
+        if style.paints.iter().any(paint_has_scoped_id) {
+            return true;
+        }
+        if let Some(ts) = &style.text_style
+            && let Some(TextLink {
+                target: LinkTarget::Node(id),
+                ..
+            }) = &ts.link
+            && split_scoped_id(id.as_str()).is_some()
+        {
+            return true;
+        }
+    }
+    for node in doc.nodes.values() {
+        if node
+            .component_id
+            .as_ref()
+            .is_some_and(|id| split_scoped_id(id.as_str()).is_some())
+            || node
+                .parent
+                .as_ref()
+                .is_some_and(|id| split_scoped_id(id.as_str()).is_some())
+            || node
+                .children
+                .iter()
+                .any(|id| split_scoped_id(id.as_str()).is_some())
+            || node
+                .link_nodes()
+                .any(|id| split_scoped_id(id.as_str()).is_some())
+            || node.fills.iter().any(paint_has_scoped_id)
+            || node.strokes.iter().any(|s| paint_has_scoped_id(&s.paint))
+        {
+            return true;
+        }
+        if node.component_props.values().any(|def| {
+            matches!(def.prop_type, ComponentPropType::InstanceSwap)
+                && matches!(&def.default_value, PropertyValue::String(raw) if split_scoped_id(raw).is_some())
+        }) {
+            return true;
+        }
+        for ov in &node.instance_overrides {
+            let path_body = ov
+                .target_path
+                .rsplit_once("/@prop:")
+                .map_or(ov.target_path.as_str(), |(p, _)| p);
+            if path_body
+                .split('/')
+                .any(|seg| split_scoped_id(seg).is_some())
+            {
+                return true;
+            }
+            match &ov.value {
+                OverrideValue::ComponentSwap(comp_id)
+                    if split_scoped_id(comp_id.as_str()).is_some() =>
+                {
+                    return true;
+                }
+                OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints)
+                    if paints.iter().any(paint_has_scoped_id) =>
+                {
+                    return true;
+                }
+                OverrideValue::Layer(layer) => {
+                    if let Some(visual) = &layer.visual
+                        && visual.fields().iter().any(|field| {
+                            matches!(field, VisualField::SlotContent(id) if split_scoped_id(id).is_some())
+                        })
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    false
+}
+
+fn paint_has_scoped_id(paint: &Paint) -> bool {
+    if let PaintKind::Pattern { raw } = &paint.kind
+        && let Some(PropertyValue::Object(fields)) = &raw.metadata
+        && let Some(PropertyValue::String(source)) = fields.get(PATTERN_SOURCE)
+    {
+        return split_scoped_id(source).is_some();
+    }
+    false
 }
 
 /// Localizes every module in `modules` in place using a project-wide map of final `(file, local_id)` locations.
@@ -203,6 +328,11 @@ fn plan_single_file(
     }
 
     let mut used_in_file: BTreeSet<String> = BTreeSet::new();
+    for page in &module.document.pages {
+        if is_synthetic_default_page(module, page) && split_scoped_id(page.id.as_str()).is_none() {
+            used_in_file.insert(page.id.as_str().to_owned());
+        }
+    }
     let mut remap: BTreeMap<NodeId, NodeId> = BTreeMap::new();
     let mut disambiguated_sources: BTreeMap<NodeId, SourceId> = BTreeMap::new();
 

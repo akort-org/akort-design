@@ -7,9 +7,10 @@ use crate::ir::{
     ProjectLimitsConfig, ProjectManifest,
 };
 use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
-use crate::linker::scope::localize_modules;
+use crate::linker::scope::{doc_has_scoped_ids, localize_modules};
 use crate::linker::single_file_sidecar_path;
 use crate::source_path::{SOURCE_EXT, is_source_path};
+use crate::split_io::envelope::serialize_fig_envelope_sidecar_remapped;
 use crate::split_io::{
     TOKENS_MODULE, UniqueSourceIndex, check_source_size_with_limit, disambiguate_filename,
     serialize_fig_envelope_sidecar,
@@ -109,7 +110,32 @@ pub fn plan_single_file_import_with_budget(
     };
     let _summary = validate_document_budgets_with_limits(doc, limits)?;
 
-    let formatted = formatter.format(doc);
+    let localized = if doc_has_scoped_ids(doc) {
+        let mut single = BTreeMap::from([(
+            source.clone(),
+            ParsedModule {
+                kind: ModuleKind::SingleFile,
+                rel_path: source.clone(),
+                document: doc.clone(),
+                ..ParsedModule::default()
+            },
+        )]);
+        let report = localize_modules(&mut single);
+        let localized_doc = single
+            .remove(&source)
+            .map(|module| module.document)
+            .ok_or_else(|| {
+                DesignError::Validation("missing localized single-file module".to_owned())
+            })?;
+        let id_remap = report.old_to_new_ids();
+        let diagnostics = report.to_diagnostics();
+        Some((localized_doc, id_remap, diagnostics))
+    } else {
+        None
+    };
+
+    let effective_doc = localized.as_ref().map_or(doc, |(d, _, _)| d);
+    let formatted = formatter.format(effective_doc);
     check_source_size_with_limit(
         formatted.len(),
         limits.max_source_bytes,
@@ -123,8 +149,12 @@ pub fn plan_single_file_import_with_budget(
     planned.ensure_free_of_twin(&envelope)?;
 
     if let Some(preserved) = doc.preserved.as_deref() {
-        let (sidecar_bytes, sidecar_reservation) =
-            serialize_fig_envelope_sidecar(preserved, doc, budget)?;
+        let (sidecar_bytes, sidecar_reservation) = match &localized {
+            Some((localized_doc, id_remap, _)) => {
+                serialize_fig_envelope_sidecar_remapped(preserved, localized_doc, id_remap, budget)?
+            }
+            None => serialize_fig_envelope_sidecar(preserved, doc, budget)?,
+        };
         planned.push_reserved_write(envelope, sidecar_bytes, sidecar_reservation)?;
     }
 
@@ -133,6 +163,7 @@ pub fn plan_single_file_import_with_budget(
         mut writes, guard, ..
     } = planned;
     writes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
+    let diagnostics = localized.map_or_else(Vec::new, |(_, _, diags)| diags);
 
     Ok(BudgetedEditPlan {
         plan: EditPlan {
@@ -141,7 +172,7 @@ pub fn plan_single_file_import_with_budget(
             deletes: Vec::new(),
         },
         guard,
-        diagnostics: Vec::new(),
+        diagnostics,
     })
 }
 

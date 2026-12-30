@@ -2,6 +2,7 @@ mod check_summary;
 mod import;
 mod inspect;
 mod json_out;
+mod profile;
 mod render_batch;
 mod render_watch;
 
@@ -37,6 +38,7 @@ use json_out::{
     LintFixJsonOutput, TokensFileJsonOutput, TokensInlineJsonOutput, emit_diagnostics_of,
     emit_diagnostics_stderr,
 };
+use profile::{CliProfiler, print_json_with_profile};
 
 const COPY_CHUNK_BYTES: usize = 64 * 1024;
 
@@ -79,6 +81,7 @@ pub(super) fn warn_raised_limits(engine: &DesignEngine) -> DesignResult<()> {
 }
 
 fn run_check(cmd: &ParsedCmd) -> DesignResult<u8> {
+    let profiler = CliProfiler::start(cmd);
     let (engine, rel) = open_file(cmd)?;
     let mode = if cmd.has("--lossless") {
         ValidationMode::LosslessImport
@@ -86,13 +89,17 @@ fn run_check(cmd: &ParsedCmd) -> DesignResult<u8> {
         ValidationMode::StrictAuthoring
     };
     let r = engine.check_strict(&rel, mode)?;
+    let profile = profiler.finish()?;
     if cmd.json {
-        print_json(&CheckJsonOutput {
-            passed: r.passed,
-            file: &rel,
-            validation_issues: &r.validation.issues,
-            lint: &r.lint,
-        })?;
+        print_json_with_profile(
+            &CheckJsonOutput {
+                passed: r.passed,
+                file: &rel,
+                validation_issues: &r.validation.issues,
+                lint: &r.lint,
+            },
+            profile.as_ref(),
+        )?;
     } else {
         println!(
             "OK `{rel}`: 0 errors, {} warnings, {} info",
@@ -107,6 +114,7 @@ fn run_check(cmd: &ParsedCmd) -> DesignResult<u8> {
 }
 
 fn run_build(cmd: &ParsedCmd) -> DesignResult<u8> {
+    let profiler = CliProfiler::start(cmd);
     let (engine, rel) = open_file(cmd)?;
     let (ov, vp, out) = (
         cmd.theme.to_overlay()?,
@@ -127,12 +135,13 @@ fn run_build(cmd: &ParsedCmd) -> DesignResult<u8> {
                 }
             }
         }
+        let profile = profiler.finish()?;
         for cell in &sweep.cells {
             let name = cell_name(&cell.active_modes, cell.viewport.as_ref());
             emit_diagnostics_of(&name, &cell.diagnostics);
         }
         if cmd.json {
-            print_json(&sweep)?;
+            print_json_with_profile(&sweep, profile.as_ref())?;
         } else {
             println!("Built {} cell(s) for `{rel}`", sweep.total_combinations);
         }
@@ -144,16 +153,20 @@ fn run_build(cmd: &ParsedCmd) -> DesignResult<u8> {
         let effective = engine.peek_effective_limits()?;
         export_artifact(&engine, &art, &effective, Path::new(p))?;
     }
+    let profile = profiler.finish()?;
     if cmd.json {
-        print_json(&BuildJsonOutput {
-            file: &rel,
-            path: &art.path,
-            sha256: &art.sha256,
-            bytes_len: art.bytes_len,
-            cache_hit: art.cache_hit,
-            out,
-            diagnostics: &diagnostics,
-        })?;
+        print_json_with_profile(
+            &BuildJsonOutput {
+                file: &rel,
+                path: &art.path,
+                sha256: &art.sha256,
+                bytes_len: art.bytes_len,
+                cache_hit: art.cache_hit,
+                out,
+                diagnostics: &diagnostics,
+            },
+            profile.as_ref(),
+        )?;
     } else {
         println!(
             "Built `{rel}` -> {} ({}B, sha256={}, hit={})",

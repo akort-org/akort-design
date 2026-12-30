@@ -6,9 +6,10 @@ use akort_design::engine::render_pool::{render_workers, run_ordered};
 use akort_design::engine::{DesignEngine, RenderRequest};
 use akort_design::error::{DesignError, DesignResult};
 
-use crate::args::{CliErrorDetail, invalid_param, print_error, print_json};
+use crate::args::{CliErrorDetail, invalid_param, print_error};
 
 use super::json_out::{RenderBatchJsonOutput, RenderBatchNodeOutput, emit_diagnostics_stderr};
+use super::profile::{CliProfiler, print_json_with_profile};
 use super::render_watch::write_png_output;
 
 pub(super) struct BatchArgs<'a> {
@@ -22,7 +23,11 @@ pub(super) struct BatchArgs<'a> {
 }
 
 /// Renders every node from one loaded source; a node that fails leaves the others alone.
-pub(super) fn run_render_batch(engine: &DesignEngine, args: &BatchArgs<'_>) -> DesignResult<u8> {
+pub(super) fn run_render_batch(
+    engine: &DesignEngine,
+    profiler: CliProfiler,
+    args: &BatchArgs<'_>,
+) -> DesignResult<u8> {
     let names = output_names(args.nodes)?;
     let node_ids: Vec<&str> = args.nodes.iter().map(String::as_str).collect();
     let session = engine.open_render_session(args.rel, Some(&node_ids), args.req, args.direct)?;
@@ -44,6 +49,7 @@ pub(super) fn run_render_batch(engine: &DesignEngine, args: &BatchArgs<'_>) -> D
         },
         |_| false,
     );
+    let profile = profiler.finish()?;
 
     let failed = results.iter().filter(|result| result.is_err()).count();
     let mut nodes = Vec::with_capacity(results.len());
@@ -60,13 +66,16 @@ pub(super) fn run_render_batch(engine: &DesignEngine, args: &BatchArgs<'_>) -> D
     }
     let rendered = nodes.len() - failed;
     if args.json {
-        print_json(&RenderBatchJsonOutput {
-            file: args.rel,
-            format: "png",
-            rendered,
-            failed,
-            nodes: &nodes,
-        })?;
+        print_json_with_profile(
+            &RenderBatchJsonOutput {
+                file: args.rel,
+                format: "png",
+                rendered,
+                failed,
+                nodes: &nodes,
+            },
+            profile.as_ref(),
+        )?;
     } else {
         println!(
             "Rendered {rendered}/{} node(s) (png) of `{}`",

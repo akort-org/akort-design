@@ -22,10 +22,12 @@ use super::json_out::{
     RenderPngOutput, RenderSvgFileOutput, RenderSvgInlineOutput, WatchOnceJsonOutput,
     WatchRecompiledJsonOutput, emit_diagnostics_stderr,
 };
+use super::profile::{CliProfiler, print_json_with_profile, print_render_one_json};
 use super::render_batch::{BatchArgs, run_render_batch};
 use super::{cell_slug, matrix_opts, open_file};
 
 pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
+    let profiler = CliProfiler::start(cmd);
     let (engine, rel) = open_file(cmd)?;
     let (ov, vp, out) = (
         cmd.theme.to_overlay()?,
@@ -106,6 +108,7 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
         };
         return run_render_batch(
             &engine,
+            profiler,
             &BatchArgs {
                 rel: &rel,
                 nodes: &nodes,
@@ -158,13 +161,17 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
                 result,
             });
         }
+        let profile = profiler.finish()?;
         if cmd.json {
-            print_json(&RenderMatrixJsonOutput {
-                file: &rel,
-                format: fmt,
-                total_combinations: sweep.total_combinations,
-                cells: &cells,
-            })?;
+            print_json_with_profile(
+                &RenderMatrixJsonOutput {
+                    file: &rel,
+                    format: fmt,
+                    total_combinations: sweep.total_combinations,
+                    cells: &cells,
+                },
+                profile.as_ref(),
+            )?;
         } else {
             for cell in &mut cells {
                 cell.result.report_diagnostics();
@@ -197,8 +204,9 @@ pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
             is_fig,
         },
     )?;
+    let profile = profiler.finish()?;
     if cmd.json {
-        print_json(&meta)?;
+        print_render_one_json(&meta, profile.as_ref())?;
     } else if fmt == "svg" && out_p.is_none() {
         meta.report_diagnostics();
         if let Some(s) = meta.inline_svg() {

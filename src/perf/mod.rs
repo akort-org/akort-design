@@ -1,13 +1,20 @@
 //! Ambient thread-local in-engine profiler with zero overhead when inactive.
 
 mod collector;
+mod trace;
 mod types;
+mod waterfall;
 
 pub use collector::{MAX_EVENTS, NOTE_EVENTS_CAPPED, NOTE_WASM_UNAVAILABLE};
+pub use trace::{
+    CPU_PID, ChromeTrace, ChromeTraceEvent, CompleteEvent, GPU_CLOCK_NOTE, GPU_PID, GpuPassArgs,
+    MetadataEvent, MetadataNameArgs, build_chrome_trace, format_chrome_trace,
+};
 pub use types::{
     CacheOutcome, Counter, GpuPass, OpStat, PaintOp, ProfileCounters, ProfileEvent,
     ProfileEventKind, ProfileNote, ProfileReport, Stage, StageCategory, StageStat, ThreadInfo,
 };
+pub use waterfall::{format_notes, format_waterfall};
 
 #[cfg(target_arch = "wasm32")]
 use std::cell::Cell;
@@ -617,5 +624,7 @@ pub(crate) fn record_gpu_passes(passes: Vec<GpuPass>) {
     }
 }
 
+#[cfg(test)]
+mod render_tests;
 #[cfg(test)]
 mod tests;

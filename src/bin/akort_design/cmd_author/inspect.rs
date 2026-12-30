@@ -12,11 +12,12 @@ use akort_design::ir::{
 };
 use akort_design::raster::display_list::ClipKind;
 
-use crate::args::{ParsedCmd, invalid_param, print_json};
+use crate::args::{ParsedCmd, invalid_param};
 use crate::io_util::write_file_atomic;
 
-use super::json_out::{InspectFilesJson, InspectJsonOutput, emit_diagnostics_stderr};
+use super::json_out::{InspectFilesJson, emit_diagnostics_stderr};
 use super::open_file;
+use super::profile::{CliProfiler, print_inspect_json};
 
 const MAX_TEXT_PREVIEW_CHARS: usize = 80;
 
@@ -40,6 +41,7 @@ pub(super) fn run_inspect(cmd: &ParsedCmd) -> DesignResult<u8> {
     let node = cmd.opt("--node");
     let out_dir = cmd.opt("--out");
 
+    let profiler = CliProfiler::start(cmd);
     let (engine, rel) = open_file(cmd)?;
     let req = InspectRequest {
         x,
@@ -63,12 +65,10 @@ pub(super) fn run_inspect(cmd: &ParsedCmd) -> DesignResult<u8> {
     let files = out_dir
         .map(|dir| write_inspect_files(Path::new(dir), &report))
         .transpose()?;
+    let profile = profiler.finish()?;
 
     if cmd.json {
-        print_json(&InspectJsonOutput {
-            report: &report,
-            files,
-        })?;
+        print_inspect_json(&report, files, profile.as_ref())?;
     } else {
         emit_diagnostics_stderr(&report.diagnostics);
         print!("{}", format_human_report(&report, files.as_ref()));

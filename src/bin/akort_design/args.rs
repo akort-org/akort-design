@@ -253,8 +253,8 @@ const SPECS: &[SpecRow] = &[
         1,
         1,
         "<file>",
-        "--font-dir",
-        "--lossless",
+        "--font-dir --trace-out",
+        "--lossless --profile",
     ),
     (
         "build",
@@ -263,8 +263,8 @@ const SPECS: &[SpecRow] = &[
         1,
         1,
         "<file>",
-        "-o=--out --out --font-dir",
-        "",
+        "-o=--out --out --font-dir --trace-out",
+        "--profile",
     ),
     (
         "import",
@@ -315,8 +315,8 @@ const SPECS: &[SpecRow] = &[
         1,
         1,
         "<file>",
-        "--node -f=--format --format -s=--scale --scale --max-edge --backend --rounding --blur-kernel --dither --font-dir --emoji -o=--out --out",
-        "--direct --no-cache",
+        "--node -f=--format --format -s=--scale --scale --max-edge --backend --rounding --blur-kernel --dither --font-dir --emoji -o=--out --out --trace-out",
+        "--direct --no-cache --profile",
     ),
     (
         "inspect-at",
@@ -325,8 +325,8 @@ const SPECS: &[SpecRow] = &[
         1,
         1,
         "<file>",
-        "--x --y --node --depth --pad -s=--scale --scale --max-edge --backend --rounding --blur-kernel --dither --font-dir --emoji -o=--out --out",
-        "--no-cache",
+        "--x --y --node --depth --pad -s=--scale --scale --max-edge --backend --rounding --blur-kernel --dither --font-dir --emoji -o=--out --out --trace-out",
+        "--no-cache --profile",
     ),
     (
         "diff",
@@ -702,12 +702,18 @@ pub fn print_error(err: &DesignError, json_mode: bool, is_mcp: bool) {
 
 pub fn usage_text(topic: Option<&str>) -> &'static str {
     match topic {
+        Some("check") => {
+            "Usage: akort-design check <file> [--font-dir DIR]... [--lossless] [--profile] [--trace-out PATH]\n\
+Repeat --font-dir to load extra font directories ahead of OPENPENCIL_FONT_DIRS.\n\
+--profile prints a timing waterfall to stderr (and adds `profile` under --json); --trace-out writes a Chrome trace JSON.\n"
+        }
         Some("build") => {
-            "Usage: akort-design build <file> [--font-dir DIR]... [-o|--out PATH]\n\
-Repeat --font-dir to load extra font directories ahead of OPENPENCIL_FONT_DIRS.\n"
+            "Usage: akort-design build <file> [--font-dir DIR]... [--profile] [--trace-out PATH] [-o|--out PATH]\n\
+Repeat --font-dir to load extra font directories ahead of OPENPENCIL_FONT_DIRS.\n\
+--profile prints a timing waterfall to stderr (and adds `profile` under --json); --trace-out writes a Chrome trace JSON.\n"
         }
         Some("render") => {
-            "Usage: akort-design render <file> [--node ID] [-f|--format png|svg] [-s|--scale N] [--max-edge PX] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>] [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--font-dir DIR]... [--emoji <auto|apple|noto|PATH>] [--direct] [--no-cache] [-o|--out PATH]\n\
+            "Usage: akort-design render <file> [--node ID] [-f|--format png|svg] [-s|--scale N] [--max-edge PX] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>] [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--font-dir DIR]... [--emoji <auto|apple|noto|PATH>] [--direct] [--no-cache] [--profile] [--trace-out PATH] [-o|--out PATH]\n\
        akort-design render <file> --node ID --node ID... [-o|--out DIR] [options]\n\
 --no-cache disables only the display-list cache; --direct also bypasses the compiled .fig cache.\n\
 Repeat --node to render many nodes as PNG while loading the file and the GPU once. Several --node\n\
@@ -717,10 +723,11 @@ A node that fails does not stop the others; the exit code is 1 when any node fai
 With --json, `nodes` lists one `result` or `error` per node, in the order given.\n\
 Repeat --font-dir to search extra font directories ahead of OPENPENCIL_FONT_DIRS (PNG and SVG).\n\
 --emoji picks the color emoji font for PNG: auto (Apple, Noto, others), apple, noto, or a font file path.\n\
-Apple Color Emoji is proprietary and may not be redistributed; install or point to your own copy.\n"
+Apple Color Emoji is proprietary and may not be redistributed; install or point to your own copy.\n\
+--profile prints a timing waterfall to stderr (and adds `profile` under --json); --trace-out writes a Chrome trace JSON.\n"
         }
         Some("inspect-at") => {
-            "Usage: akort-design inspect-at <file> --x <f32> --y <f32> [--node ID] [--depth N|all] [--pad PX] [-s|--scale S] [--max-edge PX] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>] [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--font-dir DIR]... [--emoji <auto|apple|noto|PATH>] [--mode M] [--theme FILE] [--set K=V] [--viewport WxH] [--no-cache] [-o|--out DIR] [--json]\n\
+            "Usage: akort-design inspect-at <file> --x <f32> --y <f32> [--node ID] [--depth N|all] [--pad PX] [-s|--scale S] [--max-edge PX] [--backend <auto|cpu|gpu>] [--rounding <export|plugin>] [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--font-dir DIR]... [--emoji <auto|apple|noto|PATH>] [--mode M] [--theme FILE] [--set K=V] [--viewport WxH] [--no-cache] [--profile] [--trace-out PATH] [-o|--out DIR] [--json]\n\
 Inspect what lies at (x, y), in units of the target from the upper-left corner of its picture.\n\
 --x and --y are required. A hit is a node whose own draw command (or a text or icon box) covers\n\
 at least one of the pixel's 16 fixed samples (2x2 texels x 4 pass samples) that every enclosing\n\
@@ -731,7 +738,8 @@ and inlined children hit via their sharp outline. Hits are listed front to back.
 --font-dir and --emoji pick fonts as they do for render.\n\
 --out DIR creates DIR and writes context.png and element_<idx>.png (indexed from 0 in hit order)\n\
 atomically. Without --out, nothing is written except the cache.\n\
-With --json, prints the full report without picture bytes, plus `files: { context, elements }` when --out is given.\n"
+With --json, prints the full report without picture bytes, plus `files: { context, elements }` when --out is given.\n\
+--profile prints a timing waterfall to stderr (and adds `profile` under --json); --trace-out writes a Chrome trace JSON.\n"
         }
         Some("diff") => {
             "Usage: akort-design diff <base> <head> [--node ID] [--visual] [--backend <auto|cpu|gpu>] [--blur-kernel <tent|gaussian>] [--dither <on|off>] [--font-dir DIR]... [--emoji <auto|apple|noto|PATH>] [--threshold N] [--ignore-aa BOOL|--no-ignore-aa] [-f|--format json|markdown|ansi]\n"

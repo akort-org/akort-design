@@ -79,6 +79,16 @@ impl NoiseTile {
         self.offsets[texel_index(x, y)]
     }
 
+    /// [`Self::at`] for the texels of a row from `x` on.
+    pub fn read_row(&self, x: u32, y: u32, out: &mut [f32]) {
+        let row = &self.offsets[texel_index(0, y)..][..NOISE_TILE_SIZE];
+        let first = x as usize % NOISE_TILE_SIZE;
+        let texels = row[first..].iter().chain(row.iter().cycle());
+        for (out, offset) in out.iter_mut().zip(texels) {
+            *out = *offset;
+        }
+    }
+
     /// `n` in 1/[`NOISE_ONE`] in row order, for an `r32uint` upload.
     pub fn units(&self) -> &[u32] {
         &self.units

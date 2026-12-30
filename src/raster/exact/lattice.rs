@@ -14,6 +14,11 @@ mod canvas;
 mod cells;
 mod fading;
 mod picture;
+#[cfg(test)]
+mod reference;
+mod row_tent;
+#[cfg(test)]
+mod row_tent_tests;
 mod silhouette;
 mod turned;
 

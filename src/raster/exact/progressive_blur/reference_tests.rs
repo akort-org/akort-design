@@ -10,7 +10,7 @@ use crate::raster::exact::sampled;
 type Texel = [u8; 4];
 
 /// xorshift64*, so that a failing case comes back.
-struct Random(u64);
+pub(in crate::raster::exact) struct Random(pub u64);
 
 impl Random {
     fn next(&mut self) -> u64 {
@@ -20,20 +20,20 @@ impl Random {
         self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    fn below(&mut self, end: u64) -> u64 {
+    pub(in crate::raster::exact) fn below(&mut self, end: u64) -> u64 {
         (self.next() >> 16) % end
     }
 
-    fn unit(&mut self) -> f64 {
+    pub(in crate::raster::exact) fn unit(&mut self) -> f64 {
         self.below(1 << 24) as f64 / f64::from(1 << 24)
     }
 
-    fn pick<T: Copy>(&mut self, all: &[T]) -> T {
+    pub(in crate::raster::exact) fn pick<T: Copy>(&mut self, all: &[T]) -> T {
         all[self.below(all.len() as u64) as usize]
     }
 
     /// Premultiplied noise with flat and empty blocks, as designs have them.
-    fn picture(&mut self, [width, height]: [usize; 2]) -> Vec<Texel> {
+    pub(in crate::raster::exact) fn picture(&mut self, [width, height]: [usize; 2]) -> Vec<Texel> {
         let blocks: Vec<Texel> = (0..16)
             .map(|_| {
                 let alpha = self.pick(&[0, 0, 255, 255, self.0 as u8]);

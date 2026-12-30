@@ -7,21 +7,21 @@ use super::super::store::{STORE_LEVELS, store_level};
 use super::{LEVEL_SLACK, MAX_TAPS, gaussian_weight};
 use crate::ir::BlurKernel;
 
-pub(super) type Texel = [u8; 4];
-pub(super) type Light = [f32; 4];
+pub(in crate::raster::exact) type Texel = [u8; 4];
+pub(in crate::raster::exact) type Light = [f32; 4];
 
 /// The dropped bits of an f32 that keeps the 11 significant bits of a half float.
 const HALF_DROPPED: u32 = (1 << 13) - 1;
 
 // Loops over rows are not inlined: only as arguments are their slices known not to overlap, which lets them run on four lanes.
 
-/// `sampled(parts, mode)`, for all of a row.
-trait Reader {
+/// `unit_color(read, mode)`, for all of a row.
+pub(in crate::raster::exact) trait Reader {
     fn unit(read: u32) -> f32;
 }
 
-struct Export;
-struct Plugin;
+pub(in crate::raster::exact) struct Export;
+pub(in crate::raster::exact) struct Plugin;
 
 impl Reader for Export {
     #[inline(always)]
@@ -43,7 +43,12 @@ impl Reader for Plugin {
 
 /// Two rows of bytes, the second one weighed by `share` out of 256.
 #[inline(never)]
-pub(super) fn mix_rows(out: &mut [[u16; 4]], near: &[Texel], next: &[Texel], share: u32) {
+pub(in crate::raster::exact) fn mix_rows(
+    out: &mut [[u16; 4]],
+    near: &[Texel],
+    next: &[Texel],
+    share: u32,
+) {
     let out = out.as_flattened_mut();
     let near = near.as_flattened();
     if share == 0 {
@@ -161,7 +166,7 @@ pub(super) fn add_one(sums: &mut [Light], read: &[Light], weights: &[f32]) {
 
 /// `store` of the quotients of sums and weights; both are 0 or far above the smallest normal f32, so `/` is `div_exact`.
 #[inline(never)]
-pub(super) fn divide_row(out: &mut [Texel], sums: &[Light], weights: &[f32]) {
+pub(in crate::raster::exact) fn divide_row(out: &mut [Texel], sums: &[Light], weights: &[f32]) {
     for ((out, sum), weight) in out.iter_mut().zip(sums).zip(weights) {
         let mut levels = [0_i32; 4];
         for channel in 0..4 {
@@ -173,7 +178,7 @@ pub(super) fn divide_row(out: &mut [Texel], sums: &[Light], weights: &[f32]) {
 }
 
 /// What the texels of a canvas row read between two cells each of a mixed row.
-pub(super) fn read_pairs<'s>(
+pub(in crate::raster::exact) fn read_pairs<'s>(
     out: &mut [Light],
     mixed: &[[u16; 4]],
     steps: impl Iterator<Item = &'s CanvasStep>,

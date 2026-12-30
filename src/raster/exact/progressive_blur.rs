@@ -11,10 +11,10 @@ mod passes;
 mod plan;
 #[cfg(test)]
 mod reference;
-mod rows;
+pub(super) mod rows;
 
 pub use evaluate::{SeenCells, SharpPicture, TexelBuffers};
-pub use passes::{blur_stage_into, for_row_chunks};
+pub use passes::blur_stage_into;
 pub use plan::{BlurPlan, BoxLimits, MAX_BLUR_WORKERS};
 
 /// Exact heap byte size of two `PictureAxis` step and part vectors.
@@ -893,4 +893,4 @@ mod tests;
 
 #[cfg(test)]
 #[path = "progressive_blur/reference_tests.rs"]
-mod reference_tests;
+pub(super) mod reference_tests;

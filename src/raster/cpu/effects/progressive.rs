@@ -7,6 +7,7 @@ use tiny_skia::Pixmap;
 use super::backdrop::{BackdropSelection, Layers, Redrawn, Scratch, rows};
 use super::picture::{Extent, Kept, reads_around};
 use super::{CpuTinySkiaBackend, PixelRegion, ResolvedBgBlur};
+use crate::engine::render_pool::for_row_chunks;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::FigmaRounding;
 use crate::limits::{MAX_RENDER_EDGE, MemoryReservation};
@@ -21,8 +22,7 @@ use crate::raster::effects::{
 use crate::raster::exact::lattice::{PictureAxis, PictureCells, Wanted};
 use crate::raster::exact::progressive_blur::{
     BlurPlan, BoxLimits, MAX_PROVEN_RADIUS_TEXELS, ProgressiveAxis, ProgressiveSharpGrid,
-    ProgressiveTable, SeenCells, SharpPicture, blur_stage_into, div_exact, for_row_chunks,
-    sharp_read_range,
+    ProgressiveTable, SeenCells, SharpPicture, blur_stage_into, div_exact, sharp_read_range,
 };
 use crate::raster::exact::{PASS_COUNT, store};
 use crate::raster::push_diagnostic_dedup_into;

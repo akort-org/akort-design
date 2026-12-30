@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use tiny_skia::{Pixmap, PremultipliedColorU8};
 
-use super::picture::{Extent, Kept};
+use super::picture::{Extent, Kept, steps_of};
 use super::{PixelRegion, ResolvedBgBlur};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{ColorRgba, Transform2D};
@@ -14,11 +14,9 @@ use crate::raster::cpu::{CpuTinySkiaBackend, ReplayView};
 use crate::raster::display_list::{Backdrop, Cut, DisplayList, PathData, Reach};
 use crate::raster::effects::CanvasPage;
 use crate::raster::exact::lattice::{
-    BlurredCanvas, CanvasAxis, CanvasStep, Lattice, PictureAxis, PictureCells, TilePartSpan,
-    TurnedAxes, Wanted,
+    BlurredCanvas, CanvasAxis, Lattice, PictureAxis, PictureCells, TilePartSpan, TurnedAxes, Wanted,
 };
-use crate::raster::exact::noise::NoiseTile;
-use crate::raster::exact::{PASS_COUNT, dithered, over, store};
+use crate::raster::exact::{PASS_COUNT, over};
 use crate::raster::layer_bounds::Toucher;
 use crate::raster::paint;
 
@@ -373,7 +371,8 @@ impl CpuTinySkiaBackend<'_> {
                 .and_then(|b| b.checked_add(spans))
                 .ok_or_else(|| self.budget_overflow_err())?
         } else {
-            let extra_tables = if has_beyond { 2 } else { 1 };
+            let beyond_bytes = if has_beyond { cell_bytes } else { 0 };
+            let size = axes.each_ref().map(|axis| axis.cells as usize);
             let places_bytes = if need_places {
                 (axes[0].cells as usize)
                     .checked_add(axes[1].cells as usize)
@@ -382,8 +381,8 @@ impl CpuTinySkiaBackend<'_> {
             } else {
                 0
             };
-            cell_bytes
-                .checked_mul(extra_tables)
+            beyond_bytes
+                .checked_add(PictureCells::blur_bytes(size, !need_places))
                 .and_then(|b| b.checked_add(places_bytes))
                 .ok_or_else(|| self.budget_overflow_err())?
         };
@@ -410,7 +409,7 @@ impl CpuTinySkiaBackend<'_> {
                 continue;
             }
             let Some(places) = places.as_ref() else {
-                blurred.push(cells.blurred(ground, true, self.rounding));
+                blurred.push(cells.blurred(ground, steps_of(&axes), true, self.rounding));
                 continue;
             };
             let beyond = if has_beyond {
@@ -423,7 +422,14 @@ impl CpuTinySkiaBackend<'_> {
             } else {
                 None
             };
-            blurred.push(cells.boxed(ground, beyond.as_ref(), places, pass, self.rounding));
+            blurred.push(cells.boxed(
+                ground,
+                beyond.as_ref(),
+                places,
+                steps_of(&axes),
+                pass,
+                self.rounding,
+            ));
         }
         let has_holes = match redrawn.turned_axes {
             Some(turned) => turned.box_uv.is_none(),
@@ -552,45 +558,28 @@ impl CpuTinySkiaBackend<'_> {
 
     /// Stores what the texels `seen` of the canvas interpolate between the cells.
     fn show_cells(
-        &self,
+        &mut self,
         cells: &BlurredCells,
         pixels: &mut Pixmap,
         [columns, lines]: &[Range<i32>; 2],
     ) -> DesignResult<()> {
-        let noise = NoiseTile::of(self.look.dither)
-            .map_err(|error| DesignError::Render(error.to_string()))?;
-        let (passes, rounding) = (self.passes, self.rounding);
-        let width = pixels.width() as usize;
+        let corner = [columns.start, lines.start];
         let out = pixels.data_mut().as_chunks_mut::<4>().0;
-        for ((row, y), out) in (0..).zip(lines.clone()).zip(out.chunks_exact_mut(width)) {
-            let line = match cells {
-                BlurredCells::Redrawn(..) => None,
-                BlurredCells::Canvas(axes, blurred) => Some(blurred.row(&axes[1].steps[row])),
-            };
-            for ((column, x), pixel) in (0..).zip(columns.clone()).zip(out) {
-                let offset = noise.at(x.cast_unsigned(), y.cast_unsigned());
-                *pixel = passes.mean(|pass| {
-                    let color = match (cells, &line) {
-                        (BlurredCells::Redrawn(axes, cells, has_holes), _) => {
-                            let steps: [&CanvasStep; 2] =
-                                [&axes[0].steps[column], &axes[1].steps[row]];
-                            let cells = &cells[pass - passes.range().start];
-                            let color = cells.evaluate(steps, pass, rounding);
-                            if *has_holes { weighed(color) } else { color }
-                        }
-                        (BlurredCells::Canvas(axes, _), Some(line)) => {
-                            line.evaluate(&axes[0].steps[column], pass, rounding)
-                        }
-                        (BlurredCells::Canvas(..), None) => [0.0; 4],
-                    };
-                    if color[3] <= 0.0 {
-                        return [0; 4];
-                    }
-                    dithered(color, offset).map(store)
-                });
+        match cells {
+            BlurredCells::Redrawn(axes, tables, has_holes) => {
+                let tables: Vec<_> = tables.iter().collect();
+                let holes = has_holes.then_some(weighed as fn(_) -> _);
+                self.show_tables(&tables, steps_of(axes), corner, holes, out)
+            }
+            BlurredCells::Canvas(axes, blurred) => {
+                let tables: Vec<_> = self.passes.range().map(|at| blurred.table(at)).collect();
+                let steps = axes.each_ref().map(|axis| axis.steps.as_slice());
+                let holes = blurred
+                    .is_opaque()
+                    .then_some(divided_by_alpha as fn(_) -> _);
+                self.show_tables(&tables, steps, corner, holes, out)
             }
         }
-        Ok(())
     }
 
     /// A surface at `view` that shows the page behind the export and nothing else.
@@ -616,6 +605,15 @@ pub(super) fn weighed(color: [f32; 4]) -> [f32; 4] {
         return color;
     }
     color.map(|channel| channel.min(alpha) / alpha)
+}
+
+/// The same for a canvas that was read as it is.
+fn divided_by_alpha(color: [f32; 4]) -> [f32; 4] {
+    let alpha = color[3];
+    if alpha <= 0.0 || alpha >= 1.0 {
+        return color;
+    }
+    color.map(|channel| channel / alpha)
 }
 
 /// Whole-canvas texel box held by every open surface in `seen_surfaces` (with `scratch` applied); mirrors GPU `canvas_area`.

@@ -5,13 +5,23 @@ use std::ops::Range;
 use tiny_skia::{Pixmap, Transform};
 
 use super::{CanvasFrame, CpuTinySkiaBackend};
+use crate::engine::render_pool::for_row_chunks;
 use crate::error::{DesignError, DesignResult};
 use crate::raster::coverage::Passes;
 use crate::raster::cpu::ReplayView;
 use crate::raster::display_list::{DisplayList, PaintCmd};
-use crate::raster::exact::lattice::{Lattice, PictureAxis, PictureCells, Wanted};
+use crate::raster::exact::lattice::{CanvasStep, Lattice, PictureAxis, PictureCells, Wanted};
 use crate::raster::exact::noise::NoiseTile;
-use crate::raster::exact::{dithered, store};
+use crate::raster::exact::progressive_blur::MAX_BLUR_WORKERS;
+use crate::raster::exact::{PASS_COUNT, store_dithered};
+
+/// Texels of all passes that are worth a thread of their own.
+const TEXELS_PER_WORKER: usize = 1 << 15;
+
+/// Where the texels of a canvas read the cells of two axes.
+pub(super) fn steps_of(axes: &[PictureAxis; 2]) -> [&[CanvasStep]; 2] {
+    axes.each_ref().map(|axis| axis.steps.as_slice())
+}
 
 /// The part of a picture that a surface holds: what its cells read, or all of it if something that is drawn reads other texels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,31 +93,77 @@ impl CpuTinySkiaBackend<'_> {
                     backend.replay_part(dl, range.clone(), picture, view, true, memo)
                 },
             )?;
-            blurred.push(cells.blurred(lattice, false, self.rounding));
+            blurred.push(cells.blurred(lattice, steps_of(&axes), false, self.rounding));
         }
 
+        self.show_tables(
+            &blurred.iter().collect::<Vec<_>>(),
+            steps_of(&axes),
+            [corner[0], corner[1].saturating_add_unsigned(top)],
+            None,
+            &mut layer.data_mut().as_chunks_mut::<4>().0[(top * width) as usize..],
+        )
+    }
+
+    /// Stores what the canvas texels of `steps`, the first of them at `corner`, interpolate between the cells of each pass; `holes` is for colours whose alpha says what they weigh.
+    pub(super) fn show_tables(
+        &mut self,
+        tables: &[&PictureCells],
+        [columns, rows]: [&[CanvasStep]; 2],
+        corner: [i32; 2],
+        holes: Option<fn([f32; 4]) -> [f32; 4]>,
+        pixels: &mut [[u8; 4]],
+    ) -> DesignResult<()> {
         let noise = NoiseTile::of(self.look.dither)
             .map_err(|error| DesignError::Render(error.to_string()))?;
         let (passes, rounding) = (self.passes, self.rounding);
-        let pixels = layer.data_mut().as_chunks_mut::<4>().0;
-        for (row, y) in (top..bottom).zip(&axes[1].steps) {
-            let line = &mut pixels[(row * width) as usize..][..width as usize];
-            for ((column, pixel), x) in (0..).zip(line).zip(&axes[0].steps) {
+        let width = columns.len();
+        let count = width * rows.len();
+        let workers = (count * tables.len() / TEXELS_PER_WORKER).clamp(1, MAX_BLUR_WORKERS);
+        let cells = tables.first().map_or(0, |cells| cells.width());
+        let texel = size_of::<([f32; 4], f32, [u8; 4], [u16; 4])>();
+        let row_bytes = cells * size_of::<[u16; 4]>() + width * texel;
+        let _rows_res = self.try_reserve_evicting(workers * row_bytes)?;
+        for_row_chunks(&mut pixels[..count], width, workers, |first, pixels| {
+            let mut mixed = vec![[0; 4]; cells];
+            let mut light = vec![[0.0; 4]; width];
+            let mut offsets = vec![0.0; width];
+            let mut stored = vec![[0; 4]; width];
+            let mut sums = vec![[PASS_COUNT as u16 / 2; 4]; width];
+            for (row, out) in (first..).zip(pixels.chunks_exact_mut(width)) {
                 // The tile wraps at a power of two, so the casts keep the phase of negative texels.
-                let offset = noise.at(
-                    corner[0].wrapping_add_unsigned(column).cast_unsigned(),
-                    corner[1].wrapping_add_unsigned(row).cast_unsigned(),
-                );
-                *pixel = passes.mean(|pass| {
-                    let cells = &blurred[pass - passes.range().start];
-                    let color = cells.evaluate([x, y], pass, rounding);
-                    if color[3] <= 0.0 {
-                        return [0; 4];
+                let y = corner[1].wrapping_add(row as i32).cast_unsigned();
+                noise.read_row(corner[0].cast_unsigned(), y, &mut offsets);
+                for (pass, cells) in passes.range().zip(tables) {
+                    let at = (columns, &rows[row]);
+                    let seen = cells.read_row(&mut light, &mut mixed, at, pass, rounding);
+                    let light = &mut light[seen.clone()];
+                    if let Some(weighed) = holes {
+                        for color in &mut *light {
+                            *color = weighed(*color);
+                        }
                     }
-                    dithered(color, offset).map(store)
-                });
+                    let offsets = &offsets[seen.clone()];
+                    if tables.len() == 1 {
+                        out.fill([0; 4]);
+                        store_dithered(&mut out[seen], light, offsets);
+                        continue;
+                    }
+                    let stored = &mut stored[seen.clone()];
+                    store_dithered(stored, light, offsets);
+                    let sums = sums[seen].as_flattened_mut();
+                    for (sum, byte) in sums.iter_mut().zip(stored.as_flattened()) {
+                        *sum += u16::from(*byte);
+                    }
+                }
+                if tables.len() > 1 {
+                    for (out, sum) in out.iter_mut().zip(&mut sums) {
+                        *out = sum.map(|sum| (sum / PASS_COUNT as u16) as u8);
+                        *sum = [PASS_COUNT as u16 / 2; 4];
+                    }
+                }
             }
-        }
+        });
         Ok(())
     }
 

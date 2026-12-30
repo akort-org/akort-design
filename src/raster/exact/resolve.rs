@@ -199,9 +199,29 @@ pub fn unpremultiply(pixel: [u8; 4], mode: FigmaRounding) -> [u8; 4] {
 /// S5 on tight RGBA rows.
 pub fn unpremultiply_pixels(rgba: &mut [u8], mode: FigmaRounding) {
     let table = unpremultiply_table(mode);
-    for pixel in rgba.as_chunks_mut::<4>().0 {
-        *pixel = straight_pixel(*pixel, table);
+    let convert = |pixels: &mut [u8]| {
+        for pixel in pixels.as_chunks_mut::<4>().0 {
+            *pixel = straight_pixel(*pixel, table);
+        }
+    };
+    let (blocks, rest) = rgba.as_chunks_mut::<BLOCK_BYTES>();
+    for block in blocks {
+        if !is_straight(block) {
+            convert(block);
+        }
     }
+    convert(rest);
+}
+
+/// Eight pixels, which the test of [`is_straight`] takes in one vector.
+const BLOCK_BYTES: usize = 32;
+
+/// Whether S5 keeps every pixel, because each is opaque or blank.
+fn is_straight(block: &[u8; BLOCK_BYTES]) -> bool {
+    block.as_chunks::<4>().0.iter().fold(true, |kept, pixel| {
+        let pixel = u32::from_le_bytes(*pixel);
+        kept & ((pixel >= 0xff00_0000) | (pixel == 0))
+    })
 }
 
 fn straight_pixel([red, green, blue, alpha]: [u8; 4], table: &[u8]) -> [u8; 4] {

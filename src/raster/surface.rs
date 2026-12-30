@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::io::Write as _;
 
 use tiny_skia::{Mask, Pixmap, PremultipliedColorU8};
@@ -84,99 +85,114 @@ pub(crate) fn alloc_budgeted_mask(
     Ok((mask, reservation))
 }
 
+/// Why a [`BudgetedVecWriter`] stopped keeping bytes.
+#[derive(Debug)]
+enum Refusal {
+    Budget(DesignError),
+    TooLong,
+}
+
+/// Takes every write, because fdeflate panics when its writer fails; a refusal is kept and raises `stopped`.
 struct BudgetedVecWriter<'a> {
     budget: &'a RequestMemoryBudget,
     buf: Vec<u8>,
     res: MemoryReservation,
-    error: Option<DesignError>,
+    max_len: usize,
+    refusal: Option<Refusal>,
+    stopped: &'a Cell<bool>,
 }
 
 impl<'a> BudgetedVecWriter<'a> {
-    fn new(budget: &'a RequestMemoryBudget) -> DesignResult<Self> {
-        let res = budget.try_reserve(0)?;
+    fn new(
+        budget: &'a RequestMemoryBudget,
+        max_len: usize,
+        stopped: &'a Cell<bool>,
+    ) -> DesignResult<Self> {
         Ok(Self {
             budget,
             buf: Vec::new(),
-            res,
-            error: None,
+            res: budget.try_reserve(0)?,
+            max_len,
+            refusal: None,
+            stopped,
         })
     }
 
-    fn take_error(&mut self) -> Option<DesignError> {
-        self.error.take()
+    fn append(&mut self, data: &[u8]) -> Result<(), Refusal> {
+        let needed = self.buf.len().checked_add(data.len());
+        let Some(needed) = needed.filter(|needed| *needed <= self.max_len) else {
+            return Err(Refusal::TooLong);
+        };
+        let old_cap = self.buf.capacity();
+        if needed > old_cap {
+            // Growing may hold the old and the new block at once.
+            let _copy_overlap = self.budget.try_reserve(old_cap).map_err(Refusal::Budget)?;
+            let doubled = old_cap.saturating_mul(2).max(4096).min(self.max_len);
+            let grown = needed.max(doubled);
+            let target_cap = if self.res.resize(grown).is_ok() {
+                grown
+            } else {
+                self.res.resize(needed).map_err(Refusal::Budget)?;
+                needed
+            };
+            self.buf.reserve_exact(target_cap - self.buf.len());
+            if self.buf.capacity() != self.res.bytes() {
+                self.res
+                    .resize(self.buf.capacity())
+                    .map_err(Refusal::Budget)?;
+            }
+        }
+        self.buf.extend_from_slice(data);
+        Ok(())
     }
 }
 
 impl std::io::Write for BudgetedVecWriter<'_> {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        if self.error.is_some() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::OutOfMemory,
-                "request memory budget exceeded",
-            ));
+        if !self.stopped.get()
+            && let Err(refusal) = self.append(data)
+        {
+            self.refusal = Some(refusal);
+            self.stopped.set(true);
         }
-        if data.is_empty() {
-            return Ok(0);
-        }
-        let Some(needed) = self.buf.len().checked_add(data.len()) else {
-            self.error = Some(DesignError::LimitExceeded {
-                limit: "MAX_PEAK_REQUEST_BYTES",
-                actual: u64::MAX,
-                max: self.budget.limit_bytes() as u64,
-            });
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::OutOfMemory,
-                "PNG output length overflow",
-            ));
-        };
-        let old_cap = self.buf.capacity();
-        if needed > old_cap {
-            let _copy_overlap = if old_cap > 0 {
-                match self.budget.try_reserve(old_cap) {
-                    Ok(r) => Some(r),
-                    Err(err) => {
-                        self.error = Some(err);
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::OutOfMemory,
-                            "request memory budget exceeded",
-                        ));
-                    }
-                }
-            } else {
-                None
-            };
-            let grown = needed.max(old_cap.saturating_mul(2)).max(4096);
-            let target_cap = if self.res.resize(grown).is_ok() {
-                grown
-            } else {
-                match self.res.resize(needed) {
-                    Ok(()) => needed,
-                    Err(err) => {
-                        self.error = Some(err);
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::OutOfMemory,
-                            "request memory budget exceeded",
-                        ));
-                    }
-                }
-            };
-            self.buf.reserve_exact(target_cap - self.buf.len());
-            if self.buf.capacity() != self.res.bytes()
-                && let Err(err) = self.res.resize(self.buf.capacity())
-            {
-                self.error = Some(err);
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::OutOfMemory,
-                    "request memory budget exceeded",
-                ));
-            }
-        }
-        self.buf.extend_from_slice(data);
         Ok(data.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+/// How the pixels are packed; the pixels alone decide which one a picture gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PngCodec {
+    /// fdeflate, whose fixed code makes noise up to half as large again.
+    Fast,
+    /// DEFLATE at its default level: many times slower, but never much longer than the pixels.
+    Compact,
+}
+
+impl PngCodec {
+    const STREAM_CHUNK: usize = 32 * 1024;
+    /// Window, hash chains and output buffer of flate2 on miniz_oxide, 352,094 bytes when measured.
+    const COMPACT_STATE_BYTES: usize = 384 * 1024;
+
+    fn compression(self) -> png::Compression {
+        match self {
+            Self::Fast => png::Compression::Fastest,
+            Self::Compact => png::Compression::Balanced,
+        }
+    }
+
+    /// Heap of the encoder besides its output: three rows, one chunk and the state of the compressor.
+    fn scratch_bytes(self, row_bytes: usize) -> usize {
+        let state = match self {
+            Self::Fast => 0,
+            Self::Compact => Self::COMPACT_STATE_BYTES,
+        };
+        row_bytes
+            .saturating_mul(3)
+            .saturating_add(Self::STREAM_CHUNK + state)
     }
 }
 
@@ -191,9 +207,6 @@ pub fn encode_rgba_png_deterministic_budgeted(
     budget: &RequestMemoryBudget,
 ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
     let _span = crate::perf::span(crate::perf::Stage::PngEncode);
-    const STREAM_CHUNK: usize = 32 * 1024;
-    const FLATE2_WRITER_BUF_BYTES: usize = 32 * 1024;
-    const PNG_COMPRESSOR_SCRATCH_BYTES: usize = 512 * 1024;
     if rgba.width == 0 || rgba.height == 0 {
         return Err(DesignError::InvalidParams(
             "cannot encode empty RGBA image".to_owned(),
@@ -209,37 +222,52 @@ pub fn encode_rgba_png_deterministic_budgeted(
             rgba.pixels.len()
         )));
     }
+    if let Some(encoded) = encode_with(PngCodec::Fast, rgba, budget, expected)? {
+        return Ok(encoded);
+    }
+    #[cfg(feature = "gpu")]
+    crate::perf::note("PngCompactCodec", || {
+        format!("the fast PNG codec needs more than the {expected} bytes of the pixels")
+    });
+    encode_with(PngCodec::Compact, rgba, budget, usize::MAX)?
+        .ok_or_else(|| DesignError::Internal("PNG output length overflow".to_owned()))
+}
+
+/// The file, or `None` once it is longer than `max_len`.
+fn encode_with(
+    codec: PngCodec,
+    rgba: &RgbaImage,
+    budget: &RequestMemoryBudget,
+    max_len: usize,
+) -> DesignResult<Option<(Vec<u8>, MemoryReservation)>> {
     let row_bytes = (rgba.width as usize).saturating_mul(4);
-    let scratch_bytes = row_bytes
-        .saturating_mul(3)
-        .saturating_add(STREAM_CHUNK)
-        .saturating_add(FLATE2_WRITER_BUF_BYTES)
-        .saturating_add(PNG_COMPRESSOR_SCRATCH_BYTES);
-    let scratch_res = budget.try_reserve(scratch_bytes)?;
-    let mut sink = BudgetedVecWriter::new(budget)?;
-    let encode_res: Result<(), png::EncodingError> = (|| {
+    let _scratch = budget.try_reserve(codec.scratch_bytes(row_bytes))?;
+    let stopped = Cell::new(false);
+    let mut sink = BudgetedVecWriter::new(budget, max_len, &stopped)?;
+    let encoded: Result<(), png::EncodingError> = (|| {
         let mut encoder = png::Encoder::new(&mut sink, rgba.width, rgba.height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Balanced);
+        encoder.set_compression(codec.compression());
         encoder.set_filter(png::Filter::Paeth);
         let mut writer = encoder.write_header()?;
-        {
-            let mut stream = writer.stream_writer_with_size(STREAM_CHUNK)?;
-            stream.write_all(&rgba.pixels)?;
-            stream.finish()?;
+        let mut stream = writer.stream_writer_with_size(PngCodec::STREAM_CHUNK)?;
+        for part in rgba.pixels.chunks(PngCodec::STREAM_CHUNK) {
+            if stopped.get() {
+                return Ok(());
+            }
+            stream.write_all(part)?;
         }
-        writer.finish()?;
-        Ok(())
+        stream.finish()?;
+        writer.finish()
     })();
-    if let Some(err) = sink.take_error() {
-        return Err(err);
+    match sink.refusal {
+        Some(Refusal::Budget(error)) => return Err(error),
+        Some(Refusal::TooLong) => return Ok(None),
+        None => {}
     }
-    if let Err(err) = encode_res {
-        return Err(DesignError::Render(format!("png encoding failed: {err}")));
-    }
-    drop(scratch_res);
-    Ok((sink.buf, sink.res))
+    encoded.map_err(|error| DesignError::Render(format!("png encoding failed: {error}")))?;
+    Ok(Some((sink.buf, sink.res)))
 }
 
 /// Figma rounds export edges up; the `1e-2` slack absorbs `f32` noise such as `1100.00195`.
@@ -317,3 +345,7 @@ pub(super) fn lerp_premul_pixel(
         .clamp(0.0, f32::from(na)) as u8;
     PremultipliedColorU8::from_rgba(nr, ng, nb, na).unwrap_or(PremultipliedColorU8::TRANSPARENT)
 }
+
+#[cfg(test)]
+#[path = "surface_tests.rs"]
+mod tests;

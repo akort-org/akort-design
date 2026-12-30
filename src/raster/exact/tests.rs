@@ -265,6 +265,39 @@ fn unpremultiply_matches_the_rational_rule_for_every_pair() {
     }
 }
 
+/// Every pair among neighbours that take the fast path and neighbours that do not, at every place of a block.
+#[test]
+fn unpremultiply_pixels_equals_the_table_for_every_pair() {
+    let neighbours = [[0; 4], [9, 200, 0, 255], [3, 2, 1, 7], [5, 0, 0, 0]];
+    for mode in MODES {
+        let table = unpremultiply_table(mode);
+        let straight = |[r, g, b, a]: [u8; 4]| {
+            let at = |colour: u8| table[usize::from(a) * 256 + usize::from(colour)];
+            [at(r), at(g), at(b), a]
+        };
+        let pairs = (0..=255).flat_map(|a| (0..=255).map(move |c: u8| [c, 255 - c, 0, a]));
+        let pairs: Vec<[u8; 4]> = pairs.collect();
+        let check = |pixels: &[[u8; 4]]| {
+            let mut fast = pixels.as_flattened().to_vec();
+            unpremultiply_pixels(&mut fast, mode);
+            let expected: Vec<_> = pixels.iter().copied().map(straight).collect();
+            assert_eq!(fast, expected.as_flattened(), "{mode:?}");
+        };
+        check(&pairs);
+        for neighbour in neighbours {
+            for place in 0..8 {
+                let mut pixels = vec![neighbour; place];
+                pixels.extend(pairs.iter().flat_map(|pair| {
+                    let mut block = [neighbour; 8];
+                    block[0] = *pair;
+                    block
+                }));
+                check(&pixels);
+            }
+        }
+    }
+}
+
 #[test]
 fn unpremultiply_handles_the_alpha_ends() {
     for mode in MODES {

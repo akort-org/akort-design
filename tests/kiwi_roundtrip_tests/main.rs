@@ -6,6 +6,7 @@ mod common;
 mod documentation;
 mod export_presets;
 mod faded_colors;
+mod faded_names;
 mod figma_export_paint_text;
 mod figma_export_vectors;
 mod first_version_project;

@@ -4,15 +4,15 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::ir::{
-    END_RADIUS, Effect, EffectKind, EffectValue, EffectWord, InstanceOverride, LayerOverride,
-    LineList, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, SharedStyle, TextData,
-    TextStyle, VariableDef, WireGuid, canonical_list,
+    DiagnosticList, END_RADIUS, Effect, EffectKind, EffectValue, EffectWord, InstanceOverride,
+    LayerOverride, LineList, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind, SharedStyle,
+    TextData, TextStyle, VariableDef, WireGuid, canonical_list,
 };
 use crate::kiwi::schema_table::KiwiValue;
 
-use super::shadow_tokens::shadow_color;
 use super::{documentation, guides};
 
+mod shadows;
 mod unlevelled;
 
 /// Texts below this level state the colour of a shadow without its variable.
@@ -28,6 +28,7 @@ pub(super) fn completed(
     stored: &NodeRecord,
     level: u32,
     props: &RelatedProps,
+    diagnostics: &mut DiagnosticList,
 ) -> Option<NodeRecord> {
     let mut own = node.clone();
     if level < 1 {
@@ -52,7 +53,9 @@ pub(super) fn completed(
         own.stroke_look.get_or_insert_default().stroke_seed = Some(seed);
     }
     if level < SHADOW_TOKEN_LEVEL {
+        let place = (Some(node.id.as_str()), "the layer");
         complete_effects(&mut own.effects, &stored.effects, level);
+        shadows::complete(&mut own.effects, &stored.effects, place, diagnostics);
     }
     if level < 7
         && let (Some(own), Some(stored)) = (&mut own.text, &stored.text)
@@ -119,6 +122,7 @@ pub(super) fn completed_style<'s>(
     read: impl FnOnce(&KiwiValue) -> StoredStyle,
     names: &BTreeMap<WireGuid, String>,
     level: u32,
+    diagnostics: &mut DiagnosticList,
 ) -> Cow<'s, SharedStyle> {
     let Some(raw) = raw.filter(|_| level < SHADOW_TOKEN_LEVEL) else {
         return Cow::Borrowed(own);
@@ -135,6 +139,13 @@ pub(super) fn completed_style<'s>(
         complete_paint(own, stored, level);
     }
     complete_effects(&mut all.effects, &stored.effects, level);
+    let place = format!("the style `{}`", own.name);
+    shadows::complete(
+        &mut all.effects,
+        &stored.effects,
+        (None, &place),
+        diagnostics,
+    );
     if let Some(own) = all.text_style.as_mut().filter(|_| level < 1) {
         unlevelled::complete_style(own, &stored.text);
     }
@@ -145,10 +156,6 @@ fn complete_effects(own: &mut [Effect], stored: &[Effect], level: u32) {
     for (own, stored) in own.iter_mut().zip(stored) {
         if level < 12 && says_less(&own.kind, &stored.kind, level) {
             own.kind.clone_from(&stored.kind);
-        }
-        // Another colour was written over the one of the variable.
-        if own.color_token.is_none() && shadow_color(&own.kind) == shadow_color(&stored.kind) {
-            own.color_token.clone_from(&stored.color_token);
         }
     }
 }

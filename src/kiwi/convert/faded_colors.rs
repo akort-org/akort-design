@@ -6,26 +6,29 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, CapabilityDiagnostic, ColorRgba, DiagnosticList, NodeId, NodeRecord,
-    PreservedFigData, ThemeOverlay, TokenAlpha, VariableDef, VariableType, VariableValue,
-    authored_ref, encode_ref, split_ref,
+    PreservedFigData, TokenAlpha, VariableDef, VariableType, VariableValue, authored_ref,
+    encode_ref, split_ref,
 };
 use crate::kiwi::schema_table::KiwiValue;
-use crate::kiwi::wire::reserve_additional;
-use crate::limits::{MemoryReservation, RequestMemoryBudget};
-use crate::variables::resolve::{parse_token_ref_target, resolve_alias_target, resolve_token_ref};
+use crate::variables::resolve::{parse_token_ref_target, resolve_alias_target};
 
+use super::blob_table::rows_of;
 use super::color_refs::{read, write};
+use super::compile_pass::WireCtx;
 use super::opacity_units::{VarKey, is_plain_record, token_of, variable};
 use super::paints::solid_wire_alpha;
 
+mod forms;
 mod loops;
+mod names;
 
+use forms::FadedForms;
 use loops::Loops;
+use names::{FlatNames, parse_name};
 
 /// A variable and the alpha that its colour is multiplied with.
 type Faded = (VarKey, TokenAlpha);
 
-const NAME_MARKER: &str = "-alpha-";
 const NODE_BYTES: usize = size_of::<NodeId>() + size_of::<NodeRecord>();
 
 fn description_of(source: &str, alpha: TokenAlpha) -> String {
@@ -33,19 +36,6 @@ fn description_of(source: &str, alpha: TokenAlpha) -> String {
         "`{}` as a variable, which Figma needs for a color with an alpha",
         alpha.authored(source)
     )
-}
-
-fn name_of(source: &str, alpha: TokenAlpha) -> String {
-    let percent = alpha.percent_text().replace('.', "_");
-    format!("{source}{NAME_MARKER}{percent}")
-}
-
-/// Undoes [`name_of`], also with the number that a clash adds.
-fn parse_name(name: &str) -> Option<(&str, TokenAlpha)> {
-    let (source, rest) = name.rsplit_once(NAME_MARKER)?;
-    let percent = rest.split_once('-').map_or(rest, |(percent, _)| percent);
-    let alpha = TokenAlpha::parse_modifier(&format!("{}%", percent.replace('_', "."))).ok()?;
-    (!source.is_empty()).then_some((source, alpha))
 }
 
 fn form_def(
@@ -67,9 +57,59 @@ fn is_color(doc: &AkDesignDocument, key: &VarKey) -> bool {
     variable(doc, key).is_some_and(|def| def.var_type == VariableType::Color)
 }
 
-/// Whether a stored variable holds nothing that a generated colour lacks; what its values say is not looked at.
+/// Whether a stored variable is one that an export makes for a colour; what its values say is not looked at.
 pub(super) fn is_plain_form(record: &KiwiValue) -> bool {
-    is_plain_record(record, NAME_MARKER, "colorValue")
+    let word = |owner: &KiwiValue, field: &str| {
+        let word = owner.field(field).and_then(KiwiValue::as_str);
+        word.map(str::to_owned)
+    };
+    let only = |owner: Option<&KiwiValue>, known: &[&str]| {
+        let fields = owner.and_then(KiwiValue::as_object);
+        fields.is_some_and(|fields| fields.keys().all(|key| known.contains(&key.as_str())))
+    };
+    let is_plain_value = |entry: &KiwiValue| {
+        let Some(data) = entry.field("variableData") else {
+            return false;
+        };
+        let alias = data.field("value").and_then(|value| value.field("alias"));
+        let kind = if alias.is_some() { "ALIAS" } else { "COLOR" };
+        word(data, "dataType").as_deref() == Some(kind)
+            && word(data, "resolvedDataType").as_deref() == Some("COLOR")
+            && (alias.is_none() || only(alias, &["guid"]))
+    };
+    word(record, "name").is_some_and(|name| parse_name(&name).is_some())
+        && is_plain_record(record, "", "colorValue")
+        // An export states no scopes for it, not even the default.
+        && record.field("variableScopes").is_none()
+        && word(record, "type").as_deref() == Some("VARIABLE")
+        && word(record, "phase").as_deref() == Some("CREATED")
+        && word(record, "variableResolvedType").as_deref() == Some("COLOR")
+        && only(record.field("parentIndex"), &["guid", "position"])
+        && only(record.field("variableSetID"), &["guid"])
+        && only(record.field("variableDataValues"), &["entries"])
+        && rows_of(record.field("variableDataValues"), "entries")
+            .iter()
+            .all(is_plain_value)
+}
+
+/// The variables of `doc` with the name of a generated one whose stored record, if any, is one that an export writes.
+fn plain_forms(doc: &AkDesignDocument, stored: &WireCtx<'_>) -> DesignResult<BTreeSet<VarKey>> {
+    let mut plain = BTreeSet::new();
+    for (collection, own) in &doc.collections {
+        for name in own
+            .variables
+            .keys()
+            .filter(|name| parse_name(name).is_some())
+        {
+            let guids = stored.preserved.map(|preserved| &preserved.resource_guids);
+            let guid = guids.and_then(|own| own.get(&format!("variable:{collection}:{name}")));
+            let record = guid.map(|guid| stored.decode(*guid)).transpose()?.flatten();
+            if record.is_none_or(|(record, _)| is_plain_form(&record)) {
+                plain.insert((collection.clone(), name.clone()));
+            }
+        }
+    }
+    Ok(plain)
 }
 
 /// The alpha of `reference` and what is before it; an imported collection may have a brace in its name.
@@ -189,7 +229,7 @@ fn value_lost(key: &VarKey, mode: &str, error: &DesignError) -> CapabilityDiagno
 /// The document as Figma reads it: every colour with an alpha is a variable of its own.
 pub(super) fn with_faded_variables<'d>(
     doc: Cow<'d, AkDesignDocument>,
-    budget: &RequestMemoryBudget,
+    stored: &WireCtx<'_>,
     diagnostics: &mut DiagnosticList,
 ) -> DesignResult<Cow<'d, AkDesignDocument>> {
     let refs = faded_refs(&doc)?;
@@ -197,12 +237,15 @@ pub(super) fn with_faded_variables<'d>(
     if refs.is_empty() && aliases.is_empty() {
         return Ok(doc);
     }
+    let budget = stored.budget;
     let _copy = budget.try_reserve(size_of_val(&*doc) + doc.nodes.len() * NODE_BYTES)?;
     let edges = aliases.iter().filter_map(|own| {
         let (target, _) = own.target.as_ref().ok()?;
         Some((&own.owner, target))
     });
-    let mut forms = FadedForms::new(&doc, Loops::of(&doc, edges), budget)?;
+    let plain = plain_forms(&doc, stored)?;
+    let mut forms = FadedForms::new(&doc, Loops::of(&doc, edges), &plain, budget)?;
+    let mut wanted: Vec<(Faded, String)> = Vec::new();
     let mut tokens: BTreeMap<String, String> = BTreeMap::new();
     for (reference, node) in refs {
         let Some((base, alpha)) = split_ref(&reference)
@@ -212,10 +255,7 @@ pub(super) fn with_faded_variables<'d>(
             continue;
         };
         match color_target(&doc, base) {
-            Ok(key) => {
-                let form = forms.of((key, alpha))?;
-                tokens.insert(reference, token_of(&form));
-            }
+            Ok(key) => wanted.push(((key, alpha), reference)),
             Err(error) => diagnostics.push(CapabilityDiagnostic {
                 code: "ColorAlphaNotExported".to_owned(),
                 node_id: node.map(|id| id.as_str().to_owned()),
@@ -226,12 +266,22 @@ pub(super) fn with_faded_variables<'d>(
             }),
         }
     }
+    // The spelling of a reference must not decide which of two variables gets a name that both want.
+    wanted.sort();
+    for (faded, reference) in wanted {
+        tokens.insert(reference, token_of(&forms.of(faded)?));
+    }
+    for own in &aliases {
+        if let Ok(target) = &own.target {
+            forms.follow_alias(&own.owner, &own.mode, target.clone())?;
+        }
+    }
+    forms.follow_open()?;
     let mut values: Vec<(VarKey, String, VariableValue)> = Vec::new();
     for own in aliases {
-        let place = (&own.owner, own.mode.as_str());
-        let value = own
-            .target
-            .and_then(|(target, alpha)| forms.alias_value(place, target, Some(alpha), None));
+        let value = own.target.and_then(|target| {
+            forms.alias_value(&own.owner, &own.mode, &target, None, diagnostics)
+        });
         match value {
             Ok(value) => values.push((own.owner, own.mode, value)),
             Err(error @ DesignError::LimitExceeded { .. }) => return Err(error),
@@ -269,142 +319,8 @@ pub(super) fn with_faded_variables<'d>(
     Ok(Cow::Owned(out))
 }
 
-/// The variables that an export needs for colours with an alpha, each made once.
-struct FadedForms<'d> {
-    doc: &'d AkDesignDocument,
-    loops: Loops,
-    by_source: BTreeMap<Faded, VarKey>,
-    taken: BTreeSet<VarKey>,
-    /// Those that have no values yet.
-    open: Vec<Faded>,
-    budget: &'d RequestMemoryBudget,
-    reservation: MemoryReservation,
-}
-
-impl<'d> FadedForms<'d> {
-    fn new(
-        doc: &'d AkDesignDocument,
-        loops: Loops,
-        budget: &'d RequestMemoryBudget,
-    ) -> DesignResult<Self> {
-        let stored = stored_forms(doc, |_| true).into_iter();
-        Ok(Self {
-            doc,
-            loops,
-            by_source: stored.map(|(form, source)| (source, form)).collect(),
-            taken: BTreeSet::new(),
-            open: Vec::new(),
-            budget,
-            reservation: budget.try_reserve(0)?,
-        })
-    }
-
-    fn of(&mut self, source: Faded) -> DesignResult<VarKey> {
-        if let Some(form) = self.by_source.get(&source) {
-            return Ok(form.clone());
-        }
-        let ((collection, name), alpha) = &source;
-        let first = name_of(name, *alpha);
-        let modes = variable(self.doc, &source.0).map_or(0, |def| def.values_by_mode.len());
-        let bytes = size_of::<(VarKey, VariableDef)>()
-            + 4 * first.len()
-            + modes * size_of::<(String, VariableValue)>();
-        reserve_additional(self.budget, &mut self.reservation, bytes)?;
-        let mut form = (collection.clone(), first.clone());
-        let mut number = 2_usize;
-        while self.taken.contains(&form) || variable(self.doc, &form).is_some() {
-            form.1 = format!("{first}-{number}");
-            number += 1;
-        }
-        self.taken.insert(form.clone());
-        self.by_source.insert(source.clone(), form.clone());
-        self.open.push(source);
-        Ok(form)
-    }
-
-    /// What stands for an alias of `target` that `owner` has in `mode`: `inner` is the alpha of the alias, `outer` that
-    /// of the variable that is made from `owner`.
-    fn alias_value(
-        &mut self,
-        (owner, mode): (&VarKey, &str),
-        target: VarKey,
-        inner: Option<TokenAlpha>,
-        outer: Option<TokenAlpha>,
-    ) -> DesignResult<VariableValue> {
-        if !self.loops.are_one(owner, &target) {
-            let alpha = match (inner, outer) {
-                (Some(inner), Some(outer)) => inner.multiply(outer),
-                (Some(alpha), None) | (None, Some(alpha)) => alpha,
-                (None, None) => return Ok(alias(target)),
-            };
-            return Ok(alias(self.of((target, alpha))?));
-        }
-        // Every turn of a loop would need one more variable, so the file gets the colour itself.
-        let overlay = ThemeOverlay {
-            active_modes: BTreeMap::from([(owner.0.clone(), mode.to_owned())]),
-            ..ThemeOverlay::default()
-        };
-        match resolve_token_ref(self.doc, &token_of(owner), Some(&overlay), None)? {
-            VariableValue::Color(color) => Ok(VariableValue::Color(
-                outer.map_or(color, |outer| outer.apply(color)),
-            )),
-            _ => Err(DesignError::Validation("it is no color".to_owned())),
-        }
-    }
-
-    fn faded_value(
-        &mut self,
-        (source, alpha): (&VarKey, TokenAlpha),
-        mode: &str,
-        value: &VariableValue,
-    ) -> DesignResult<VariableValue> {
-        match value {
-            VariableValue::Color(color) => Ok(VariableValue::Color(alpha.apply(*color))),
-            VariableValue::Alias { collection, name } => {
-                let (target, inner) = alias_parts(self.doc, collection, name)?;
-                if !is_color(self.doc, &target) {
-                    let name = token_of(&target);
-                    return Err(DesignError::Validation(format!("`{name}` is no color")));
-                }
-                self.alias_value((source, mode), target, inner, Some(alpha))
-            }
-            _ => Err(DesignError::Validation("the value is no color".to_owned())),
-        }
-    }
-
-    /// The new variables, with those that their aliases need.
-    fn finish(
-        mut self,
-        diagnostics: &mut DiagnosticList,
-    ) -> DesignResult<Vec<(VarKey, VariableDef)>> {
-        let mut made = Vec::new();
-        while let Some((source, alpha)) = self.open.pop() {
-            let Some(def) = variable(self.doc, &source) else {
-                continue;
-            };
-            let form = self.of((source.clone(), alpha))?;
-            let mut values_by_mode = BTreeMap::new();
-            for (mode, value) in &def.values_by_mode {
-                match self.faded_value((&source, alpha), mode, value) {
-                    Ok(value) => {
-                        values_by_mode.insert(mode.clone(), value);
-                    }
-                    Err(error @ DesignError::LimitExceeded { .. }) => return Err(error),
-                    Err(error) => diagnostics.push(value_lost(&source, mode, &error)),
-                }
-            }
-            let def = form_def(&form.1, (&source.1, alpha), values_by_mode);
-            made.push((form, def));
-        }
-        Ok(made)
-    }
-}
-
-/// The generated variables in `doc` that still say the same as their source.
-fn stored_forms(
-    doc: &AkDesignDocument,
-    may_be_form: impl Fn(&VarKey) -> bool,
-) -> BTreeMap<VarKey, Faded> {
+/// The generated variables among `plain` that still say the same as their source.
+fn stored_forms(doc: &AkDesignDocument, plain: &BTreeSet<VarKey>) -> BTreeMap<VarKey, Faded> {
     let mut forms: BTreeMap<VarKey, Faded> = BTreeMap::new();
     let mut sources: BTreeSet<Faded> = BTreeSet::new();
     for (collection, own) in &doc.collections {
@@ -417,10 +333,15 @@ fn stored_forms(
             let is_form = is_color(doc, &key)
                 && *def == form_def(name, (source, alpha), def.values_by_mode.clone());
             // A second one with the same colour stays a variable of its own.
-            if is_form && may_be_form(&form) && sources.insert((key.clone(), alpha)) {
+            if is_form && plain.contains(&form) && sources.insert((key.clone(), alpha)) {
                 forms.insert(form, (key, alpha));
             }
         }
+    }
+    if !forms.is_empty() {
+        // Its reference may mean the other variable.
+        let names = FlatNames::of(doc);
+        forms.retain(|form, _| !names.is_shared(form));
     }
     loop {
         let sources: BTreeSet<&VarKey> = forms.values().map(|(source, _)| source).collect();
@@ -533,7 +454,7 @@ pub(super) fn restore_faded(
     preserved: &mut PreservedFigData,
     plain: &BTreeSet<VarKey>,
 ) {
-    let mut forms = stored_forms(doc, |form| plain.contains(form));
+    let mut forms = stored_forms(doc, plain);
     if forms.is_empty() {
         return;
     }

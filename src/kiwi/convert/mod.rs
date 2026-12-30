@@ -2,6 +2,8 @@ mod absent_refs;
 mod asset_refs;
 mod blob_table;
 #[cfg(test)]
+mod color_edge_tests;
+#[cfg(test)]
 mod color_export_tests;
 mod color_refs;
 mod compile_pass;

@@ -2,9 +2,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, BindingField, BindingKeyTarget, NodeId, NodeRecord, OPACITY_PERCENT_KEY,
-    PreservedFigData, SharedStyleKind, TEXT_LEVEL, TextCase, TextDecoration, TextStyle,
-    Transform2D, VariableMode, VariableType, VariableValue, WireGuid, binding_key,
+    AkDesignDocument, BindingField, BindingKeyTarget, DiagnosticList, NodeId, NodeRecord,
+    OPACITY_PERCENT_KEY, PreservedFigData, SharedStyleKind, TEXT_LEVEL, TextCase, TextDecoration,
+    TextStyle, Transform2D, VariableMode, VariableType, VariableValue, WireGuid, binding_key,
     effective_binding, expand_shorthand_fields,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
@@ -504,6 +504,7 @@ pub(super) fn emit_internal_canvas_resources(
     emitted_guids: &mut BTreeSet<WireGuid>,
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
+    diagnostics: &mut DiagnosticList,
 ) -> DesignResult<usize> {
     let (preserved, schema, ic_guid) = (ctx.preserved, ctx.schema, ctx.internal_canvas_guid);
     let text_level = preserved.map_or(TEXT_LEVEL, |p| p.text_level);
@@ -712,7 +713,7 @@ pub(super) fn emit_internal_canvas_resources(
             }
         };
         let names = ctx.var_guid_to_token;
-        let style = &*older_text::completed_style(style, raw, read, names, text_level);
+        let style = &*older_text::completed_style(style, raw, read, names, text_level, diagnostics);
         let style_matches = raw_entry.as_ref().is_some_and(|(raw_style, _)| {
             style_matches_raw_nc(
                 style,

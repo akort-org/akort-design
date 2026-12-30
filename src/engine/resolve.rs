@@ -3,17 +3,17 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, NodeId, RenderFacts, ResolvedBindings, ResolvedView,
-    ThemeOverlay, ViewportSpec,
+    AkDesignDocument, CapabilityDiagnostic, ExpandedInstance, IgnoredInput, NodeId, OccurrenceId,
+    RenderFacts, ResolvedBindings, ResolvedView, ThemeOverlay, ViewportSpec,
 };
 use crate::layout::stored::{StoredLayoutInput, resolve_stored};
 use crate::layout::taffy_adapter::{compute_layout_of_roots, compute_world_transforms_of_roots};
 use crate::limits::DesignLimits;
-use crate::scene::tree::expand_page_roots;
+use crate::scene::tree::{OverrideUses, expand_page_roots};
 use crate::scene::validate_tree_with_limits;
 use crate::split_io::node_uses_tokens_or_styles;
 use crate::text_icons::CosmicTextShaper;
-use crate::variables::resolve::resolve_view_bindings_with_diagnostics;
+use crate::variables::resolve::{report_ignored_values, resolve_view_bindings_with_diagnostics};
 
 use super::cache::stale_stored_text_nodes;
 use crate::ir::extend_diagnostics_dedup;
@@ -65,8 +65,9 @@ pub(crate) fn resolve_scoped_view(
             preserved.import_diagnostics().to_capability_diagnostics(),
         );
     }
+    let mut uses = OverrideUses::of(doc);
     for &(page_id, roots) in &pages {
-        let (expanded, page_diags) = expand_page_roots(doc, page_id, roots, &limits)?;
+        let (expanded, page_diags) = expand_page_roots(doc, page_id, roots, &limits, &mut uses)?;
         instances.extend(expanded);
         extend_diagnostics_dedup(&mut diagnostics, page_diags);
     }
@@ -74,6 +75,8 @@ pub(crate) fn resolve_scoped_view(
     let (tokens, mut bindings, binding_diags) =
         resolve_view_bindings_with_diagnostics(doc, &instances, overlay)?;
     extend_diagnostics_dedup(&mut diagnostics, binding_diags);
+    let shown = scope.is_some().then_some(&instances);
+    extend_diagnostics_dedup(&mut diagnostics, ignored_input(doc, shown, uses, &limits));
     if let Some(scope) = &scope
         && bindings_are_empty(&bindings)
     {
@@ -131,6 +134,42 @@ pub(crate) fn resolve_scoped_view(
 
     resolved.normalize();
     Ok(resolved)
+}
+
+/// What `doc` states and no renderer applies, for the layers in `shown` or for all of them.
+fn ignored_input<'a>(
+    doc: &'a AkDesignDocument,
+    shown: Option<&BTreeMap<OccurrenceId, ExpandedInstance>>,
+    uses: OverrideUses<'a>,
+    limits: &DesignLimits,
+) -> Vec<CapabilityDiagnostic> {
+    if IgnoredInput::is_reported_by_compile(doc) {
+        return Vec::new();
+    }
+    let mut found = IgnoredInput::new(doc);
+    uses.report(doc, limits, shown.is_none(), &mut found);
+    let Some(shown) = shown else {
+        report_ignored_values(doc, doc.nodes.values(), doc.styles.iter(), &mut found);
+        return found.into_diagnostics();
+    };
+    let layers = shown.values();
+    let ids: BTreeSet<&NodeId> = layers
+        .flat_map(|inst| [Some(&inst.source_node_id), inst.component_id.as_ref()])
+        .flatten()
+        .collect();
+    let nodes = || ids.iter().filter_map(|id| doc.nodes.get(*id));
+    let used: BTreeSet<&String> = nodes().flat_map(|node| node.style_refs.values()).collect();
+    let styles = doc.styles.iter();
+    let styles = styles.filter(|(key, style)| used.contains(key) || used.contains(&style.name));
+    report_ignored_values(doc, nodes(), styles, &mut found);
+    found.into_diagnostics()
+}
+
+/// What an unedited import states and no renderer applies; its overrides take a view to judge.
+pub(super) fn ignored_values(doc: &AkDesignDocument) -> Vec<CapabilityDiagnostic> {
+    let mut found = IgnoredInput::new(doc);
+    report_ignored_values(doc, doc.nodes.values(), doc.styles.iter(), &mut found);
+    found.into_diagnostics()
 }
 
 /// The geometry a render-only import kept, unless Akort itself compiled a file with instances.
@@ -256,7 +295,13 @@ fn first_bindings_outside(
             }
             // An invalid root elsewhere has no whole view to agree with and must not fail this one.
             let roots = BTreeSet::from([root.clone()]);
-            let Ok((instances, _)) = expand_page_roots(doc, &page.id, Some(&roots), limits) else {
+            let Ok((instances, _)) = expand_page_roots(
+                doc,
+                &page.id,
+                Some(&roots),
+                limits,
+                &mut OverrideUses::default(),
+            ) else {
                 continue;
             };
             let Ok((_, bindings, _)) =

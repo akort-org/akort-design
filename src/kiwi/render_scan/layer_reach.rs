@@ -1,6 +1,7 @@
 //! How far the unkept layers below a target reach on their page, folded from the boxes of all records in them.
 use crate::ir::{
-    Effect, EffectKind, NodeKind, NodeRecord, StrokeAlign, Transform2D, UnloadedLayer,
+    BindingField, Effect, EffectKind, NodeKind, NodeRecord, StrokeAlign, Transform2D,
+    UnloadedLayer, effective_binding,
 };
 use crate::kiwi::convert::page_layers::is_placed;
 use crate::kiwi::schema_table::KiwiValue;
@@ -95,10 +96,10 @@ impl Part {
         glass_reach: f32,
     ) -> Self {
         // A bound value may differ from the stored one, which is that of a single mode.
-        let is_bound = |field: &str| node.variable_bindings.fields.contains_key(field);
+        let is_bound = |field| effective_binding(&node.variable_bindings.fields, field).is_some();
         let is_shown = node.visible && node.opacity > 0.0;
-        let can_show =
-            (node.visible || is_bound("visible")) && (node.opacity > 0.0 || is_bound("opacity"));
+        let can_show = (node.visible || is_bound(BindingField::Visible))
+            && (node.opacity > 0.0 || is_bound(BindingField::Opacity));
         // As for loaded layers, a mask on the page draws nothing itself.
         if !can_show || (is_layer && node.is_mask) {
             return Self::Cut;

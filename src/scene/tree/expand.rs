@@ -10,6 +10,8 @@ use crate::limits::DesignLimits;
 
 use super::inherit::{ComponentChange, adopt_stroke_geometry};
 use super::inherit_component_properties;
+use super::override_use::{OverrideOrigin, OverrideUses};
+use super::properties::{declared_property, split_property_target, with_property_ids};
 use super::query::{
     OverrideFlags, ScopedOverride, apply_matching_overrides, build_nested_overrides,
     empty_slot_override_name, select_component_variant,
@@ -255,6 +257,7 @@ struct ExpandCtx<'a> {
     /// Slot content whose children are being expanded.
     open_contents: BTreeSet<NodeId>,
     consumed_slots_stack: Vec<BTreeSet<String>>,
+    uses: OverrideUses<'a>,
 }
 
 impl<'a> ExpandCtx<'a> {
@@ -269,6 +272,7 @@ impl<'a> ExpandCtx<'a> {
             node_stack: BTreeSet::new(),
             open_contents: BTreeSet::new(),
             consumed_slots_stack: vec![BTreeSet::new()],
+            uses: OverrideUses::default(),
         }
     }
 
@@ -458,8 +462,29 @@ impl<'a> ExpandCtx<'a> {
         if target.kind != NodeKind::ComponentSet {
             return Ok(Some(target));
         }
-        let own = build_nested_overrides(&inst.instance_overrides, &[], "", "", "", "");
+        let own: Vec<ScopedOverride> = inst
+            .instance_overrides
+            .iter()
+            .map(|ov| ScopedOverride::untracked(&ov.target_path, &ov.value))
+            .collect();
         select_component_variant(self.doc, target, &own, Some(&inst.id), None).map(Some)
+    }
+
+    /// What `inst` states for its own layers; a swapped component has other layers and takes only properties.
+    fn local_overrides(&mut self, inst: &'a NodeRecord, comp_swapped: bool) -> Vec<ScopedOverride> {
+        let used = self.uses.open(inst);
+        let is_kept = |ov: &InstanceOverride| {
+            !comp_swapped
+                || split_property_target(&ov.target_path).is_some()
+                || matches!(ov.value, OverrideValue::Property(_))
+        };
+        let own = inst.instance_overrides.iter().enumerate();
+        own.filter(|(_, ov)| is_kept(ov))
+            .map(|(index, ov)| ScopedOverride {
+                origin: used.clone().map(|used| OverrideOrigin { used, index }),
+                ..ScopedOverride::untracked(&ov.target_path, &ov.value)
+            })
+            .collect()
     }
 
     fn start_instance_node(
@@ -491,43 +516,35 @@ impl<'a> ExpandCtx<'a> {
             .source_id
             .as_ref()
             .map_or(segment, SourceId::as_str);
-        let filtered_local_overrides: Vec<InstanceOverride>;
-        let local_overrides_slice: &[InstanceOverride] = if input.comp_swapped {
-            filtered_local_overrides = input
-                .inst_node
-                .instance_overrides
-                .iter()
-                .filter(|ov| {
-                    ov.target_path.starts_with("@prop:")
-                        || ov.target_path.contains("/@prop:")
-                        || matches!(ov.value, OverrideValue::Property(_))
-                })
-                .cloned()
-                .collect();
-            &filtered_local_overrides
-        } else {
-            &input.inst_node.instance_overrides
-        };
+        let local_overrides = self.local_overrides(input.inst_node, input.comp_swapped);
+        let local_count = local_overrides.len();
         let mut combined_overrides = build_nested_overrides(
-            local_overrides_slice,
+            local_overrides,
             scope.overrides.as_ref(),
             input.rel_path.as_ref(),
             input.source_rel_path.as_ref(),
             segment,
             source_segment,
         );
+        if !input.comp_swapped && combined_overrides.len() == local_count {
+            self.uses.set_seen_alone(input.inst_node);
+        }
         // A layer keeps its component if the one that it should show is not in the file.
         combined_overrides.retain(|own| {
-            !matches!(&own.value, OverrideValue::ComponentSwap(id) if is_absent(self.doc, id))
+            let is_kept =
+                !matches!(&own.value, OverrideValue::ComponentSwap(id) if is_absent(self.doc, id));
+            if !is_kept {
+                // `ComponentNotInFile` reports these.
+                own.mark_used();
+            }
+            is_kept
         });
-        let combined_overrides: Rc<[ScopedOverride]> = Rc::from(combined_overrides);
-
         let resolved_comp = match target_node.kind {
             NodeKind::Component => target_node,
             NodeKind::ComponentSet => select_component_variant(
                 self.doc,
                 target_node,
-                combined_overrides.as_ref(),
+                &combined_overrides,
                 Some(&inst_id),
                 Some(&mut self.diagnostics),
             )?,
@@ -538,6 +555,22 @@ impl<'a> ExpandCtx<'a> {
                 )));
             }
         };
+
+        let is_from_outside = combined_overrides.len() > local_count;
+        let combined_overrides: Rc<[ScopedOverride]> = Rc::from(with_property_ids(
+            self.doc,
+            combined_overrides,
+            target_node,
+            resolved_comp,
+        ));
+        for own in combined_overrides.iter() {
+            if matches!(own.value, OverrideValue::Property(_))
+                && declared_property(self.doc, target_node, [resolved_comp], &own.target_path)
+                    .is_some()
+            {
+                own.mark_used();
+            }
+        }
 
         if self.component_stack.iter().any(|c| c == &resolved_comp.id) {
             return Err(DesignError::Validation(format!(
@@ -564,9 +597,7 @@ impl<'a> ExpandCtx<'a> {
         }
         let change = if input.comp_swapped {
             ComponentChange::Swapped(self.definition_component(input.inst_node)?)
-        } else if target_node.kind == NodeKind::ComponentSet
-            && combined_overrides.len() > local_overrides_slice.len()
-        {
+        } else if target_node.kind == NodeKind::ComponentSet && is_from_outside {
             // Only an override from outside the instance can select another variant.
             self.definition_component(input.inst_node)?
                 .filter(|own| own.id != resolved_comp.id)
@@ -819,15 +850,30 @@ pub fn expand_scene_with_limits_and_diagnostics(
     BTreeMap<OccurrenceId, ExpandedInstance>,
     Vec<CapabilityDiagnostic>,
 )> {
-    expand_page_roots(doc, page_id, None, limits)
+    expand_page_roots(doc, page_id, None, limits, &mut OverrideUses::default())
+}
+
+/// What the overrides of `inst` and of the instances in it reach when nothing around it interferes.
+pub(super) fn override_uses_alone<'a>(
+    doc: &'a AkDesignDocument,
+    inst: &NodeRecord,
+    limits: &DesignLimits,
+) -> DesignResult<OverrideUses<'a>> {
+    let mut ctx = ExpandCtx::new(doc, limits);
+    ctx.uses = OverrideUses::of(doc);
+    let mut stack = Vec::new();
+    ctx.start_node(&inst.id, &ExpandScope::root(), &mut stack)?;
+    ctx.drain_stack(&mut stack)?;
+    Ok(ctx.uses)
 }
 
 /// Expands only `roots` of the page, or all of them; other page roots never affect the result.
-pub(crate) fn expand_page_roots(
-    doc: &AkDesignDocument,
+pub(crate) fn expand_page_roots<'a>(
+    doc: &'a AkDesignDocument,
     page_id: &NodeId,
     roots: Option<&BTreeSet<NodeId>>,
     limits: &DesignLimits,
+    uses: &mut OverrideUses<'a>,
 ) -> DesignResult<(
     BTreeMap<OccurrenceId, ExpandedInstance>,
     Vec<CapabilityDiagnostic>,
@@ -839,6 +885,7 @@ pub(crate) fn expand_page_roots(
         .ok_or_else(|| DesignError::NotFound(format!("page `{page_id}` not found")))?;
 
     let mut ctx = ExpandCtx::new(doc, limits);
+    ctx.uses = std::mem::take(uses);
     let root_scope = ExpandScope::root();
     let mut stack = Vec::new();
     let wanted = |id: &&NodeId| roots.is_none_or(|roots| roots.contains(*id));
@@ -846,6 +893,7 @@ pub(crate) fn expand_page_roots(
         ctx.start_node(root_id, &root_scope, &mut stack)?;
         ctx.drain_stack(&mut stack)?;
     }
+    *uses = ctx.uses;
     Ok((ctx.out, dedup_diagnostics(ctx.diagnostics)))
 }
 

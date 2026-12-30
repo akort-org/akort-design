@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use crate::ir::{
-    AkDesignDocument, Effect, EffectKind, NodeId, NodeRecord, OverrideValue, Paint, PaintKind,
-    PreservedFigData, PropertyValue, SharedStyle, to_property_value,
+    AkDesignDocument, Effect, EffectKind, NodeId, NodeRecord, OPACITY_PERCENT_KEY, OverrideValue,
+    Paint, PaintKind, PreservedFigData, PropertyValue, SharedStyle, to_property_value,
 };
 use crate::kiwi::schema_table::{
     KiwiSchema, KiwiValue, decode_binary_schema, decode_message_exact, kiwi_to_property,
@@ -10,9 +10,9 @@ use crate::kiwi::schema_table::{
 };
 use crate::split_io::sha256_canonical_json;
 
-use super::{LEGACY_DIGEST_MODES, legacy_style_candidates, node_digest};
+use super::{DigestMode, LEGACY_DIGEST_MODES, legacy_style_candidates, node_digest};
 
-/// Matches baselines written by older versions, which costs three more digests per node that is asked for.
+/// Matches baselines written by older versions, which costs some more digests per node that is asked for.
 pub(crate) struct LegacyDigestMatcher<'a> {
     doc: &'a AkDesignDocument,
     schema: LegacyRawSchema<'a>,
@@ -32,9 +32,27 @@ impl<'a> LegacyDigestMatcher<'a> {
         let Some(node) = self.doc.nodes.get(id) else {
             return false;
         };
-        LEGACY_DIGEST_MODES.into_iter().any(|mode| {
-            node_digest(self.doc, node, mode, &mut self.schema).is_some_and(|d| d == baseline)
-        })
+        let (doc, schema) = (self.doc, &mut self.schema);
+        let mut matches = |node: &NodeRecord, mode| {
+            node_digest(doc, node, mode, schema).is_some_and(|digest| digest == baseline)
+        };
+        if LEGACY_DIGEST_MODES
+            .into_iter()
+            .any(|mode| matches(node, mode))
+        {
+            return true;
+        }
+        // Before text level 13 the percentage of a Figma file had the key of the fraction.
+        let mut older = node.clone();
+        let fields = &mut older.variable_bindings.fields;
+        let Some(token) = fields.remove(OPACITY_PERCENT_KEY) else {
+            return false;
+        };
+        fields.insert("opacity".to_owned(), token);
+        let modes = LEGACY_DIGEST_MODES.into_iter();
+        modes
+            .chain([DigestMode::Current])
+            .any(|mode| matches(&older, mode))
     }
 
     pub(crate) fn style_matches(&mut self, key: &str, baseline: &str) -> bool {

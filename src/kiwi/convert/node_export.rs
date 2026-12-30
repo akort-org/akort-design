@@ -14,6 +14,7 @@ use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 mod container_flow;
 mod vector_geometry;
 
+use super::component_props::with_def_ids;
 use super::documentation;
 use super::export_presets::write_presets;
 use super::guides;
@@ -593,6 +594,8 @@ fn export_one_node(
     let node = documented.as_ref();
     let linked = links::with_guids(node, c.node_id_to_guid, c.page_id_to_guid);
     let node = linked.as_ref().unwrap_or(node);
+    let by_id = with_def_ids(node, s.diagnostics);
+    let node = by_id.as_ref().unwrap_or(node);
     let step = NodeStep {
         item: &item,
         node,

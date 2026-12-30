@@ -18,6 +18,7 @@ use crate::ir::{
 use crate::kiwi::{WireStoreReader, decode_binary_schema_with_limits, try_default_fig_schema};
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 use crate::linker::{LoadedManifest, LoadedModule, MANIFEST_FILE, ProjectGraph, link_project};
+use crate::split_io::declared_pages;
 
 /// Serializes the fig envelope sidecar; the reservation covers exactly the returned bytes.
 pub fn serialize_fig_envelope_sidecar(
@@ -716,7 +717,7 @@ fn reconstruct_pre_edit_document(project: &SplitProject) -> AkDesignDocument {
         if module.document.color_profile == DocumentColorProfile::DisplayP3 {
             fallback.color_profile = DocumentColorProfile::DisplayP3;
         }
-        fallback.pages.extend(module.document.pages.iter().cloned());
+        fallback.pages.extend(declared_pages(module).cloned());
         for (id, node) in &module.document.nodes {
             fallback.nodes.insert(id.clone(), node.clone());
         }

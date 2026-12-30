@@ -31,12 +31,14 @@ pub use dedup::{
 pub use rules::{
     ALL_RULE_IDS, LintConfig, LintPreset, OPENPENCIL_RULE_IDS, OverlapAnalysis,
     RULE_CONSISTENT_RADIUS, RULE_CONSISTENT_SPACING, RULE_CONSISTENT_TYPOGRAPHY,
-    RULE_MAX_NESTING_DEPTH, RULE_MIN_TEXT_SIZE, RULE_NO_DETACHED_OPACITY,
-    RULE_NO_DUPLICATE_SUBTREE, RULE_NO_EMPTY_FRAMES, RULE_NO_HARDCODED_COLORS,
-    RULE_NO_HIDDEN_LAYERS, RULE_NO_OVERLAPPING_SIBLINGS, RULE_NO_PARENT_OVERFLOW,
-    RULE_NO_PLACEHOLDER_NAMES, RULE_NO_REDUNDANT_GROUPS, RULE_NO_ZERO_SIZE, RULE_PIXEL_PERFECT,
-    RULE_PREFER_EXISTING_COMPONENT, RULE_TOUCH_TARGET_SIZE, RULE_WCAG_CONTRAST, detect_overlaps,
-    detect_overlaps_scoped,
+    RULE_GRADIENT_INTERPOLATION_NOT_DRAWN, RULE_MAX_NESTING_DEPTH, RULE_MIN_TEXT_SIZE,
+    RULE_NO_DETACHED_OPACITY, RULE_NO_DUPLICATE_SUBTREE, RULE_NO_EMPTY_FRAMES,
+    RULE_NO_HARDCODED_COLORS, RULE_NO_HIDDEN_LAYERS, RULE_NO_OVERLAPPING_SIBLINGS,
+    RULE_NO_PARENT_OVERFLOW, RULE_NO_PLACEHOLDER_NAMES, RULE_NO_REDUNDANT_GROUPS,
+    RULE_NO_ZERO_SIZE, RULE_OVERRIDE_PROPERTY_MISSING, RULE_OVERRIDE_TARGET_NOT_FOUND,
+    RULE_OVERRIDE_TARGET_NOT_SHOWN, RULE_OVERRIDES_NOT_CHECKED, RULE_PIXEL_PERFECT,
+    RULE_PREFER_EXISTING_COMPONENT, RULE_TOKEN_TYPE_MISMATCH, RULE_TOUCH_TARGET_SIZE,
+    RULE_UNKNOWN_BIND_FIELD, RULE_WCAG_CONTRAST, detect_overlaps, detect_overlaps_scoped,
 };
 
 /// Aggregated lint findings, overlap analysis, and severity counts returned by [`lint_view`].
@@ -54,6 +56,22 @@ pub struct LintReport {
     pub info_count: usize,
 }
 
+impl LintReport {
+    /// The errors in one line, each with its rule and its node.
+    pub(crate) fn error_summary(&self) -> String {
+        let errors = self.issues.iter();
+        let errors = errors.filter(|issue| issue.severity == LintSeverity::Error);
+        let lines: Vec<String> = errors
+            .map(|issue| {
+                let node = issue.node_id.as_ref();
+                let node = node.map_or_else(String::new, |id| format!("({id}) "));
+                format!("[{}] {node}{}", issue.rule, issue.message)
+            })
+            .collect();
+        lines.join("; ")
+    }
+}
+
 /// Evaluates all enabled lint rules and duplicate-subtree checks against a resolved view.
 ///
 /// Uses `source_index` when available to attach file paths and line numbers to reported issues.
@@ -67,6 +85,12 @@ pub fn lint_view(
 ) -> LintReport {
     let (mut issues, overlaps) = rules::run_rules(doc, resolved, source_index, config);
     issues.extend(dedup::lint_duplicates(doc, resolved, source_index, config));
+    issues.extend(rules::ignored_input_issues(
+        doc,
+        resolved,
+        source_index,
+        config,
+    ));
 
     issues.sort_by(|a, b| {
         a.severity

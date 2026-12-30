@@ -31,6 +31,7 @@ use super::internal_components::{
 use super::layout::extract_grid_track_guids;
 use super::node_export::{NodeExportCtx, NodeExportState};
 use super::node_import::NodeProjectionCtx;
+use super::opacity_units;
 use super::override_paths::OverridePathIndex;
 use super::raw_match::{
     document_matches_raw_nc, page_matches_raw_nc, pages_raw_positions_valid, raw_parent_pos,
@@ -635,6 +636,8 @@ fn compile_message(
         .filter(|p| !p.wire_store.is_empty())
         .map(|p| WireStoreReader::open(schema, &p.wire_store, budget, limits))
         .transpose()?;
+    let in_percent = opacity_units::with_percent_variables(doc, budget, diagnostics)?;
+    let doc = in_percent.as_ref();
     let wctx = WireCtx {
         doc,
         preserved,

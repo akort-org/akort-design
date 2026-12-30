@@ -3,7 +3,9 @@
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 
-use crate::ir::binding::{BindingField, BindingKeyTarget, binding_key, effective_binding};
+use crate::ir::binding::{
+    BindingField, BindingKeyTarget, OPACITY_PERCENT_KEY, binding_key, effective_binding,
+};
 use crate::ir::{
     AutoLayout, BlendMode, ColorRgba, LayoutMode, NodeRecord, Paint, PaintKind, StrokeWeights,
     TextStyle, VariableValue,
@@ -114,7 +116,10 @@ pub(super) fn apply_node_value_bindings_with_alpha(
             continue;
         };
         match (value, target) {
-            (VariableValue::Float(v), _) if v.is_finite() => floats.push((target, *v)),
+            (VariableValue::Float(v), _) if v.is_finite() => {
+                let percent = key == OPACITY_PERCENT_KEY;
+                floats.push((target, if percent { v / 100.0 } else { *v }));
+            }
             (VariableValue::Color(color), BindingKeyTarget::Field(field)) => {
                 apply_color(node, key, field, *color, mode);
             }
@@ -199,11 +204,7 @@ fn apply_float(node: &mut Cow<'_, NodeRecord>, field: BindingField, v: f32, is_f
         BindingField::CornerRadiusTopRight => node.to_mut().corner_radii.top_right = size,
         BindingField::CornerRadiusBottomRight => node.to_mut().corner_radii.bottom_right = size,
         BindingField::CornerRadiusBottomLeft => node.to_mut().corner_radii.bottom_left = size,
-        // Figma stores opacity variables as percent (8 is 0.08); authored ones hold the fraction itself.
-        BindingField::Opacity => {
-            let scale = if node.wire_guid.is_some() { 100.0 } else { 1.0 };
-            node.to_mut().opacity = (v / scale).clamp(0.0, 1.0);
-        }
+        BindingField::Opacity => node.to_mut().opacity = v.clamp(0.0, 1.0),
         BindingField::StrokeWeight => {
             if !node.strokes.is_empty() {
                 for stroke in &mut node.to_mut().strokes {

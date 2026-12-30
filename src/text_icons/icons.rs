@@ -299,7 +299,7 @@ pub fn suggest_icon_names(unknown: &str, limit: usize) -> Vec<&'static str> {
 
 /// The `UnknownIconName` message; it only suggests icons that `icons` itself lists.
 pub(crate) fn unknown_icon_message(name: &str, icons: &dyn IconResolver) -> String {
-    let close = close_icon_names(name, icons.list_icons(), MAX_DIAGNOSTIC_SUGGESTIONS);
+    let close = close_names(name, icons.list_icons(), MAX_DIAGNOSTIC_SUGGESTIONS);
     let hint = if close.is_empty() {
         ".".to_owned()
     } else {
@@ -312,7 +312,8 @@ fn normalize_query(raw: &str) -> String {
     raw.trim().to_ascii_lowercase()
 }
 
-fn close_icon_names(unknown: &str, names: Vec<&'static str>, limit: usize) -> Vec<&'static str> {
+/// Those of `names` that `unknown` may be a misspelling of, the closest first.
+pub(crate) fn close_names<'n>(unknown: &str, names: Vec<&'n str>, limit: usize) -> Vec<&'n str> {
     let query = normalize_query(unknown);
     let close = names.into_iter().filter(|name| is_close(&query, name));
     rank_icon_names(&query, close, limit)
@@ -330,12 +331,12 @@ fn is_close(query: &str, name: &str) -> bool {
         || (query_len.abs_diff(name_len) <= allowed && levenshtein(query, name) <= allowed)
 }
 
-fn rank_icon_names(
+fn rank_icon_names<'n>(
     query: &str,
-    names: impl Iterator<Item = &'static str>,
+    names: impl Iterator<Item = &'n str>,
     limit: usize,
-) -> Vec<&'static str> {
-    let mut ranked: Vec<(u8, usize, &'static str)> = names
+) -> Vec<&'n str> {
+    let mut ranked: Vec<(u8, usize, &'n str)> = names
         .map(|name| {
             let lower = normalize_query(name);
             let tier = if lower == query {
@@ -374,7 +375,7 @@ fn levenshtein(a: &str, b: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{LucideIconResolver, close_icon_names, unknown_icon_message};
+    use super::{LucideIconResolver, close_names, unknown_icon_message};
     use crate::traits::IconResolver;
 
     const LIST_HINT: &str = "Run `akort-design icons` to list all bundled icons.";
@@ -392,7 +393,7 @@ mod tests {
     }
 
     fn close(unknown: &str) -> Vec<&'static str> {
-        close_icon_names(unknown, LucideIconResolver.list_icons(), 3)
+        close_names(unknown, LucideIconResolver.list_icons(), 3)
     }
 
     #[test]
@@ -415,8 +416,8 @@ mod tests {
     #[test]
     fn capitals_in_listed_names_do_not_hide_them() {
         let listed = vec!["Home", "Bell"];
-        assert_eq!(close_icon_names("Hom", listed.clone(), 3), ["Home"]);
-        assert_eq!(close_icon_names("home", listed, 3), ["Home"]);
+        assert_eq!(close_names("Hom", listed.clone(), 3), ["Home"]);
+        assert_eq!(close_names("home", listed, 3), ["Home"]);
     }
 
     #[test]

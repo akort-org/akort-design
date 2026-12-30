@@ -171,8 +171,10 @@ fn a_gradient_mixes_in_a_space_of_its_own() {
     let word = |field: &str| only_paint(&wire).field(field).and_then(KiwiValue::as_str);
     assert_eq!(word("interpolationColorSpace"), Some("OKLAB"));
     assert_eq!(word("interpolationHueMethod"), Some("SHORTER"));
-    // Figma's exports mix in the space of the document, whatever the paint says.
-    assert_eq!(reported(row, &[]), []);
+    // Figma's exports mix in the space of the document, whatever the paint says; so do we, and say it.
+    let found = reported(row, &[]);
+    let codes: Vec<&str> = found.iter().map(|(code, _)| code.as_str()).collect();
+    assert_eq!(codes, ["GradientInterpolationNotDrawn"]);
 
     for (space, hue) in [
         ("oklch", "longer"),

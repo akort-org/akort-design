@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use akort_design::assets::ValidationMode;
 use akort_design::engine::{
     DesignEngine, DesignEngineConfig, MatrixSweepOptions, RenderRequest, WatchChanges, WatchConfig,
-    decode_png_rgba_budgeted,
+    WatchStep, WatchTickResult, WorkspaceWatcher, decode_png_rgba_budgeted,
 };
 use akort_design::error::DesignError;
 use akort_design::fixtures;
@@ -441,6 +441,148 @@ fn watcher_detects_add_modify_remove_and_ignores_akort_cache() {
         .expect("final idle tick");
     assert!(final_idle.changes.is_empty());
     assert!(final_idle.artifact.is_none());
+}
+
+const WATCH_TOKENS: &str = "tokens \"Theme\" modes=[dark] {\n  color bg.card = #161a22\n}\n";
+const WATCH_SCREEN: &str =
+    "use \"tokens/t.akd\" as t\n\nartboard \"Home\" id=\"home\" w=80 h=60 fill=$t.bg.card {\n}\n";
+
+struct Watched {
+    dir: TempDir,
+    engine: DesignEngine,
+    watcher: WorkspaceWatcher,
+}
+
+impl Watched {
+    fn unscanned(files: &[(&str, &str)]) -> Self {
+        let dir = TempDir::new().expect("tempdir");
+        for (path, text) in files {
+            write_workspace_file(dir.path(), path, text.as_bytes());
+        }
+        let engine = DesignEngine::new(dir.path()).expect("engine");
+        let config = WatchConfig::new("screens/home.akd");
+        let watcher = WorkspaceWatcher::unscanned(config, &engine.config().limits);
+        Self {
+            dir,
+            engine,
+            watcher,
+        }
+    }
+
+    fn save(&self, path: &str, text: &str) {
+        write_workspace_file(self.dir.path(), path, text.as_bytes());
+    }
+
+    fn step(&mut self) -> WatchStep {
+        self.engine.watch_step(&mut self.watcher, None, None)
+    }
+
+    #[track_caller]
+    fn recompiles(&mut self) -> WatchTickResult {
+        let tick = match self.step() {
+            WatchStep::Recompiled(tick) => tick,
+            other => panic!("expected a compile: {other:?}"),
+        };
+        assert!(tick.artifact.is_some());
+        self.stays_idle();
+        tick
+    }
+
+    #[track_caller]
+    fn fails_once(&mut self) -> DesignError {
+        let err = match self.step() {
+            WatchStep::Failed(err) => err,
+            other => panic!("expected a failure: {other:?}"),
+        };
+        self.stays_idle();
+        err
+    }
+
+    #[track_caller]
+    fn stays_idle(&mut self) {
+        for _ in 0..3 {
+            let step = self.step();
+            assert!(matches!(step, WatchStep::Idle), "{step:?}");
+        }
+    }
+}
+
+#[test]
+fn watch_step_reports_a_broken_file_once_and_sees_every_later_save() {
+    let mut watched = Watched::unscanned(&[
+        ("tokens/t.akd", WATCH_TOKENS),
+        ("screens/home.akd", WATCH_SCREEN),
+    ]);
+    let good = watched.recompiles().artifact.expect("artifact");
+
+    for (path, text) in [
+        ("screens/home.akd", WATCH_SCREEN),
+        ("tokens/t.akd", WATCH_TOKENS),
+    ] {
+        watched.save(path, "nonsense {");
+        assert!(matches!(watched.fails_once(), DesignError::Parse(_)));
+        watched.save(path, "nonsense { {");
+        assert!(matches!(watched.fails_once(), DesignError::Parse(_)));
+        watched.save(path, text);
+        let tick = watched.recompiles();
+        assert_eq!(tick.changes.modified, [path]);
+        assert_eq!(tick.artifact.expect("artifact").sha256, good.sha256);
+
+        std::fs::remove_file(watched.dir.path().join(path)).expect("remove");
+        watched.fails_once();
+        watched.save(path, text);
+        assert_eq!(watched.recompiles().changes.added, [path]);
+    }
+}
+
+#[test]
+fn watch_step_starts_on_a_broken_source_or_manifest() {
+    let mut watched = Watched::unscanned(&[
+        (MANIFEST_FILE, "name = ["),
+        ("tokens/t.akd", WATCH_TOKENS),
+        ("screens/home.akd", "nonsense {"),
+    ]);
+    let manifest = watched.fails_once().to_string();
+    assert!(manifest.contains(MANIFEST_FILE), "{manifest}");
+    watched.save(MANIFEST_FILE, "name = \"Watched\"\n");
+    assert!(matches!(watched.fails_once(), DesignError::Parse(_)));
+    watched.save("screens/home.akd", WATCH_SCREEN);
+    watched.recompiles();
+}
+
+#[test]
+fn watch_step_goes_on_after_a_scan_that_exceeds_a_limit() {
+    let mut watched = Watched::unscanned(&[
+        (
+            MANIFEST_FILE,
+            "name = \"W\"\n[limits]\nmax_project_files = 4\n",
+        ),
+        ("tokens/t.akd", WATCH_TOKENS),
+        ("screens/home.akd", WATCH_SCREEN),
+    ]);
+    watched.recompiles();
+    watched.save("extra/a.json", "{}");
+    watched.save("extra/b.json", "{}");
+    let err = watched.fails_once();
+    assert!(matches!(err, DesignError::LimitExceeded { .. }), "{err}");
+    std::fs::remove_dir_all(watched.dir.path().join("extra")).expect("remove");
+    watched.recompiles();
+}
+
+#[test]
+fn watch_tick_keeps_its_snapshot_after_an_error() {
+    let watched = Watched::unscanned(&[
+        ("tokens/t.akd", WATCH_TOKENS),
+        ("screens/home.akd", WATCH_SCREEN),
+    ]);
+    let engine = &watched.engine;
+    let config = WatchConfig::new("screens/home.akd");
+    let mut watcher = engine.watch(config).expect("watch");
+    watched.save("screens/home.akd", "nonsense {");
+    for _ in 0..2 {
+        let err = engine.watch_tick(&mut watcher, None, None);
+        assert!(matches!(err, Err(DesignError::Parse(_))), "{err:?}");
+    }
 }
 
 #[test]

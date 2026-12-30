@@ -14,6 +14,7 @@ use crate::ir::{
     ProjectProvenance, ProjectSourceIndex, SharedStyle, SourceSpan, ThemeOverlay,
     VariableCollection, VariableValue, ViewportSpec, normalize_f32,
 };
+use crate::kiwi::convert::name_stored_percent;
 use crate::layout::check_stated_matrix;
 use crate::limits::DesignLimits;
 use crate::linker::graph::ProjectGraph;
@@ -375,7 +376,7 @@ pub fn link_project_with_limits(
         node_sources: node_to_file,
     };
 
-    let document = AkDesignDocument {
+    let mut document = AkDesignDocument {
         name: graph.manifest.manifest.name.clone(),
         version,
         color_profile,
@@ -387,6 +388,7 @@ pub fn link_project_with_limits(
         preserved: graph.preservation.clone(),
         provenance: Some(provenance),
     };
+    name_stored_percent(&mut document, &limits)?;
 
     Ok(LinkedProject {
         document,

@@ -12,3 +12,4 @@ mod split_import;
 mod streaming_import_commit;
 mod sync_back_core;
 mod sync_back_edges;
+mod sync_back_older_fig;

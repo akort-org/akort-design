@@ -329,7 +329,7 @@ Each command has its own flags. See `akort-design docs check`, with the name of 
 
 ### watch ends with an error
 
-`watch` stops at the first version that does not compile. Fix the error it shows and start it again.
+A design that does not compile does not end `watch`: it shows the error once and compiles again when you save the fix. It ends only for what no save can fix: a wrong flag, a file or root that is not there at the start, `--mode` or `--set` that the design does not know, or a folder that cannot be written. With `--once`, every error ends it. Correct the command and start it again.
 
 ### interrupted transaction pending
 
@@ -341,7 +341,7 @@ A command was stopped while writing. Run `akort-design --root my-project vcs rec
 
 ## Icons, fonts and emoji
 
-These are warnings: the exit code is 0, but the picture is not what you want. `check` does not show them, so read the output of `render`.
+In `render` these are warnings: the exit code is 0, but the picture is not what you want. `check` reports unknown icons as errors, but not fonts, so read the output of `render`.
 
 ### unknown icon
 
@@ -349,7 +349,7 @@ These are warnings: the exit code is 0, but the picture is not what you want. `c
 warning[UnknownIconName] (i): unknown icon `gear`. Run `akort-design icons` to list all bundled icons.
 ```
 
-Only the bundled icons can be drawn. Search for one:
+`check` fails with the same text (`unknown-icon-name`). Only the bundled icons can be drawn. Search for one:
 
 ```bash
 akort-design icons settings

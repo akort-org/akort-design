@@ -22,6 +22,7 @@ mod node_export;
 mod node_import;
 mod older_import;
 mod older_text;
+mod opacity_units;
 mod override_paths;
 pub(crate) mod page_layers;
 mod paints;
@@ -66,7 +67,9 @@ pub use legacy_upgrade::{
     estimate_sidecar_json_parse_peak_bytes, upgrade_legacy_preserved_envelope_with_budget,
 };
 pub(crate) use older_import::{lost_thumbnails, moved_components};
+pub(crate) use opacity_units::name_stored_percent;
 pub(crate) use paints::RawStylePaintDecoder;
+pub(crate) use path_encode::parse_svg_path_strict;
 pub(crate) use raw_match::match_preserved_stroke_geometry_with_reader;
 pub(crate) use render_only::{RenderOnlyDocument, import_fig_for_render};
 pub(crate) use stroke_fresh::{

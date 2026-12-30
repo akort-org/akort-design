@@ -572,17 +572,18 @@ pub(super) fn apply_matching_overrides(
 }
 
 fn parse_variant_pairs(name: &str) -> BTreeMap<String, String> {
-    let mut map = BTreeMap::new();
-    for part in name.split(',') {
-        if let Some((k, v)) = part.split_once('=') {
-            let key = k.trim();
-            let val = v.trim();
-            if !key.is_empty() {
-                map.insert(key.to_owned(), val.to_owned());
-            }
-        }
-    }
-    map
+    variant_name_parts(name)
+        .filter_map(|(_, pair)| pair)
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect()
+}
+
+/// The comma-separated parts of a variant name, each with the key and value that selection reads from it, if any.
+pub(crate) fn variant_name_parts(name: &str) -> impl Iterator<Item = (&str, Option<(&str, &str)>)> {
+    name.split(',').map(|part| {
+        let pair = part.split_once('=').map(|(k, v)| (k.trim(), v.trim()));
+        (part.trim(), pair.filter(|(key, _)| !key.is_empty()))
+    })
 }
 
 pub(super) fn select_component_variant<'a>(

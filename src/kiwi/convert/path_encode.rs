@@ -35,7 +35,7 @@ pub(super) fn encode_commands_blob(path: &str) -> DesignResult<Vec<u8>> {
 ///
 /// `Ok(None)` means the path is well formed but draws nothing: empty, only close commands (the
 /// decoded form of an empty wire blob), or only moves.
-pub(super) fn parse_svg_path_strict(path: &str) -> DesignResult<Option<Path>> {
+pub(crate) fn parse_svg_path_strict(path: &str) -> DesignResult<Option<Path>> {
     if path
         .bytes()
         .all(|b| b.is_ascii_whitespace() || matches!(b, b'Z' | b'z'))

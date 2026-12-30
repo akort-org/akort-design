@@ -585,7 +585,7 @@ fn export_one_node(
     let older = match &raw_pair {
         Some((raw_nc, _)) if text_level < TEXT_LEVEL => {
             let stored = project(raw_nc, s.blobs)?;
-            older_text::completed(node, &stored, text_level, c.related_props)
+            older_text::completed(node, &stored, text_level, c.related_props, s.diagnostics)
         }
         _ => None,
     };

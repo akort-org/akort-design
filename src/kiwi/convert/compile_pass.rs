@@ -637,11 +637,7 @@ fn compile_message(
         .map(|p| WireStoreReader::open(schema, &p.wire_store, budget, limits))
         .transpose()?;
     let in_percent = opacity_units::with_percent_variables(doc, budget, diagnostics)?;
-    let with_forms = faded_colors::with_faded_variables(in_percent, budget, diagnostics)?;
-    let doc = with_forms.as_ref();
-    let with_colors = page_background::with_colors(doc, &effective_pages, diagnostics)?;
-    let effective_pages: &[PageMeta] = &with_colors;
-    let wctx = WireCtx {
+    let stored = WireCtx {
         doc,
         preserved,
         reader: wire_reader.as_ref(),
@@ -649,6 +645,11 @@ fn compile_message(
         budget,
         limits,
     };
+    let with_forms = faded_colors::with_faded_variables(in_percent, &stored, diagnostics)?;
+    let doc = with_forms.as_ref();
+    let with_colors = page_background::with_colors(doc, &effective_pages, diagnostics)?;
+    let effective_pages: &[PageMeta] = &with_colors;
+    let wctx = WireCtx { doc, ..stored };
     let mut splicer = WireMessageSplicer::new(budget)?;
     write_header_fields(&wctx, &mut splicer)?;
     let mut pending = PendingNodeEmissions::new(budget, limits.max_node_changes)?;
@@ -893,6 +894,7 @@ fn compile_message(
             state.emitted_guids,
             budget,
             limits,
+            state.diagnostics,
         )?;
         let roots = in_stored_order(&placement.unplaced_roots, ic_guid, &export_ctx);
         export_root_subtrees(&roots, ic_guid, next_idx, &export_ctx, &mut state)?;

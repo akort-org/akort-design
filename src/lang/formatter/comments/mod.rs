@@ -4,6 +4,7 @@
 //! parsed to an outline of statements, each comment is bound to a statement of the source, and the
 //! same statement of the printed text gets it. What comes out is checked before it is returned.
 
+mod moved;
 mod placement;
 mod tree;
 mod weave;
@@ -18,11 +19,15 @@ use crate::lang::parser::parse_source_with_limits;
 use crate::lang::parser::syntax::parse_with_syntax;
 use crate::limits::DesignLimits;
 
-use self::placement::place_comments;
-use self::tree::StatementTree;
+pub(crate) use self::moved::{MovedNodes, MovedTexts, print_moved};
+use self::placement::{Target, place_comments};
+use self::tree::{Names, StatementTree};
 use self::weave::weave;
 use super::paint_order::PaintOrder;
 use super::{AkDesignFormatter, print_module};
+
+const REPLACED: &str = "a later declaration replaces the one that this comment belongs to";
+const CHANGES_DESIGN: &str = "a comment would change the design";
 
 /// A printed module and what it says when it is read again.
 pub(crate) struct Formatted {
@@ -71,21 +76,23 @@ pub(crate) fn format_checked(
     let (printed_module, printed_syntax) = parse_with_syntax(&printed, file, mode, limits)?;
     let from = StatementTree::new(source_syntax.statements);
     let to = StatementTree::new(printed_syntax.statements);
-    let placed = place_comments(source, &comments, &from, &to).map_err(|at| {
-        let line = source[..at].matches('\n').count() + 1;
-        let reason = "a later declaration replaces the one that this comment belongs to";
-        refusal(module, line, reason)
-    })?;
-    let text = weave(&printed, &to, placed);
+    let target = Target {
+        tree: &to,
+        names: Names::Same,
+    };
+    let placed = place_comments(source, &comments, &from, &[target], |_| 0)
+        .map_err(|at| refusal(module, line_of(source, at), REPLACED))?;
+    let text: String = placed
+        .into_iter()
+        .map(|own| weave(&printed, &to, own))
+        .collect();
 
-    check_same_comments(source, &comments, &text, module, limits)?;
+    check_same_comments(source, &comments, &[(&module.rel_path, &text)], limits)?
+        .map_err(|(line, reason)| refusal(module, line, reason))?;
     let reparsed = parse_source_with_limits(&text, file, mode, limits)?;
     check_same_meaning(module, &reparsed)?;
-    if reparsed.document != printed_module.document
-        || reparsed.slots != printed_module.slots
-        || reparsed.slot_fills != printed_module.slot_fills
-    {
-        return Err(refusal(module, 1, "a comment would change the design"));
+    if !is_same_design(&printed_module, &reparsed) {
+        return Err(refusal(module, 1, CHANGES_DESIGN));
     }
     Ok(Formatted {
         text,
@@ -106,31 +113,47 @@ fn is_line_comment(comment: &str) -> bool {
     comment.starts_with("//")
 }
 
+fn line_of(source: &str, at: usize) -> usize {
+    source[..at].matches('\n').count() + 1
+}
+
+/// Whether `texts`, each with its file, hold every comment of `source` once; else a line and a reason.
 fn check_same_comments(
     source: &str,
     comments: &[Range<usize>],
-    text: &str,
-    module: &ParsedModule,
+    texts: &[(&str, &str)],
     limits: &DesignLimits,
-) -> DesignResult<()> {
+) -> DesignResult<Result<(), (usize, &'static str)>> {
     let mut left: BTreeMap<&str, usize> = BTreeMap::new();
-    let written = comment_spans(text, Some(&module.rel_path), limits)?;
-    for span in &written {
-        *left.entry(comment_text(&text[span.clone()])).or_default() += 1;
+    let mut written = 0;
+    for &(file, text) in texts {
+        for span in comment_spans(text, Some(file), limits)? {
+            *left.entry(comment_text(&text[span])).or_default() += 1;
+            written += 1;
+        }
     }
     for span in comments {
         match left.get_mut(comment_text(&source[span.clone()])) {
             Some(count) if *count > 0 => *count -= 1,
             _ => {
-                let line = source[..span.start].matches('\n').count() + 1;
-                return Err(refusal(module, line, "this comment would get lost"));
+                let line = line_of(source, span.start);
+                return Ok(Err((line, "this comment would get lost")));
             }
         }
     }
-    if written.len() != comments.len() {
-        return Err(refusal(module, 1, "a comment would be written twice"));
+    if written != comments.len() {
+        return Ok(Err((1, "a comment would be written twice")));
     }
-    Ok(())
+    Ok(Ok(()))
+}
+
+/// Whether two texts of one module, with and without comments, say the same.
+fn is_same_design(bare: &ParsedModule, woven: &ParsedModule) -> bool {
+    bare.document == woven.document
+        && bare.slots == woven.slots
+        && bare.slot_fills == woven.slot_fills
+        && use_list(bare) == use_list(woven)
+        && bare.preservation_ref == woven.preservation_ref
 }
 
 fn check_same_meaning(module: &ParsedModule, reparsed: &ParsedModule) -> DesignResult<()> {
@@ -153,14 +176,9 @@ fn check_same_meaning(module: &ParsedModule, reparsed: &ParsedModule) -> DesignR
             return Err(refusal(module, line, &reason));
         }
     }
-    let uses = |module: &ParsedModule| {
-        let mut uses: Vec<_> = module.uses.iter().map(use_words).collect();
-        uses.sort_unstable();
-        uses
-    };
     let is_same = old.nodes.len() == new.nodes.len()
         && (old == new || without_nodes(old) == without_nodes(new))
-        && uses(module) == uses(reparsed)
+        && use_list(module) == use_list(reparsed)
         && slot_names(module) == slot_names(reparsed)
         && module.preservation_ref == reparsed.preservation_ref;
     if !is_same {
@@ -213,8 +231,14 @@ fn slot_names(module: &ParsedModule) -> BTreeSet<(&NodeId, &str)> {
     declared.chain(filled).chain(loose).collect()
 }
 
-fn use_words(decl: &UseDecl) -> (String, String) {
-    (decl.alias.clone(), decl.module_path.clone())
+fn use_words(decl: &UseDecl) -> (&str, &str) {
+    (&decl.alias, &decl.module_path)
+}
+
+fn use_list(module: &ParsedModule) -> Vec<(&str, &str)> {
+    let mut uses: Vec<_> = module.uses.iter().map(use_words).collect();
+    uses.sort_unstable();
+    uses
 }
 
 fn refusal(module: &ParsedModule, line: usize, reason: &str) -> DesignError {

@@ -61,14 +61,27 @@ fn format_loaded(
     limits: &DesignLimits,
     as_written: &BTreeSet<NodeId>,
 ) -> DesignResult<Formatted> {
-    let rel_path = &loaded.rel_path;
+    let source = read_unchanged(fs, &loaded.rel_path, &loaded.sha256, limits)?;
+    format_checked(&source, &loaded.parsed, mode, limits, as_written)
+}
+
+/// Reads the source of a module that was loaded with the digest `sha256`.
+///
+/// # Errors
+/// Returns [`DesignError::Merge`] if the file has another digest now, and read errors.
+pub(super) fn read_unchanged(
+    fs: &dyn WorkspaceFs,
+    rel_path: &str,
+    sha256: &str,
+    limits: &DesignLimits,
+) -> DesignResult<String> {
     let source = fs.read_to_string(rel_path, limits.max_source_bytes)?;
-    if sha256_hex(source.as_bytes()) != loaded.sha256 {
+    if sha256_hex(source.as_bytes()) != sha256 {
         return Err(DesignError::Merge(format!(
-            "file `{rel_path}` changed while it was being formatted"
+            "file `{rel_path}` changed after it was loaded; nothing was written"
         )));
     }
-    format_checked(&source, &loaded.parsed, mode, limits, as_written)
+    Ok(source)
 }
 
 fn state_printed(graph: &mut ProjectGraph, rel_path: &str, module: ParsedModule) {
@@ -153,4 +166,28 @@ fn drawn_order(
         }
     }
     Ok(order)
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::fs::JailedFs;
+
+    #[test]
+    fn a_source_that_changed_after_loading_is_refused() {
+        let dir = TempDir::new().unwrap();
+        let fs = JailedFs::new(dir.path()).unwrap();
+        let read = |sha256: &str| read_unchanged(&fs, "a.akd", sha256, &DesignLimits::default());
+        let loaded = "// one\n";
+        std::fs::write(dir.path().join("a.akd"), loaded).unwrap();
+        let sha256 = sha256_hex(loaded.as_bytes());
+        assert_eq!(read(&sha256).unwrap(), loaded);
+
+        std::fs::write(dir.path().join("a.akd"), "// two\n").unwrap();
+        let err = read(&sha256).unwrap_err();
+        assert!(matches!(&err, DesignError::Merge(_)), "{err}");
+        assert!(err.to_string().contains("a.akd"), "{err}");
+    }
 }

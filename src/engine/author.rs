@@ -26,7 +26,7 @@ use crate::split_io::split_import::{
     plan_single_file_import_with_budget, split_import_with_budget,
 };
 use crate::split_io::sync_back::sync_back_with_budget;
-use crate::split_io::{extract_component_with_limits, plan_project_gitignore, unreadable_texts};
+use crate::split_io::{Extraction, plan_project_gitignore, unreadable_texts};
 use crate::traits::DesignFormatter as _;
 use crate::variables::{
     TokenExportFormat, enumerate_mode_matrices, export_tokens_with_overlay, resolve_tokens,
@@ -35,7 +35,7 @@ use crate::variables::{
 use super::filter::{
     collect_overlap_scope_occurrence_ids, lint_scope, resolve_split_project_node_id,
 };
-use super::format::format_modules;
+use super::format::{format_modules, read_unchanged};
 use super::load::{is_fig_path, parse_mode_for_validation};
 use super::{
     CheckReport, CommitReport, CompileFigOptions, CompiledFigBytes, DesignEngine, FormatReport,
@@ -244,16 +244,19 @@ impl DesignEngine {
                 &peeked,
             )?;
             let target_node_id = resolve_split_project_node_id(&split_project, node_id);
-            let formatter = AkDesignFormatter::new();
-            let plan = extract_component_with_limits(
+            let limits = &peeked.effective_limits;
+            let extraction = Extraction::new(
                 &split_project,
                 &target_node_id,
                 target_kebab_path,
                 pascal_name,
                 &existing_digests,
-                &formatter,
-                &peeked.effective_limits,
+                limits,
             )?;
+            let fs = self.fs_for_limits(limits)?;
+            let (owner, sha256) = extraction.owner_file();
+            let source = read_unchanged(&fs, owner, sha256, limits)?;
+            let plan = extraction.into_edit_plan_with_comments(&source, limits)?;
             Ok((plan, effective_budget, peeked))
         })?;
 

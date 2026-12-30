@@ -3,7 +3,7 @@
 use crate::error::DesignResult;
 use crate::ir::{
     BlendMode, EffectKind, GlassEffect, NodeId, NodeKind, NodeRecord, OccurrenceId, Paint,
-    PaintKind, ProgressiveBlur, Transform2D, is_glass_effect,
+    PaintKind, ProgressiveBlur, Transform2D, has_visible_glass,
 };
 use crate::raster::effects::is_upright_glass;
 use crate::raster::exact::glass::GlassParams;
@@ -257,11 +257,8 @@ pub(super) fn collect_glass_effects(
     shape: &mut ShapePath,
     frame: NodeFrame,
 ) -> DesignResult<Vec<GlassSpec>> {
-    let has_glass = node
-        .effects
-        .iter()
-        .any(|e| e.visible && is_glass_effect(&e.kind));
-    if !has_glass {
+    // A kind that draws no glass is reported by `report_undrawn_glass`.
+    if !node.kind.draws_glass() || !has_visible_glass(&node.effects) {
         return Ok(Vec::new());
     }
     let outline = if node.kind == NodeKind::BooleanOperation {

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::{ColorRgba, EffectKind, PropertyValue, UnknownEffectRaw};
+use crate::ir::{ColorRgba, Effect, EffectKind, PropertyValue, UnknownEffectRaw};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum EffectValue {
@@ -426,6 +426,12 @@ impl GlassEffect {
 /// Whether an effect kind is Figma's `GLASS` effect.
 pub fn is_glass_effect(kind: &EffectKind) -> bool {
     matches!(kind, EffectKind::Exotic { kind, .. } if kind == "GLASS")
+}
+
+/// Whether `effects` hold a glass that is not hidden.
+pub(crate) fn has_visible_glass(effects: &[Effect]) -> bool {
+    let mut effects = effects.iter();
+    effects.any(|effect| effect.visible && is_glass_effect(&effect.kind))
 }
 
 /// Variant of Figma's `NOISE` effect.

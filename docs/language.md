@@ -460,7 +460,11 @@ At most 16 textures are drawn per node.
 | `frost` | background blur, in px | 0 |
 | `bevel`, `reflection` | extra rim and reflection; approximated, with a warning | 0 |
 
-Glass refracts whatever is behind the node, so give the node a transparent fill and place something under it. SVG export doesn't support glass, noise, texture, or background blur, and warns when it leaves them out.
+Glass refracts whatever is behind the node, so give the node a transparent fill and place something under it.
+
+Glass isn't drawn on `text`, `text-path`, or `icon`. It is preserved in the `.fig`, and `check` warns with `glass-not-drawn` and `render` with `GlassNotDrawn`. Put the glass on a frame or shape behind the text or icon instead.
+
+SVG export doesn't support glass, noise, texture, or background blur, and warns when it leaves them out.
 
 ### Raw effects: effect-exotic
 `effect-exotic "KIND" kiwi("<base64>")`, or `{ ... }` or `null` as payload. Import writes this for effects that have no keyword of their own. Don't write it by hand.

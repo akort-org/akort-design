@@ -2,8 +2,8 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, ColorRgba, EllipseArc, LayerOverride, MAX_BLUR_RADIUS,
-    NodeId, NodeKind, NodeRecord, OccurrenceId, OverrideValue, Paint, PaintKind,
+    AkDesignDocument, CapabilityDiagnostic, ColorRgba, EllipseArc, InstanceOverride, LayerOverride,
+    MAX_BLUR_RADIUS, NodeId, NodeKind, NodeRecord, OccurrenceId, OverrideValue, Paint, PaintKind,
     ResolvedStyleSnapshot, ResolvedView, SizingMode, SourceId, Stroke, TextAutoResize, TextData,
     TextStyle,
 };
@@ -450,23 +450,29 @@ fn source_segment(node: &NodeRecord) -> &str {
         .map_or(node.id.as_str(), SourceId::as_str)
 }
 
-fn font_layers(instance: &NodeRecord) -> impl Iterator<Item = (&str, &LayerOverride)> {
-    instance
-        .instance_overrides
-        .iter()
-        .filter_map(|ov| match &ov.value {
-            OverrideValue::Layer(layer) if layer.font.is_some() => {
-                Some((ov.target_path.as_str(), &**layer))
-            }
-            _ => None,
-        })
+fn font_layer(ov: &InstanceOverride) -> Option<&LayerOverride> {
+    match &ov.value {
+        OverrideValue::Layer(layer) if layer.font.is_some() => Some(layer),
+        _ => None,
+    }
 }
 
-/// Font overrides that reach `occ_id`, innermost instance first so that applying them in order lets the outer one win.
+/// Font overrides that reach `occ_id`, in the order of [`matching_overrides`].
 fn matching_font_layers<'a>(
     resolved: &'a ResolvedView,
     occ_id: &OccurrenceId,
 ) -> Vec<&'a LayerOverride> {
+    let found = matching_overrides(resolved, occ_id, |ov| font_layer(ov).is_some());
+    let layers = found.into_iter().filter_map(|(_, ov)| font_layer(ov));
+    layers.collect()
+}
+
+/// The wanted overrides that reach `occ_id`, each with its instance; innermost instance first so that applying them in order lets the outer one win.
+pub(crate) fn matching_overrides<'a>(
+    resolved: &'a ResolvedView,
+    occ_id: &OccurrenceId,
+    is_wanted: impl Fn(&InstanceOverride) -> bool,
+) -> Vec<(&'a NodeRecord, &'a InstanceOverride)> {
     let chain: Vec<&'a NodeRecord> =
         std::iter::successors(resolved.instances.get(occ_id), |inst| {
             resolved.instances.get(inst.parent.as_ref()?)
@@ -480,7 +486,7 @@ fn matching_font_layers<'a>(
     let is_instance = |node: &NodeRecord| node.kind == NodeKind::Instance;
     if !ancestors
         .iter()
-        .any(|node| is_instance(node) && font_layers(node).next().is_some())
+        .any(|node| is_instance(node) && node.instance_overrides.iter().any(&is_wanted))
     {
         return Vec::new();
     }
@@ -515,9 +521,10 @@ fn matching_font_layers<'a>(
             })
         };
         matched.extend(
-            font_layers(node)
-                .filter(|(path, _)| reaches_leaf(path))
-                .map(|(_, layer)| layer),
+            node.instance_overrides
+                .iter()
+                .filter(|ov| is_wanted(ov) && reaches_leaf(&ov.target_path))
+                .map(|ov| (node, ov)),
         );
         target = node;
         wrappers.clear();

@@ -410,6 +410,24 @@ warning[MissingGlyphTofu] (a/t): font family 'Inter' (face 'inter-regular#0') is
 
 The font doesn't include one of the characters. Choose a font family that does. For text with emoji, this warning can appear even when the emoji rendered correctly, so check the image.
 
+### warning GlassNotDrawn
+
+```text
+warning[GlassNotDrawn] (hello): `glass` is kept for the .fig file but not drawn on text; put it on a frame or shape behind the text instead
+```
+
+`check` reports the same as `glass-not-drawn`. Glass needs the outline of a frame or shape, so it isn't drawn on `text`, `text-path`, or `icon`.
+
+```akd-fragment
+// wrong
+text "Hello" id="hello" size=14 { glass depth=20 }
+// right
+frame "Pane" id="pane" w=120 h=40 radius=12 {
+  glass depth=20
+  text "Hello" id="hello" x=12 y=10 size=14
+}
+```
+
 ### the GPU is not used
 
 `GpuFallbackToCpu` means no usable GPU was found, so the CPU rendered the image. Use `--backend cpu` to choose the CPU directly and avoid the warning. `--backend gpu` fails instead of falling back.

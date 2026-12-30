@@ -31,6 +31,7 @@ mod render_limits;
 pub mod render_pool;
 pub mod render_session;
 mod resolve;
+mod undrawn_glass;
 
 pub use crate::assets::png_budget::decode_png_rgba_budgeted;
 pub use cache::{

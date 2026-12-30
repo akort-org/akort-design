@@ -15,7 +15,8 @@ const GRADIENT: (&str, &str) = (
     "gradient-interpolation-not-drawn",
 );
 const PROP: (&str, &str) = ("OverridePropertyMissing", "override-property-missing");
-const ALL: [(&str, &str); 6] = [PROP, TARGET, HIDDEN, FIELD, TOKEN, GRADIENT];
+const GLASS: (&str, &str) = ("GlassNotDrawn", "glass-not-drawn");
+const ALL: [(&str, &str); 7] = [PROP, TARGET, HIDDEN, FIELD, TOKEN, GRADIENT, GLASS];
 
 const TOKENS: &str = r#"tokens "T" modes=[light, dark] {
     float half = 0.5
@@ -415,6 +416,63 @@ fn an_undrawn_gradient_interpolation_is_a_warning() {
     only(&source("hue=longer"), GRADIENT, "s.r");
     assert_eq!(reported(&source("interpolation=default hue=shorter")), []);
     assert_eq!(reported(&source("")), []);
+}
+
+#[test]
+fn glass_on_a_text_or_an_icon_is_a_warning() {
+    let text = |body: &str| format!("text \"x\" id=\"s.t\" size=14 fill=#000000 {{ {body} }}");
+    let source = design("", &text("glass depth=20"));
+    assert_eq!(
+        only(&source, GLASS, "s.t"),
+        "`glass` is kept for the .fig file but not drawn on text; put it on a frame or shape behind the text instead"
+    );
+    let (_dir, engine) = project(&source);
+    let issues = checked(&engine);
+    assert_eq!(issues[0].severity, LintSeverity::Warning);
+    assert!(issues[0].line.is_some());
+    only(
+        &design("", &text("glass depth=20\nglass frost=4")),
+        GLASS,
+        "s.t",
+    );
+    let icon = r#"icon "zap" id="s.i" size=20 color=#000000 { glass depth=20 }"#;
+    let icon = only(&design("", icon), GLASS, "s.i");
+    assert!(icon.contains("behind the icon"), "{icon}");
+    let styled = design("", r#"text "x" id="s.t" size=14 fill=#000000 effect=@ice"#);
+    let styles = "styles { effect ice { glass depth=20 } }\n  artboard";
+    only(&styled.replacen("artboard", styles, 1), GLASS, "s.t");
+}
+
+#[test]
+fn glass_in_a_component_is_reported_once() {
+    let chip = CHIP.replace("fill=#000000\n", "fill=#000000 { glass depth=20 }\n");
+    let screen = r#"instance "chip" id="s.a" { override "chip.label" text="1" }
+    instance "chip" id="s.b""#;
+    only(&design(&chip, screen), GLASS, "chip.label");
+    let hidden = r#"instance "chip" id="s.a" { override "chip.label" visible=false }"#;
+    let internal = design("", hidden).replacen(
+        "artboard",
+        &format!("internal-components {{ {chip} }}\n  artboard"),
+        1,
+    );
+    let (_dir, engine) = project(&internal);
+    assert_eq!(checked(&engine).len(), 1);
+    assert_eq!(drawn(&engine, false).len(), 1);
+    assert_eq!(drawn(&engine, true), [], "the target does not show it");
+}
+
+#[test]
+fn glass_that_is_drawn_or_hidden_is_not_reported() {
+    for screen in [
+        r#"frame "F" id="s.f" w=50 h=50 { glass depth=20 }"#,
+        r#"rect "R" id="s.r" w=50 h=50 { glass depth=20 }"#,
+        r#"text "x" id="s.t" size=14 fill=#000000 { glass depth=20 visible=false }"#,
+        r#"text "x" id="s.t" size=14 fill=#000000 visible=false { glass depth=20 }"#,
+        r#"frame "F" id="s.f" w=50 h=50 visible=false {
+          text "x" id="s.t" size=14 fill=#000000 { glass depth=20 } }"#,
+    ] {
+        assert_eq!(reported(&design("", screen)), [], "{screen}");
+    }
 }
 
 #[test]

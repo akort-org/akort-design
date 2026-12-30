@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, ExpandedInstance, IgnoredInput, NodeId, OccurrenceId,
-    RenderFacts, ResolvedBindings, ResolvedView, ThemeOverlay, ViewportSpec,
+    AkDesignDocument, CapabilityDiagnostic, IgnoredInput, NodeId, RenderFacts, ResolvedBindings,
+    ResolvedView, ThemeOverlay, ViewportSpec,
 };
 use crate::layout::stored::{StoredLayoutInput, resolve_stored};
 use crate::layout::taffy_adapter::{compute_layout_of_roots, compute_world_transforms_of_roots};
@@ -16,6 +16,7 @@ use crate::text_icons::CosmicTextShaper;
 use crate::variables::resolve::{report_ignored_values, resolve_view_bindings_with_diagnostics};
 
 use super::cache::stale_stored_text_nodes;
+use super::undrawn_glass::report_undrawn_glass;
 use crate::ir::extend_diagnostics_dedup;
 
 /// The page roots to resolve; a page without an entry is left out, `None` stands for all its roots.
@@ -75,8 +76,6 @@ pub(crate) fn resolve_scoped_view(
     let (tokens, mut bindings, binding_diags) =
         resolve_view_bindings_with_diagnostics(doc, &instances, overlay)?;
     extend_diagnostics_dedup(&mut diagnostics, binding_diags);
-    let shown = scope.is_some().then_some(&instances);
-    extend_diagnostics_dedup(&mut diagnostics, ignored_input(doc, shown, uses, &limits));
     if let Some(scope) = &scope
         && bindings_are_empty(&bindings)
     {
@@ -94,6 +93,8 @@ pub(crate) fn resolve_scoped_view(
         stored_geometry: BTreeSet::new(),
         diagnostics,
     };
+    let ignored = ignored_input(doc, &resolved, scope.is_none(), uses, &limits);
+    extend_diagnostics_dedup(&mut resolved.diagnostics, ignored);
 
     let stale = stale_stored_text_nodes(doc);
     let facts = figma_render_facts(doc);
@@ -136,10 +137,11 @@ pub(crate) fn resolve_scoped_view(
     Ok(resolved)
 }
 
-/// What `doc` states and no renderer applies, for the layers in `shown` or for all of them.
+/// What `doc` states and no renderer applies, for the layers in `view` or, if it is whole, for all of them.
 fn ignored_input<'a>(
     doc: &'a AkDesignDocument,
-    shown: Option<&BTreeMap<OccurrenceId, ExpandedInstance>>,
+    view: &ResolvedView,
+    is_whole_view: bool,
     uses: OverrideUses<'a>,
     limits: &DesignLimits,
 ) -> Vec<CapabilityDiagnostic> {
@@ -147,12 +149,13 @@ fn ignored_input<'a>(
         return Vec::new();
     }
     let mut found = IgnoredInput::new(doc);
-    uses.report(doc, limits, shown.is_none(), &mut found);
-    let Some(shown) = shown else {
+    uses.report(doc, limits, is_whole_view, &mut found);
+    report_undrawn_glass(doc, Some(view), is_whole_view, &mut found);
+    if is_whole_view {
         report_ignored_values(doc, doc.nodes.values(), doc.styles.iter(), &mut found);
         return found.into_diagnostics();
-    };
-    let layers = shown.values();
+    }
+    let layers = view.instances.values();
     let ids: BTreeSet<&NodeId> = layers
         .flat_map(|inst| [Some(&inst.source_node_id), inst.component_id.as_ref()])
         .flatten()
@@ -169,6 +172,7 @@ fn ignored_input<'a>(
 pub(super) fn ignored_values(doc: &AkDesignDocument) -> Vec<CapabilityDiagnostic> {
     let mut found = IgnoredInput::new(doc);
     report_ignored_values(doc, doc.nodes.values(), doc.styles.iter(), &mut found);
+    report_undrawn_glass(doc, None, true, &mut found);
     found.into_diagnostics()
 }
 

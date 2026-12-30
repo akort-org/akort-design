@@ -18,10 +18,11 @@ pub(crate) enum IgnoredKind {
     UnknownBindField,
     TokenTypeMismatch,
     GradientInterpolationNotDrawn,
+    GlassNotDrawn,
 }
 
 impl IgnoredKind {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::OverrideTargetNotFound,
         Self::OverrideTargetNotShown,
         Self::OverridePropertyMissing,
@@ -29,6 +30,7 @@ impl IgnoredKind {
         Self::UnknownBindField,
         Self::TokenTypeMismatch,
         Self::GradientInterpolationNotDrawn,
+        Self::GlassNotDrawn,
     ];
 
     pub(crate) fn code(self) -> &'static str {
@@ -40,6 +42,7 @@ impl IgnoredKind {
             Self::UnknownBindField => "UnknownBindField",
             Self::TokenTypeMismatch => "TokenTypeMismatch",
             Self::GradientInterpolationNotDrawn => "GradientInterpolationNotDrawn",
+            Self::GlassNotDrawn => "GlassNotDrawn",
         }
     }
 
@@ -82,6 +85,9 @@ impl IgnoredKind {
             }
             Self::GradientInterpolationNotDrawn => {
                 "gradient(s) keep their colour interpolation for the .fig file, but are drawn without it"
+            }
+            Self::GlassNotDrawn => {
+                "glass effect(s) on a text or an icon are kept for the .fig file, but not drawn"
             }
         };
         format!("{count} imported {what}, e.g. in {samples}")

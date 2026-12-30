@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use tiny_skia::Path;
+use tiny_skia::{Path, Transform};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
@@ -17,6 +17,7 @@ use crate::raster::vector_outline::straddling;
 
 use super::super::blob_table::{BlobBytesLookup, BlobTable, is_finite_vector};
 use super::super::geometry::{encode_commands_blob, expand_stroke_centerline_to_commands_blob};
+use super::super::icon_outline;
 use super::super::path_encode::{
     encode_vector_network_blob, parse_svg_path_strict, push_path_segments,
 };
@@ -247,6 +248,36 @@ pub(super) fn export_node_vector_geometry(
         }
     }
     Ok(())
+}
+
+/// Writes the outline of the icon that `node` shows, filled with the paints of the node; `false` for other nodes.
+pub(super) fn export_icon_geometry(
+    nc: &mut BTreeMap<String, KiwiValue>,
+    node: &NodeRecord,
+    (width, height): (f32, f32),
+    budget: &RequestMemoryBudget,
+    blobs: &mut BlobTable<'_>,
+) -> DesignResult<bool> {
+    if !(width > 0.0 && height > 0.0) {
+        return Ok(false);
+    }
+    let Some(icon) = icon_outline::of_node(node, budget)? else {
+        return Ok(false);
+    };
+    // The network stays in the units of the icon, so that all sizes of it share one blob.
+    let network = blobs.intern(icon.network.clone())?;
+    ins(nc, "vectorData", wire_network(network, icon.size));
+    let to_layer = Transform::from_scale(width / icon.size.0, height / icon.size.1);
+    let mut fills = Vec::with_capacity(icon.areas.len());
+    for (area, rule) in &icon.areas {
+        if let Some(area) = area.clone().transform(to_layer) {
+            let mut commands = Vec::new();
+            push_path_segments(&mut commands, &area);
+            fills.push(wire_geom(rule, blobs.intern(commands)?));
+        }
+    }
+    ins(nc, "fillGeometry", KiwiValue::Array(fills));
+    Ok(true)
 }
 
 /// Whether the preserved network still says what the text says of the vertices.

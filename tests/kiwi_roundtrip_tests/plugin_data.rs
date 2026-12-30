@@ -28,7 +28,7 @@ const SOURCE: &str = r##"design "Plugin data" version=1 {
 "##;
 
 /// The same file with `edit` made to each of its nodes.
-fn edited(
+pub(crate) fn edited(
     fig: &[u8],
     edit: impl Fn(&mut std::collections::BTreeMap<String, KiwiValue>),
 ) -> Vec<u8> {
@@ -89,7 +89,7 @@ fn saved_by_figma(fig: &[u8]) -> Vec<u8> {
     })
 }
 
-fn without_plugin_data(fig: &[u8]) -> Vec<u8> {
+pub(crate) fn without_plugin_data(fig: &[u8]) -> Vec<u8> {
     edited(fig, |node| {
         node.remove("pluginData");
     })

@@ -13,18 +13,20 @@ use crate::kiwi::wire::reserve_additional;
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
 
 use super::blob_table::{push_budgeted_vec, reserve_kiwi_entry};
+use super::icon_outline;
 use super::paints::{resolve_export_image_wire_key, resolve_imported_image_hash};
 use super::wire_images::WireImages;
 use super::{
-    AKORT_FLIP_KEY, AKORT_ICON_NAME_KEY, AKORT_IMAGE_ASSET_KEY, AKORT_NODE_KIND_KEY,
-    AKORT_OVERRIDES_KEY, AKORT_PLUGIN_ID, AKORT_SEMANTIC_ID_KEY, AKORT_SLOT_NAME_KEY,
-    SHARED_PLUGIN_DATA_PREFIX,
+    AKORT_FLIP_KEY, AKORT_ICON_NAME_KEY, AKORT_ICON_OUTLINE_KEY, AKORT_IMAGE_ASSET_KEY,
+    AKORT_NODE_KIND_KEY, AKORT_OVERRIDES_KEY, AKORT_PLUGIN_ID, AKORT_SEMANTIC_ID_KEY,
+    AKORT_SLOT_NAME_KEY, SHARED_PLUGIN_DATA_PREFIX,
 };
 
-const AKORT_MANAGED_PLUGIN_KEYS: [&str; 7] = [
+const AKORT_MANAGED_PLUGIN_KEYS: [&str; 8] = [
     AKORT_SEMANTIC_ID_KEY,
     AKORT_NODE_KIND_KEY,
     AKORT_ICON_NAME_KEY,
+    AKORT_ICON_OUTLINE_KEY,
     AKORT_IMAGE_ASSET_KEY,
     AKORT_SLOT_NAME_KEY,
     AKORT_OVERRIDES_KEY,
@@ -822,6 +824,7 @@ fn plan_managed_akort_key(
     key: &str,
     existing: &[PluginDataRecord],
     node: &NodeRecord,
+    icon_outline: Option<&str>,
     preserved: Option<&PreservedFigData>,
     sha256_to_wire: &WireImages,
 ) -> ManagedPluginPlan {
@@ -834,6 +837,7 @@ fn plan_managed_akort_key(
             _ => !matches!(node.kind, NodeKind::Icon | NodeKind::Image),
         },
         (AKORT_ICON_NAME_KEY, Some(p)) => node.icon_name.as_deref() == Some(p),
+        (AKORT_ICON_OUTLINE_KEY, Some(p)) => icon_outline == Some(p),
         (AKORT_IMAGE_ASSET_KEY, Some(p)) => {
             let imported = preserved.map_or_else(
                 || p.to_ascii_lowercase(),
@@ -859,6 +863,7 @@ fn plan_managed_akort_key(
             _ => None,
         },
         AKORT_ICON_NAME_KEY => node.icon_name.clone(),
+        AKORT_ICON_OUTLINE_KEY => icon_outline.map(str::to_owned),
         AKORT_IMAGE_ASSET_KEY => node
             .image_asset
             .as_deref()
@@ -891,12 +896,15 @@ pub(super) fn export_node_plugins(
     let existing = preserved
         .and_then(|p| p.plugin_data.get(&guid))
         .map_or(&[][..], Vec::as_slice);
+    let icon = icon_outline::of_node(node, budget)?;
+    let icon_outline = icon.as_ref().map(|icon| icon.network_digest.as_str());
     let mut plans: [ManagedPluginPlan; AKORT_MANAGED_PLUGIN_KEYS.len()] =
         std::array::from_fn(|i| {
             plan_managed_akort_key(
                 AKORT_MANAGED_PLUGIN_KEYS[i],
                 existing,
                 node,
+                icon_outline,
                 preserved,
                 sha256_to_wire,
             )

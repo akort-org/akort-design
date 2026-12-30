@@ -22,7 +22,7 @@ use super::instance_root::write_root_row;
 use super::text::links;
 use super::wire_images::{WireImages, names_refused_image};
 use container_flow::{ContainerFlow, InstanceChildFlows, flow_of};
-use vector_geometry::export_node_vector_geometry;
+use vector_geometry::{export_icon_geometry, export_node_vector_geometry};
 
 use super::blob_table::{
     BlobBytesLookup, BlobTable, GuidAllocator, apply_preserved_unmodeled,
@@ -749,7 +749,9 @@ fn export_one_node(
     let container = flows.resolve(doc, &item.nid, parent_node, c.limits)?;
     export_node_layout_and_shapes(&mut nc, &step, container, raw_ref, c, s);
     emit_grid_child_align(&mut nc, node)?;
-    if let Some(vd) = &node.vector {
+    if !export_icon_geometry(&mut nc, node, (out_w, out_h), budget, s.blobs)?
+        && let Some(vd) = &node.vector
+    {
         export_node_vector_geometry(
             &mut nc,
             node,

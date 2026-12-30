@@ -18,11 +18,11 @@ struct DocIndex<'a> {
 }
 
 impl<'a> DocIndex<'a> {
-    fn build(doc: &'a AkDesignDocument, scope_plan: &ScopeKeyPlan) -> Self {
+    fn build(doc_idx: usize, doc: &'a AkDesignDocument, scope_plan: &ScopeKeyPlan) -> Self {
         let mut stable_key_by_id = BTreeMap::new();
         let mut node_by_key = BTreeMap::new();
         for (id, node) in &doc.nodes {
-            let key = scope_plan.disambiguated_node_key(doc, id, node);
+            let key = scope_plan.disambiguated_node_key(doc_idx, doc, id, node);
             stable_key_by_id.insert(id, key.clone());
             node_by_key.insert(key, node);
         }
@@ -150,12 +150,12 @@ pub fn diff_documents(base: &AkDesignDocument, head: &AkDesignDocument) -> DiffR
         &head_norm.color_profile,
     );
 
-    let scope_plan = ScopeKeyPlan::analyze(&[&base_norm, &head_norm]);
-    normalize_doc_for_plan(&mut base_norm, &scope_plan);
-    normalize_doc_for_plan(&mut head_norm, &scope_plan);
+    let scope_plan = ScopeKeyPlan::analyze_diff(&base_norm, &head_norm);
+    normalize_doc_for_plan(0, &mut base_norm, &scope_plan);
+    normalize_doc_for_plan(1, &mut head_norm, &scope_plan);
 
-    let base_idx = DocIndex::build(&base_norm, &scope_plan);
-    let head_idx = DocIndex::build(&head_norm, &scope_plan);
+    let base_idx = DocIndex::build(0, &base_norm, &scope_plan);
+    let head_idx = DocIndex::build(1, &head_norm, &scope_plan);
 
     compare::diff_pages(&base_idx, &head_idx, &mut changes);
 
@@ -199,17 +199,17 @@ pub fn diff_document_subtrees(
     let mut head_norm = head.clone();
     head_norm.normalize();
 
-    let scope_plan = ScopeKeyPlan::analyze(&[&base_norm, &head_norm]);
-    let base_remap = normalize_doc_for_plan(&mut base_norm, &scope_plan);
-    let head_remap = normalize_doc_for_plan(&mut head_norm, &scope_plan);
+    let scope_plan = ScopeKeyPlan::analyze_diff(&base_norm, &head_norm);
+    let base_remap = normalize_doc_for_plan(0, &mut base_norm, &scope_plan);
+    let head_remap = normalize_doc_for_plan(1, &mut head_norm, &scope_plan);
 
     let mapped_base_root = base_root.map(|id| base_remap.get(id).unwrap_or(id));
     let mapped_head_root = head_root.map(|id| head_remap.get(id).unwrap_or(id));
     let (base_page_id, base_ids) = collect_subtree_ids(&base_norm, mapped_base_root);
     let (head_page_id, head_ids) = collect_subtree_ids(&head_norm, mapped_head_root);
 
-    let base_idx = DocIndex::build(&base_norm, &scope_plan);
-    let head_idx = DocIndex::build(&head_norm, &scope_plan);
+    let base_idx = DocIndex::build(0, &base_norm, &scope_plan);
+    let head_idx = DocIndex::build(1, &head_norm, &scope_plan);
 
     let mut changes = Vec::new();
 

@@ -25,7 +25,9 @@ use crate::ir::{
 use crate::kiwi::convert::{has_older_text, settle_document};
 use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::vcs::MergeEntityKey;
-use crate::vcs::scoped::{ScopeKeyPlan, display_node_summary, normalize_doc_for_plan};
+use crate::vcs::scoped::{
+    ScopeKeyPlan, display_node_summary, merge_provenance, normalize_doc_for_plan,
+};
 
 use conflict_values::{MergeState, break_reparent_cycles, merge_pages};
 use guid_reconcile::{reconcile_wire_guids, remap_theirs_branch_blobs};
@@ -36,7 +38,6 @@ use index::{
 };
 use node_fields::{clone_node_for_output, merge_three_nodes, node_semantically_equal};
 use order::reconcile_sibling_order_keys;
-use preserved_baselines::merge_provenance;
 use preserved_wire::{PreservedMergeContext, merge_preserved, merge_preserved_blobs_with_remap};
 use resources::{
     merge_code_connect, merge_collections, merge_styles, preserve_referenced_deleted_pinned_modes,
@@ -268,10 +269,10 @@ pub fn merge_scenes_with_budget_and_limits(
         &theirs_n.color_profile,
     );
 
-    let scope_plan = ScopeKeyPlan::analyze(&[&base_n, &ours_n, &theirs_n]);
-    let base_norm_remap = normalize_doc_for_plan(&mut base_n, &scope_plan);
-    let ours_norm_remap = normalize_doc_for_plan(&mut ours_n, &scope_plan);
-    let theirs_norm_remap = normalize_doc_for_plan(&mut theirs_n, &scope_plan);
+    let scope_plan = ScopeKeyPlan::analyze_merge(&base_n, &ours_n, &theirs_n);
+    let base_norm_remap = normalize_doc_for_plan(0, &mut base_n, &scope_plan);
+    let ours_norm_remap = normalize_doc_for_plan(1, &mut ours_n, &scope_plan);
+    let theirs_norm_remap = normalize_doc_for_plan(2, &mut theirs_n, &scope_plan);
     let invert = |m: &BTreeMap<NodeId, NodeId>| -> BTreeMap<NodeId, NodeId> {
         m.iter().map(|(k, v)| (v.clone(), k.clone())).collect()
     };
@@ -279,9 +280,9 @@ pub fn merge_scenes_with_budget_and_limits(
     let ours_canon_to_orig = invert(&ours_norm_remap);
     let theirs_canon_to_orig = invert(&theirs_norm_remap);
 
-    let base_idx = MergeDocIndex::build(&base_n, &scope_plan);
-    let ours_idx = MergeDocIndex::build(&ours_n, &scope_plan);
-    let theirs_idx = MergeDocIndex::build(&theirs_n, &scope_plan);
+    let base_idx = MergeDocIndex::build(0, &base_n, &scope_plan);
+    let ours_idx = MergeDocIndex::build(1, &ours_n, &scope_plan);
+    let theirs_idx = MergeDocIndex::build(2, &theirs_n, &scope_plan);
 
     let all_node_keys: BTreeSet<MergeEntityKey> = base_idx
         .by_key
@@ -934,6 +935,7 @@ pub fn merge_scenes_with_budget_and_limits(
         &base_n.provenance,
         &ours_n.provenance,
         &theirs_n.provenance,
+        &base_remap,
         &ours_remap,
         &theirs_remap,
         &surviving_ids_with_pages,

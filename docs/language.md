@@ -285,15 +285,22 @@ You can use the same paints after `fill` and `stroke`, and in styles.
 ### Gradients
 ```akd-fragment
 fill linear(#3b82f6 0, #a855f7 0.5, #ec4899 1)
-fill linear(#ffffff 0, #000000 1) transform=[0, 1, 0, -1, 0, 1]
+fill linear(#ffffff 0, #000000 1) angle=180deg
+fill angular(#3b82f6 0, #ec4899 1) angle=0deg
+stroke linear(#3b82f6 0, #ec4899 1) angle=45deg weight=2
+fill linear(#ffffff 0, #000000 1) transform=[2, 0, -0.5, 0, 1, 0]
 fill radial(#fde68a 0, #fde68a00 1) opacity=0.8
 ```
 
 - A stop is a color followed by a position from 0 to 1, not a percentage. Token stops: `$brand 0`, `$brand #3b82f6 0`, or `#3b82f6 token="brand" 0`.
-- `linear` (CSS `linear-gradient`) runs left to right. Add `transform=[0, 1, 0, -1, 0, 1]` to run top to bottom. There is no angle attribute.
+- `linear` (CSS `linear-gradient`) runs left to right. Add `angle=180deg` to run top to bottom.
+- `angle` turns `linear`, `angular` and `diamond` gradients, in fills and strokes. It takes degrees clockwise, as in CSS: `0deg` runs up, `90deg` right (the default), `180deg` down, `270deg` left. The unit `deg` is optional, so `angle=180` means the same; there are no other units.
+- Angles are measured in the unit box, which is then stretched to the size of the layer. So on a box that is not square, a diagonal `linear` goes corner to corner: `angle=135deg` equals CSS `to bottom right`, not CSS `135deg`.
+- On `angular`, `angle` is where stop 0 starts, like `from` in CSS `conic-gradient(from 0deg, ...)`. On `diamond` it turns the shape about its center.
+- `angle` on `radial` is an error, because turning it changes nothing. `angle` together with `transform` on one paint is an error too; keep one of them.
 - `radial` starts at the center and ends at the middle of each side. `diamond` covers the same distance.
-- `angular` (CSS `conic-gradient`) starts at 3 o'clock and runs clockwise.
-- `transform=[a, b, c, d, e, f]` maps the box, from 0 to 1 on both axes, to gradient space. For `linear`, position = `a*x + b*y + c`.
+- `angular` (CSS `conic-gradient`) starts at 3 o'clock and runs clockwise; `angle=0deg` starts it at 12 o'clock, as in CSS.
+- `transform=[a, b, c, d, e, f]` maps the box, from 0 to 1 on both axes, to gradient space. For `linear`, position = `a*x + b*y + c`. Use it for what an angle cannot say, such as a scale or an offset. `fmt` writes `angle=` instead wherever an angle gives exactly the same matrix, so `transform=[0, 1, 0, -1, 0, 1]` on a `linear` becomes `angle=180deg`.
 - `interpolation`: `default`, `oklab`, `oklch`, `hsl`, `srgb-linear`; `hue`: `shorter`, `longer`, `increasing`, `decreasing`. Both are preserved in the `.fig` but not rendered; `check` and `render` warn with `GradientInterpolationNotDrawn`.
 
 ### Image fills

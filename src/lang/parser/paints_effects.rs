@@ -11,6 +11,7 @@ use crate::ir::{
 use crate::lang::lexer::{Token, TokenKind};
 
 use super::Parser;
+use super::gradient_angle::GradientTurn;
 use super::primitives::{parse_blend_mode, token_desc};
 use super::syntax::FillSyntax;
 
@@ -294,6 +295,7 @@ impl<'a> Parser<'a> {
     ) -> DesignResult<Paint> {
         let paint_start = self.peek().start_byte;
         let mut paint = self.parse_paint_head(fill_syntax.as_deref_mut())?;
+        let mut turned_by = None;
         while self.is_attr_start() {
             let key_tok = self.advance().clone();
             let key = self.expect_ident_str(&key_tok)?;
@@ -302,7 +304,7 @@ impl<'a> Parser<'a> {
                 let is_solid = matches!(&paint.kind, PaintKind::Solid { .. });
                 let val_start = self.peek().start_byte;
                 let val_is_token = self.at_color_token();
-                if !self.apply_paint_attr(&mut paint, &key, &key_tok)? {
+                if !self.apply_paint_attr(&mut paint, &mut turned_by, &key, &key_tok)? {
                     return Err(self.error_at(
                         &key_tok,
                         format!("unknown paint attribute `{key}`"),
@@ -321,7 +323,7 @@ impl<'a> Parser<'a> {
                     fs.color = None;
                     fs.is_token = true;
                 }
-            } else if !self.apply_paint_attr(&mut paint, &key, &key_tok)? {
+            } else if !self.apply_paint_attr(&mut paint, &mut turned_by, &key, &key_tok)? {
                 return Err(self.error_at(
                     &key_tok,
                     format!("unknown paint attribute `{key}`"),
@@ -361,6 +363,7 @@ impl<'a> Parser<'a> {
     fn apply_paint_attr(
         &mut self,
         paint: &mut Paint,
+        turned_by: &mut Option<GradientTurn>,
         key: &str,
         key_tok: &Token,
     ) -> DesignResult<bool> {
@@ -403,7 +406,11 @@ impl<'a> Parser<'a> {
                     ));
                 }
             }
+            "angle" => self.apply_gradient_angle(paint, turned_by, key_tok)?,
             "transform" => {
+                if paint.kind.interpolation().is_some() {
+                    self.claim_gradient_turn(turned_by, GradientTurn::Transform, key_tok)?;
+                }
                 let t = self.parse_transform2d()?;
                 match &mut paint.kind {
                     PaintKind::GradientLinear { transform, .. }
@@ -565,6 +572,7 @@ impl<'a> Parser<'a> {
 
     pub(super) fn parse_stroke_directive(&mut self) -> DesignResult<Stroke> {
         let mut stroke = Stroke::default();
+        let mut turned_by = None;
         if !self.is_attr_start() {
             if self.is_color_start() {
                 stroke.paint.kind = PaintKind::Solid {
@@ -612,7 +620,7 @@ impl<'a> Parser<'a> {
                 "miter" => stroke.miter_limit = self.expect_f32("stroke miter limit")?,
                 "dash" => stroke.dash_pattern = self.parse_f32_list("stroke dash")?,
                 _ => {
-                    if !self.apply_paint_attr(&mut stroke.paint, &key, &key_tok)? {
+                    if !self.apply_paint_attr(&mut stroke.paint, &mut turned_by, &key, &key_tok)? {
                         return Err(self.error_at(
                             &key_tok,
                             format!("unknown `stroke` attribute `{key}`"),

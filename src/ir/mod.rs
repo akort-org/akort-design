@@ -15,6 +15,7 @@ pub mod diagnostics;
 pub mod documentation;
 pub(crate) mod effect_words;
 pub mod export_preset;
+pub(crate) mod gradient_angle;
 pub mod guides;
 pub mod hash;
 mod ignored_input;

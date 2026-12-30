@@ -2,6 +2,7 @@ mod color_refs;
 mod documentation;
 mod effect_words;
 mod export_presets;
+mod gradient_angle;
 mod guides;
 mod layout_text;
 mod line_height;

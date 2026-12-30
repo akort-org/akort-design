@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 
+use crate::ir::gradient_angle::AngledGradient;
 use crate::ir::{
     AspectRatio, BlendMode, ColorRgba, ComponentPropDef, ComponentPropType, ConstraintAxis,
     END_RADIUS, Effect, EffectKind, EffectValue, EffectWord, GradientStop, HUE_METHODS, HueMethod,
@@ -293,25 +294,25 @@ fn format_paint_body(out: &mut String, paint: &Paint) {
         PaintKind::GradientLinear {
             stops, transform, ..
         } => {
-            format_gradient_paint(out, "linear", stops, *transform);
+            format_gradient_paint(out, &paint.kind, "linear", stops, *transform);
             format_interpolation(out, &paint.kind);
         }
         PaintKind::GradientRadial {
             stops, transform, ..
         } => {
-            format_gradient_paint(out, "radial", stops, *transform);
+            format_gradient_paint(out, &paint.kind, "radial", stops, *transform);
             format_interpolation(out, &paint.kind);
         }
         PaintKind::GradientAngular {
             stops, transform, ..
         } => {
-            format_gradient_paint(out, "angular", stops, *transform);
+            format_gradient_paint(out, &paint.kind, "angular", stops, *transform);
             format_interpolation(out, &paint.kind);
         }
         PaintKind::GradientDiamond {
             stops, transform, ..
         } => {
-            format_gradient_paint(out, "diamond", stops, *transform);
+            format_gradient_paint(out, &paint.kind, "diamond", stops, *transform);
             format_interpolation(out, &paint.kind);
         }
         PaintKind::Image {
@@ -425,11 +426,12 @@ fn format_interpolation(out: &mut String, kind: &PaintKind) {
 
 fn format_gradient_paint(
     out: &mut String,
-    kind: &str,
+    kind: &PaintKind,
+    word: &str,
     stops: &[GradientStop],
     transform: Transform2D,
 ) {
-    let _ = write!(out, "{kind}(");
+    let _ = write!(out, "{word}(");
     for (i, stop) in stops.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
@@ -448,7 +450,13 @@ fn format_gradient_paint(
         let _ = write!(out, " {}", fmt_f32(stop.position));
     }
     out.push(')');
-    if transform != Transform2D::identity() {
+    if transform == Transform2D::identity() {
+        return;
+    }
+    let angle = AngledGradient::of(kind).and_then(|own| own.angle_of(transform));
+    if let Some(angle) = angle {
+        let _ = write!(out, " angle={}deg", fmt_f32(angle));
+    } else {
         let _ = write!(
             out,
             " transform=[{}, {}, {}, {}, {}, {}]",

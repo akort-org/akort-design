@@ -24,12 +24,15 @@ use super::utf::{guid_from_kiwi, is_unset_guid, vector_from_kiwi};
 
 mod layer;
 mod presets_and_guides;
+mod prop_names;
 mod prop_refs;
 mod visual;
 
 use layer::{LayerTarget, collect_layer_targets, layer_from_row, with_list};
 pub(super) use layer::{layer_export_error, layer_to_row_fields, text_to_row};
 use presets_and_guides::with_exports_and_guides;
+use prop_names::PropNames;
+pub(super) use prop_names::with_def_ids;
 use prop_refs::TEXT_FIELD;
 pub(super) use prop_refs::{import_component_prop_refs, swap_prop_ref, text_prop_ref};
 use visual::{merge_visual, visual_from_row};
@@ -579,6 +582,7 @@ pub(super) struct ComponentPropIdMap {
     layer_targets: BTreeMap<NodeId, LayerTarget>,
     /// The lists of the texts that a property fills, by its definition.
     prop_lists: BTreeMap<WireGuid, Vec<LineList>>,
+    names: PropNames,
 }
 
 impl ComponentPropIdMap {
@@ -741,6 +745,7 @@ impl ComponentPropIdMap {
                 }
             }
         }
+        m.names = PropNames::build(doc, &m, budget, &mut res)?;
         Ok((m, res))
     }
 }

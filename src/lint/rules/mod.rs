@@ -684,7 +684,7 @@ fn collect_covered_ranges(content_len: usize, runs: &[TextRun]) -> Vec<(usize, u
     merged
 }
 
-pub(super) fn has_uncovered_text(content: &str, runs: &[TextRun], ignore_whitespace: bool) -> bool {
+pub(crate) fn has_uncovered_text(content: &str, runs: &[TextRun], ignore_whitespace: bool) -> bool {
     if content.is_empty() {
         return false;
     }
@@ -704,7 +704,7 @@ pub(super) fn has_uncovered_text(content: &str, runs: &[TextRun], ignore_whitesp
     false
 }
 
-pub(super) fn run_covers_text(content: &str, run: &TextRun, ignore_whitespace: bool) -> bool {
+pub(crate) fn run_covers_text(content: &str, run: &TextRun, ignore_whitespace: bool) -> bool {
     let content_len = content.len();
     let start = run.start.min(content_len);
     let end = run.end.min(content_len);

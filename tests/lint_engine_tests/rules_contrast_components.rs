@@ -15,6 +15,11 @@ const PHOTO: &[u8] = include_bytes!(
 
 /// Messages of the contrast errors of a document with these top-level blocks.
 fn contrast(body: &str) -> Vec<String> {
+    contrast_as(body, LintSeverity::Error)
+}
+
+/// Messages of the contrast issues, which all have this severity.
+fn contrast_as(body: &str, severity: LintSeverity) -> Vec<String> {
     let dir = TempDir::new().expect("tempdir");
     std::fs::write(dir.path().join("photo.png"), PHOTO).expect("write image");
     let source = format!("design \"D\" version=1 {{\n{body}\n}}\n");
@@ -27,7 +32,7 @@ fn contrast(body: &str) -> Vec<String> {
     issues
         .map(|issue| {
             assert_eq!(issue.rule, RULE_WCAG_CONTRAST);
-            assert_eq!(issue.severity, LintSeverity::Error);
+            assert_eq!(issue.severity, severity);
             issue.message
         })
         .collect()
@@ -89,7 +94,7 @@ fn a_component_with_any_visible_fill_is_still_reported() {
         "fill radial(#ffffff 0, #eeeeee 1)",
     ] {
         let chip = component("", &format!("{fill}\n{LIGHT_TEXT}"));
-        assert_one(&chip, "#ffffff");
+        assert_one(&chip, "#eeeeee");
     }
 }
 
@@ -102,7 +107,7 @@ fn a_fill_from_a_token_or_a_shared_style_is_still_reported() {
     let solid = "styles {\npaint \"Surface\" fill=#eeeeee\n}";
     assert_one(&format!("{solid}\n{chip}"), "#eeeeee");
     let gradient = "styles {\npaint \"Surface\" {\nfill linear(#ffffff 0, #eeeeee 1)\n}\n}";
-    assert_one(&format!("{gradient}\n{chip}"), "#ffffff");
+    assert_one(&format!("{gradient}\n{chip}"), "#eeeeee");
 }
 
 /// The renderers take a bound colour's own alpha, so a shared fill of opacity 0 is still drawn.
@@ -128,9 +133,11 @@ fn text_on_a_filled_child_is_still_reported() {
 }
 
 #[test]
-fn text_on_an_image_without_fills_is_still_reported() {
+fn text_on_an_image_without_fills_is_undetermined() {
     let photo = format!("image \"photo.png\" id=\"photo\" w=110 h=30 {{\n{LIGHT_TEXT}\n}}");
-    assert_one(&component("", &photo), "#ffffff");
+    let found = contrast_as(&component("", &photo), LintSeverity::Info);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("contrast not determined: image"));
 }
 
 #[test]

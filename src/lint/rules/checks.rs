@@ -5,7 +5,7 @@ use crate::ir::{
     Transform2D, is_valid_spacing_grid,
 };
 use crate::layout::build_local_transform2d;
-use crate::lint::contrast;
+use crate::lint::contrast::ContrastRule;
 
 use super::{
     LintConfig, OverlapAnalysis, PIXEL_TOLERANCE, RULE_CONSISTENT_RADIUS, RULE_CONSISTENT_SPACING,
@@ -107,6 +107,7 @@ pub(crate) fn run_rules(
         })
         .collect();
     let depths = compute_depths(resolved);
+    let contrast_rule = ContrastRule::new(doc, resolved);
 
     for (occ_id, inst) in &resolved.instances {
         let node = &inst.effective_node;
@@ -579,95 +580,8 @@ pub(crate) fn run_rules(
                 ));
             }
 
-            if config.is_rule_enabled(RULE_WCAG_CONTRAST)
-                && node.opacity > 0.0
-                && !text.content.trim().is_empty()
-                && contrast::has_visible_ancestor_chain(occ_id, doc, resolved)
-                && !contrast::has_unknown_backdrop(occ_id, doc, resolved)
-            {
-                let has_uncovered = has_uncovered_text(&text.content, &text.runs, true);
-                if has_uncovered
-                    && let Some(fg) = contrast::resolve_text_foreground(occ_id, node, resolved)
-                {
-                    let (eff_fg, eff_bg) =
-                        contrast::resolve_effective_text_pair(occ_id, fg, doc, resolved);
-                    let ratio = contrast::contrast_ratio(eff_fg, eff_bg);
-                    let font_size = text.default_style.font_size;
-                    let weight = text.default_style.font.weight;
-                    let threshold = contrast::required_contrast_ratio(font_size, weight);
-                    if ratio < threshold {
-                        let size_label = if contrast::is_large_text(font_size, weight) {
-                            "large"
-                        } else {
-                            "normal"
-                        };
-                        issues.push(make_issue(
-                            RULE_WCAG_CONTRAST,
-                            LintSeverity::Error,
-                            Some(source_id),
-                            doc,
-                            source_index,
-                            format!(
-                                "Text node `{}` contrast ratio {ratio:.2}:1 is below WCAG AA {threshold:.1}:1 ({size_label} text, fg {}, bg {})",
-                                node.name,
-                                eff_fg.to_hex_string(),
-                                eff_bg.to_hex_string()
-                            ),
-                            Some(format!(
-                                "Adjust foreground or background color to achieve at least {threshold:.1}:1 contrast"
-                            )),
-                        ));
-                    }
-                }
-
-                for (run_idx, run) in text.runs.iter().enumerate() {
-                    if !run_covers_text(&text.content, run, true) {
-                        continue;
-                    }
-                    if let Some(run_fg) =
-                        contrast::resolve_run_foreground(occ_id, node, run_idx, run, resolved)
-                    {
-                        let font_size = if run.style.font_size > 0.0 {
-                            run.style.font_size
-                        } else {
-                            text.default_style.font_size
-                        };
-                        let weight = if run.style.font.weight > 0 {
-                            run.style.font.weight
-                        } else {
-                            text.default_style.font.weight
-                        };
-                        let (eff_fg, eff_bg) =
-                            contrast::resolve_effective_text_pair(occ_id, run_fg, doc, resolved);
-                        let ratio = contrast::contrast_ratio(eff_fg, eff_bg);
-                        let threshold = contrast::required_contrast_ratio(font_size, weight);
-                        if ratio < threshold {
-                            let size_label = if contrast::is_large_text(font_size, weight) {
-                                "large"
-                            } else {
-                                "normal"
-                            };
-                            issues.push(make_issue(
-                                RULE_WCAG_CONTRAST,
-                                LintSeverity::Error,
-                                Some(source_id),
-                                doc,
-                                source_index,
-                                format!(
-                                    "Text node `{}` span[{run_idx}] ({}..{}) contrast ratio {ratio:.2}:1 is below WCAG AA {threshold:.1}:1 ({size_label} text, fg {}, bg {})",
-                                    node.name,
-                                    run.start,
-                                    run.end,
-                                    eff_fg.to_hex_string(),
-                                    eff_bg.to_hex_string()
-                                ),
-                                Some(format!(
-                                    "Adjust foreground or background color of span[{run_idx}] to achieve at least {threshold:.1}:1 contrast"
-                                )),
-                            ));
-                        }
-                    }
-                }
+            if config.is_rule_enabled(RULE_WCAG_CONTRAST) {
+                contrast_rule.check(occ_id, inst, source_index, &mut issues);
             }
         }
     }

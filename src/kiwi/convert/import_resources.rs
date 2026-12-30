@@ -1,5 +1,5 @@
 //! Import of variable collections, variables and shared styles, and the names later passes look up.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::DesignResult;
 use crate::ir::{
@@ -16,6 +16,7 @@ use super::blob_table::{CaptureMode, capture_preserved_fields, push_budgeted_vec
 use super::documentation::{from_style, usage_from_kiwi};
 use super::guides::{UNREADABLE, UNREADABLE_MESSAGE, layout_guides};
 use super::import_pass::{ImportPurpose, capture_thumbnails};
+use super::opacity_units;
 use super::paints::{effect_for, paint_from_kiwi};
 use super::scene_headers::NodeDecoder;
 use super::text::text_style_from_nc;
@@ -197,6 +198,8 @@ pub(super) struct ImportResources {
     variable_slices: Vec<(WireGuid, WireNodeSlice)>,
     style_slices: Vec<(WireGuid, WireNodeSlice)>,
     diagnostics: ImportDiagnostics,
+    /// See [`opacity_units::is_plain_form`].
+    pub(super) plain_forms: BTreeSet<opacity_units::VarKey>,
 }
 
 impl ImportResources {
@@ -208,6 +211,7 @@ impl ImportResources {
             variable_slices: Vec::new(),
             style_slices: Vec::new(),
             diagnostics: ImportDiagnostics::default(),
+            plain_forms: BTreeSet::new(),
         }
     }
 
@@ -553,6 +557,10 @@ impl ImportResources {
                 .and_then(KiwiValue::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            if opacity_units::is_plain_form(&nc) {
+                self.plain_forms
+                    .insert((col_name.clone(), var_name.clone()));
+            }
             if let Some(col) = sink.doc.collections.get_mut(&col_name) {
                 col.variables.insert(
                     var_name.clone(),

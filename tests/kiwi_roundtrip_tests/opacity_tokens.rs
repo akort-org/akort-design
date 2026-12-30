@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 
 use akort_design::engine::{DesignEngine, RenderRequest};
 use akort_design::ir::{
-    AkDesignDocument, AssetStore, NodeId, ParseMode, PreservedFigData, ThemeOverlay, VariableValue,
+    AkDesignDocument, AssetStore, NodeId, ParseMode, ThemeOverlay, VariableValue,
 };
 use akort_design::kiwi::{KiwiValue, compile_fig, import_fig};
 use akort_design::lang::parse_source;
@@ -15,7 +15,7 @@ use tempfile::TempDir;
 use crate::override_keys::{Extra, fig, instance_nc, layer_nc, row, text, wire_nodes};
 use crate::preserved_roundtrip::{kv_obj, mk_guid, mk_nc, mk_pi};
 
-const SOURCE: &str = r#"design "Op" version=1 {
+pub(crate) const SOURCE: &str = r#"design "Op" version=1 {
   tokens "T" modes=[day, night] default=day {
     float half = 0.5 night=0.125
     float dim = $half
@@ -33,13 +33,13 @@ const SOURCE: &str = r#"design "Op" version=1 {
 }
 "#;
 
-fn parse(source: &str) -> AkDesignDocument {
+pub(crate) fn parse(source: &str) -> AkDesignDocument {
     let parsed = parse_source(source, None, ParseMode::Strict);
     parsed.expect("parse").document
 }
 
 /// Fields of a stored variable or layer by its name.
-fn named<'a>(nodes: &'a BTreeMap<(u32, u32), KiwiValue>, name: &str) -> &'a KiwiValue {
+pub(crate) fn named<'a>(nodes: &'a BTreeMap<(u32, u32), KiwiValue>, name: &str) -> &'a KiwiValue {
     let is_named = |node: &&KiwiValue| node.field("name").and_then(KiwiValue::as_str) == Some(name);
     nodes.values().find(is_named).expect(name)
 }
@@ -50,7 +50,7 @@ fn entries<'a>(record: &'a KiwiValue, map: &str) -> &'a [KiwiValue] {
 }
 
 /// The numbers that a stored variable has, in the order of its modes.
-fn numbers(variable: &KiwiValue) -> Vec<f32> {
+pub(crate) fn numbers(variable: &KiwiValue) -> Vec<f32> {
     let values = entries(variable, "variableDataValues").iter();
     let number = |entry: &KiwiValue| {
         let value = entry.field("variableData")?.field("value")?;
@@ -68,7 +68,7 @@ fn bound(layer: &KiwiValue, field: &str) -> Option<KiwiValue> {
     value.field("alias")?.field("guid").cloned()
 }
 
-fn opacities(doc: &AkDesignDocument) -> BTreeMap<String, f32> {
+pub(crate) fn opacities(doc: &AkDesignDocument) -> BTreeMap<String, f32> {
     let (_, bindings) = resolve_document_bindings(doc, None).expect("resolve");
     let view = akort_design::ir::ResolvedView {
         bindings,
@@ -83,14 +83,14 @@ fn opacities(doc: &AkDesignDocument) -> BTreeMap<String, f32> {
     nodes.map(opacity).collect()
 }
 
-fn engine_with(name: &str, bytes: &[u8]) -> (TempDir, DesignEngine) {
+pub(crate) fn engine_with(name: &str, bytes: &[u8]) -> (TempDir, DesignEngine) {
     let dir = TempDir::new().expect("temp dir");
     std::fs::write(dir.path().join(name), bytes).expect("write");
     let engine = DesignEngine::new(dir.path()).expect("engine");
     (dir, engine)
 }
 
-fn pixels(
+pub(crate) fn pixels(
     engine: &DesignEngine,
     file: &str,
     target: &str,
@@ -256,7 +256,7 @@ fn black() -> (&'static str, KiwiValue) {
 }
 
 /// A file as Figma writes it: `x` is 20 and gives a width of 20 and an opacity of 20 %; an instance binds `y`, 60.
-fn figma_file() -> Vec<u8> {
+pub(crate) fn figma_file() -> Vec<u8> {
     let word = KiwiValue::enum_named;
     let list = KiwiValue::Array;
     let internal = |local: u32, ty: &str, name: &str, mut fields: Extra| {
@@ -312,7 +312,7 @@ fn figma_file() -> Vec<u8> {
     )
 }
 
-fn alpha_at(pixels: &[u8]) -> u8 {
+pub(crate) fn alpha_at(pixels: &[u8]) -> u8 {
     pixels[3]
 }
 
@@ -344,26 +344,8 @@ fn a_figma_file_keeps_its_look_and_every_record_through_the_text() {
     }
 }
 
-/// Texts of level 12 and older bind the percentage of a Figma file under the key of the fraction.
 #[test]
-fn an_older_text_keeps_the_percent_of_its_file() {
-    let source = figma_file();
-    let (mut doc, assets) = import_fig(&source).expect("import");
-    for node in doc.nodes.values_mut() {
-        let fields = &mut node.variable_bindings.fields;
-        if let Some(token) = fields.remove("opacity_percent") {
-            fields.insert("opacity".to_owned(), token);
-        }
-    }
-    let mut preserved = PreservedFigData::clone(doc.preserved.as_ref().expect("envelope"));
-    preserved.text_level = 12;
-    doc.preserved = Some(preserved.into());
-    let rebuilt = compile_fig(&doc, &assets, None).expect("build again");
-    assert_eq!(wire_nodes(&rebuilt), wire_nodes(&source));
-}
-
-#[test]
-fn a_percent_form_that_was_changed_stays_a_token_of_its_own() {
+fn a_new_value_reaches_the_percent_form_and_a_taken_name_is_left_alone() {
     let fig = compile_fig(&parse(SOURCE), &AssetStore::new(), None).expect("build");
     let (mut doc, assets) = import_fig(&fig).expect("import");
     let theme = doc.collections.get_mut("T").expect("collection");
@@ -393,20 +375,4 @@ fn a_percent_form_that_was_changed_stays_a_token_of_its_own() {
     let kept = &doc.collections["T"].variables;
     assert!(kept.contains_key("half-opacity-percent"));
     assert!(!kept.contains_key("half-opacity-percent-2"));
-}
-
-#[test]
-fn a_token_that_is_no_number_is_reported() {
-    let source = r#"design "Op" version=1 {
-  tokens "T" modes=[m] { string word = "no" }
-  artboard "S" id="s" w=9 h=9 { rect "R" id="r" w=9 h=9 opacity=0.5 { bind opacity $word } }
-}"#;
-    let (_dir, engine) = engine_with("op.akd", source.as_bytes());
-    let built = engine.compile_to_fig_reported("op.akd", None, None);
-    let (_, diagnostics) = built.expect("build");
-    let found = diagnostics
-        .iter()
-        .find(|found| found.code == "OpacityBindingNotExported");
-    let found = found.unwrap_or_else(|| panic!("{diagnostics:?}"));
-    assert_eq!(found.node_id.as_deref(), Some("r"));
 }

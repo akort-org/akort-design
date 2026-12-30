@@ -7,18 +7,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, BindingField, CapabilityDiagnostic, DiagnosticList, LayerVisualOverride,
-    NodeId, OPACITY_PERCENT_KEY, OverrideValue, VariableDef, VariableType, VariableUsage,
-    VariableValue, VisualField, binding_covers_field, normalize_f32,
+    NodeId, NodeRecord, OPACITY_PERCENT_KEY, OverrideValue, VariableDef, VariableType,
+    VariableUsage, VariableValue, VisualField, WireGuid, binding_covers_field, normalize_f32,
 };
 use crate::kiwi::schema_table::KiwiValue;
-use crate::limits::RequestMemoryBudget;
+use crate::limits::{DesignLimits, RequestMemoryBudget};
 use crate::variables::resolve::{parse_token_ref_target, resolve_alias_target};
 
 use super::blob_table::rows_of;
+use super::older_import::read_records;
 use super::variables::extract_alias_guid;
 
 /// Collection and name of a variable.
-type VarKey = (String, String);
+pub(super) type VarKey = (String, String);
 
 const NAME_SUFFIX: &str = "-opacity-percent";
 
@@ -48,7 +49,7 @@ fn fraction_token(fields: &BTreeMap<String, String>) -> Option<&str> {
 }
 
 /// Whether a stored record binds its opacity to a variable.
-pub(super) fn binds_opacity(record: &KiwiValue) -> bool {
+fn binds_opacity(record: &KiwiValue) -> bool {
     ["variableConsumptionMap", "parameterConsumptionMap"]
         .into_iter()
         .filter_map(|map| record.field(map))
@@ -62,14 +63,58 @@ pub(super) fn binds_opacity(record: &KiwiValue) -> bool {
         })
 }
 
+fn bind_percent(fields: &mut BTreeMap<String, String>, token: String) {
+    fields.retain(|key, _| !binding_covers_field(key, BindingField::Opacity));
+    fields.insert(OPACITY_PERCENT_KEY.to_owned(), token);
+}
+
+/// Texts below this level name the percentage of a Figma file with the key of the fraction.
+const PERCENT_KEY_LEVEL: u32 = 13;
+
+/// Gives the bindings that an older text took from a Figma file the key for percent; others were added by hand.
+pub(crate) fn name_stored_percent(
+    doc: &mut AkDesignDocument,
+    limits: &DesignLimits,
+) -> DesignResult<()> {
+    let older = doc.preserved.as_ref();
+    let Some(preserved) =
+        older.filter(|p| p.text_level < PERCENT_KEY_LEVEL && !p.wire_store.is_empty())
+    else {
+        return Ok(());
+    };
+    let guid_of = |(id, node): (&NodeId, &NodeRecord)| {
+        fraction_token(&node.variable_bindings.fields)?;
+        let guid = node.wire_guid;
+        let guid = guid.or_else(|| preserved.source_to_wire.get(id).copied())?;
+        Some((guid, id.clone()))
+    };
+    let bound: Vec<(WireGuid, NodeId)> = doc.nodes.iter().filter_map(guid_of).collect();
+    if bound.is_empty() {
+        return Ok(());
+    }
+    let budget = RequestMemoryBudget::new(limits.max_peak_request_bytes);
+    let mut stored = Vec::new();
+    read_records(preserved, bound, &budget, limits, |id, record| {
+        if binds_opacity(record) {
+            stored.push(id);
+        }
+    })?;
+    for id in stored {
+        if let Some(node) = doc.nodes.get_mut(&id) {
+            let fields = &mut node.variable_bindings.fields;
+            if let Some(token) = fraction_token(fields).map(str::to_owned) {
+                bind_percent(fields, token);
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The document as Figma reads it: every opacity binding names a variable that holds percent.
-///
-/// `was_percent` tells whether the text of a node is older than the key for percent and meant percent.
 pub(super) fn with_percent_variables<'d>(
     doc: &'d AkDesignDocument,
     budget: &RequestMemoryBudget,
     diagnostics: &mut DiagnosticList,
-    was_percent: impl Fn(&NodeId) -> DesignResult<bool>,
 ) -> DesignResult<Cow<'d, AkDesignDocument>> {
     let mut bound = doc
         .nodes
@@ -81,31 +126,26 @@ pub(super) fn with_percent_variables<'d>(
     }
     let _copy = budget.try_reserve(size_of_val(doc) + doc.nodes.len() * NODE_BYTES)?;
     let mut forms = PercentForms::new(doc);
-    let mut tokens: Vec<(&NodeId, Option<String>)> = Vec::new();
+    let mut tokens: Vec<(&NodeId, String)> = Vec::new();
     for (id, token) in bound {
-        if was_percent(id)? {
-            tokens.push((id, Some(token.to_owned())));
-            continue;
-        }
-        let source = parse_token_ref_target(doc, token).map_err(|error| error.to_string());
-        let found = source.and_then(|key| match variable(doc, &key).map(|def| def.var_type) {
-            Some(VariableType::Float) => Ok(key),
-            _ => Err(format!("`{token}` is not a number")),
-        });
-        let form = match found {
-            Ok(key) => Some(token_of(&forms.of(key))),
-            Err(why) => {
+        // A token without a number, a `TokenTypeMismatch`, still hides the opacity of a component.
+        let kept = match parse_token_ref_target(doc, token) {
+            Ok(key)
+                if variable(doc, &key).is_some_and(|def| def.var_type == VariableType::Float) =>
+            {
+                token_of(&forms.of(key))
+            }
+            Ok(_) => token.to_owned(),
+            Err(error) => {
                 diagnostics.push(CapabilityDiagnostic {
                     code: "OpacityBindingNotExported".to_owned(),
                     node_id: Some(id.as_str().to_owned()),
-                    message: format!(
-                        "the file keeps the opacity but not its token, which has no percent form: {why}"
-                    ),
+                    message: format!("the opacity token has no percent form for the file: {error}"),
                 });
-                None
+                token.to_owned()
             }
         };
-        tokens.push((id, form));
+        tokens.push((id, kept));
     }
     let made = forms.finish(diagnostics);
     let mut out = doc.clone();
@@ -116,15 +156,71 @@ pub(super) fn with_percent_variables<'d>(
     }
     for (id, token) in tokens {
         if let Some(node) = out.nodes.get_mut(id) {
-            let fields = &mut node.variable_bindings.fields;
-            fields.retain(|key, _| !binding_covers_field(key, BindingField::Opacity));
-            fields.extend(token.map(|token| (OPACITY_PERCENT_KEY.to_owned(), token)));
+            bind_percent(&mut node.variable_bindings.fields, token);
         }
     }
     Ok(Cow::Owned(out))
 }
 
-const NODE_BYTES: usize = size_of::<NodeId>() + size_of::<crate::ir::NodeRecord>();
+const NODE_BYTES: usize = size_of::<NodeId>() + size_of::<NodeRecord>();
+
+fn form_def(
+    name: &str,
+    source: &str,
+    values_by_mode: BTreeMap<String, VariableValue>,
+) -> VariableDef {
+    VariableDef {
+        name: name.to_owned(),
+        var_type: VariableType::Float,
+        values_by_mode,
+        description: Some(description_of(source)),
+        semantic: None,
+        usage: Some(Box::new(VariableUsage {
+            scopes: Some(vec!["OPACITY".to_owned()]),
+            ..VariableUsage::default()
+        })),
+    }
+}
+
+/// Every field that an export gives the record of a percent form.
+const FORM_FIELDS: [&str; 11] = [
+    "description",
+    "guid",
+    "name",
+    "parentIndex",
+    "phase",
+    "symbolDescription",
+    "type",
+    "variableDataValues",
+    "variableResolvedType",
+    "variableScopes",
+    "variableSetID",
+];
+
+/// Whether a stored variable holds nothing that a percent form lacks; what its values say is not looked at.
+pub(super) fn is_plain_form(record: &KiwiValue) -> bool {
+    let only = |value: &KiwiValue, known: &[&str]| {
+        let fields = value.as_object();
+        fields.is_some_and(|fields| fields.keys().all(|key| known.contains(&key.as_str())))
+    };
+    let is_plain_value = |entry: &KiwiValue| {
+        let data = entry.field("variableData");
+        only(entry, &["modeID", "variableData"])
+            && data.is_some_and(|data| {
+                only(data, &["dataType", "resolvedDataType", "value"])
+                    && data.field("value").is_some_and(|value| {
+                        only(value, &["floatValue"]) || only(value, &["alias"])
+                    })
+            })
+    };
+    let name = record.field("name").and_then(KiwiValue::as_str);
+    name.is_some_and(|name| name.contains(NAME_SUFFIX))
+        && only(record, &FORM_FIELDS)
+        && record.field("symbolDescription") == record.field("description")
+        && rows_of(record.field("variableDataValues"), "entries")
+            .iter()
+            .all(is_plain_value)
+}
 
 /// The percent forms that an export needs, each made once.
 struct PercentForms<'d> {
@@ -138,7 +234,7 @@ struct PercentForms<'d> {
 
 impl<'d> PercentForms<'d> {
     fn new(doc: &'d AkDesignDocument) -> Self {
-        let stored = stored_forms(doc).into_iter();
+        let stored = stored_forms(doc, |_| true).into_iter();
         Self {
             doc,
             by_source: stored.map(|(form, source)| (source, form)).collect(),
@@ -199,17 +295,7 @@ impl<'d> PercentForms<'d> {
                 };
                 values_by_mode.insert(mode.clone(), value);
             }
-            let def = VariableDef {
-                name: form.1.clone(),
-                var_type: VariableType::Float,
-                values_by_mode,
-                description: Some(description_of(&source.1)),
-                semantic: None,
-                usage: Some(Box::new(VariableUsage {
-                    scopes: Some(vec!["OPACITY".to_owned()]),
-                    ..VariableUsage::default()
-                })),
-            };
+            let def = form_def(&form.1, &source.1, values_by_mode);
             made.push((form, def));
         }
         made
@@ -217,7 +303,10 @@ impl<'d> PercentForms<'d> {
 }
 
 /// The percent forms in `doc` that still say the same as their variable, with that variable.
-fn stored_forms(doc: &AkDesignDocument) -> BTreeMap<VarKey, VarKey> {
+fn stored_forms(
+    doc: &AkDesignDocument,
+    may_be_form: impl Fn(&VarKey) -> bool,
+) -> BTreeMap<VarKey, VarKey> {
     let mut forms: BTreeMap<VarKey, VarKey> = BTreeMap::new();
     let mut sources: BTreeSet<VarKey> = BTreeSet::new();
     for (collection, own) in &doc.collections {
@@ -226,12 +315,12 @@ fn stored_forms(doc: &AkDesignDocument) -> BTreeMap<VarKey, VarKey> {
                 continue;
             };
             let key = (collection.clone(), source.to_owned());
-            let is_form = def.description.as_deref() == Some(description_of(source).as_str())
-                && def.var_type == VariableType::Float
+            let is_form = *def == form_def(name, source, def.values_by_mode.clone())
                 && variable(doc, &key).is_some_and(|of| of.var_type == VariableType::Float);
+            let form = (collection.clone(), name.clone());
             // A second form of one variable stays a variable of its own.
-            if is_form && sources.insert(key.clone()) {
-                forms.insert((collection.clone(), name.clone()), key);
+            if is_form && may_be_form(&form) && sources.insert(key.clone()) {
+                forms.insert(form, key);
             }
         }
     }
@@ -278,9 +367,10 @@ fn says_same(form: &VariableDef, source: &VariableDef, forms: &BTreeMap<VarKey, 
 
 /// Undoes [`with_percent_variables`] on an import, so the fraction comes back exactly as it was written.
 ///
-/// A percent form that was changed in Figma, or that something else uses, stays.
-pub(super) fn restore_fractions(doc: &mut AkDesignDocument) {
-    let forms = stored_forms(doc);
+/// `plain` are the variables that hold no more than an export writes. A percent form that was changed
+/// in Figma, or that something else uses, stays.
+pub(super) fn restore_fractions(doc: &mut AkDesignDocument, plain: &BTreeSet<VarKey>) {
+    let forms = stored_forms(doc, |form| plain.contains(form));
     if forms.is_empty() {
         return;
     }

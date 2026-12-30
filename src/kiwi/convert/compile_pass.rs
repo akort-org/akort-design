@@ -636,20 +636,7 @@ fn compile_message(
         .filter(|p| !p.wire_store.is_empty())
         .map(|p| WireStoreReader::open(schema, &p.wire_store, budget, limits))
         .transpose()?;
-    let was_percent = |id: &NodeId| {
-        let Some((p, reader)) = preserved.zip(wire_reader.as_ref()) else {
-            return Ok(false);
-        };
-        let own = doc.nodes.get(id).and_then(|node| node.wire_guid);
-        let guid = own.or_else(|| p.source_to_wire.get(id).copied());
-        let Some(guid) = guid.filter(|_| p.text_level < 13) else {
-            return Ok(false);
-        };
-        let stored =
-            reader.decode_primary_node_change(schema, &p.wire_store, guid, budget, limits)?;
-        Ok(stored.is_some_and(|(record, _)| opacity_units::binds_opacity(&record)))
-    };
-    let in_percent = opacity_units::with_percent_variables(doc, budget, diagnostics, was_percent)?;
+    let in_percent = opacity_units::with_percent_variables(doc, budget, diagnostics)?;
     let doc = in_percent.as_ref();
     let wctx = WireCtx {
         doc,

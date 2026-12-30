@@ -168,11 +168,19 @@ fn adding_a_file_with_the_same_page_id_keeps_the_rename_of_the_first_page() {
                 ("screens/settings.akd", second),
             ]);
             for (ours, theirs) in [(&renamed, &added), (&added, &renamed)] {
-                let merged = merge(label, &base, ours, theirs);
                 let is_copy = std::ptr::eq(second, &copy);
-                if !is_copy || label == "linked" {
-                    assert_clean(label, &merged);
+                if is_copy && label == "fig" {
+                    // Without filenames in base.fig, an intact copy and a renamed/edited original
+                    // are indistinguishable, so merge refuses to guess silently.
+                    if let Ok(merged) = merge_scenes(&base, ours, theirs) {
+                        validate_document_invariants(&merged.document)
+                            .unwrap_or_else(|e| panic!("{label}: {e}"));
+                        assert!(!merged.conflicts.is_empty(), "{label}: must conflict");
+                    }
+                    continue;
                 }
+                let merged = merge(label, &base, ours, theirs);
+                assert_clean(label, &merged);
                 let names: Vec<&str> = merged
                     .document
                     .pages
@@ -501,6 +509,139 @@ fn copy_plus_trimmed_rename_does_not_silently_apply_edits_to_copy() {
                         label, "fig",
                         "linked merge knows every file and must produce conflicts, not error: {err}"
                     );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn intact_copy_does_not_absorb_background_edit_from_renamed_trimmed_original() {
+    let page_with_bg = |name: &str, bg: &str, inner: &str| {
+        format!(
+            "page \"{name}\" id=\"main\" bg={bg} {{\n  artboard \"screen\" id=\"screen\" w=400 h=300 {{\n{inner}\n  }}\n}}\n"
+        )
+    };
+    let two_layers = format!("{}\n{}", rect("hero", 40), rect("extra", 20));
+    let orig = page_with_bg("Home", "#111111", &two_layers);
+    let trimmed_renamed = page_with_bg("Home revised", "#111111", &rect("hero", 40));
+    let edited_bg = page_with_bg("Home", "#336699", &two_layers);
+
+    for (label, load) in LOADERS {
+        let base = load(&[("screens/home.akd", &orig)]);
+        let ours = load(&[
+            ("screens/home.akd", &trimmed_renamed),
+            ("screens/copy.akd", &orig),
+        ]);
+        let theirs = load(&[("screens/home.akd", &edited_bg)]);
+        for (o, t) in [(&ours, &theirs), (&theirs, &ours)] {
+            match merge_scenes(&base, o, t) {
+                Ok(merged) => {
+                    validate_document_invariants(&merged.document)
+                        .unwrap_or_else(|e| panic!("{label}: {e}"));
+                    if label == "linked" {
+                        assert_clean(label, &merged);
+                        let revised = page_named(label, &merged.document, "Home revised");
+                        let copy = page_named(label, &merged.document, "Home");
+                        assert_eq!(
+                            revised.background.map(|c| c.to_hex_string()),
+                            Some("#336699".to_owned()),
+                            "{label}: linked mode must apply background edit to Home revised"
+                        );
+                        assert_eq!(
+                            copy.background.map(|c| c.to_hex_string()),
+                            Some("#111111".to_owned()),
+                            "{label}: copy must keep its original background"
+                        );
+                    } else {
+                        assert!(
+                            !merged.conflicts.is_empty(),
+                            "{label}: file-less .fig merge must conflict rather than silently redirect edit to copy"
+                        );
+                        for p in merged.document.pages.iter().filter(|p| p.name == "Home") {
+                            assert_ne!(
+                                p.background.map(|c| c.to_hex_string()),
+                                Some("#336699".to_owned()),
+                                "{label}: intact copy page must NOT absorb background edit"
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    assert_eq!(label, "fig", "linked mode knows files: {err}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn renamed_file_with_most_layers_replaced_and_intact_copy_does_not_redirect_edits_to_copy() {
+    let page_with_bg = |name: &str, bg: &str, inner: &str| {
+        format!(
+            "page \"{name}\" id=\"main\" bg={bg} {{\n  artboard \"screen\" id=\"screen\" w=400 h=300 {{\n{inner}\n  }}\n}}\n"
+        )
+    };
+    let six_layers = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        rect("card", 100),
+        rect("old-a", 10),
+        rect("old-b", 10),
+        rect("old-c", 10),
+        rect("old-d", 10),
+    );
+    let replaced_layers = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        rect("card", 100),
+        rect("new-a", 10),
+        rect("new-b", 10),
+        rect("new-c", 10),
+        rect("new-d", 10),
+    );
+    let edited_layers = format!(
+        "{}\n{}\n{}\n{}\n{}",
+        rect("card", 180),
+        rect("old-a", 10),
+        rect("old-b", 10),
+        rect("old-c", 10),
+        rect("old-d", 10),
+    );
+    let base_home = page_with_bg("Home", "#111111", &six_layers);
+    let renamed_home = page_with_bg("Home", "#111111", &replaced_layers);
+    let edited_home = page_with_bg("Home", "#336699", &edited_layers);
+    let settings = page("Settings", "prefs", "settings", &rect("toggle", 50));
+
+    for (label, load) in LOADERS {
+        let base = load(&[
+            ("screens/home.akd", &base_home),
+            ("screens/settings.akd", &settings),
+        ]);
+        let ours = load(&[
+            ("screens/copy.akd", &base_home),
+            ("screens/renamed.akd", &renamed_home),
+            ("screens/settings.akd", &settings),
+        ]);
+        let theirs = load(&[
+            ("screens/home.akd", &edited_home),
+            ("screens/settings.akd", &settings),
+        ]);
+        for (o, t) in [(&ours, &theirs), (&theirs, &ours)] {
+            match merge_scenes(&base, o, t) {
+                Ok(merged) => {
+                    validate_document_invariants(&merged.document)
+                        .unwrap_or_else(|e| panic!("{label}: {e}"));
+                    assert!(
+                        !merged.conflicts.is_empty(),
+                        "{label}: renamed+replaced file alongside intact copy must conflict, not edit copy"
+                    );
+                    let copy_card = &merged.document.nodes[&scoped_id("card", "screens/copy.akd")];
+                    assert!(
+                        (copy_card.width - 100.0).abs() < f32::EPSILON,
+                        "{label}: copy.akd#card must NOT absorb width edit"
+                    );
+                }
+                Err(err) => {
+                    assert_eq!(label, "fig", "linked mode must conflict cleanly: {err}");
                 }
             }
         }

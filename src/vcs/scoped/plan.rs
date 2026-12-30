@@ -112,10 +112,6 @@ impl<'a> FileContents<'a> {
             if shared == 0 {
                 return false;
             }
-            let covers_half = shared * 2 >= old.locals.len() || shared * 2 >= cand.locals.len();
-            if !covers_half {
-                return false;
-            }
             let unique_shared = base.len() > 1
                 && cand
                     .locals

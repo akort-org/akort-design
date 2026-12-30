@@ -129,19 +129,13 @@ fn most_similar_page(
     }
     let top = *scores.values().max()?;
     let mut leaders = scores.iter().filter(|(_, score)| **score == top);
-    let (Some((&winner, &(win_shared, _, win_same_name))), None) = (leaders.next(), leaders.next())
-    else {
+    let (Some((&winner, &(win_shared, _, _))), None) = (leaders.next(), leaders.next()) else {
         return None;
     };
-    // Refuse to guess when another candidate file is also a plausible copy/trimmed-rename of this page:
-    // - two candidates both match the page name and share layers, OR
-    // - the leader doesn't match the page name while a competing candidate with shared layers does
-    //   (or also shares at least half the page's layers with equal content).
+    // Refuse to guess when another candidate file also shares layers with equal content or the same page name
+    // (a file-less .fig cannot tell an intact copy from a renamed/edited original).
     let ambiguous = scores.iter().any(|(&file, &(shared, equal, same_name))| {
-        file != winner
-            && shared > 0
-            && ((win_same_name && same_name)
-                || (!win_same_name && (same_name || (equal > 0 && shared * 2 >= own.len().max(1)))))
+        file != winner && shared > 0 && (equal > 0 || same_name)
     });
     if ambiguous && win_shared > 0 {
         return None;

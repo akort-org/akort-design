@@ -10,6 +10,7 @@ mod overlaps;
 mod regressions;
 mod reuse;
 mod rules_contrast;
+mod rules_contrast_bound_size;
 mod rules_contrast_components;
 mod rules_contrast_layers;
 mod scoped_lint;

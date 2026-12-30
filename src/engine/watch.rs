@@ -90,11 +90,24 @@ pub struct WatchTickResult {
     pub artifact: Option<CompiledFigArtifact>,
 }
 
+/// What one [`crate::engine::DesignEngine::watch_step`] found.
+#[derive(Debug)]
+pub enum WatchStep {
+    /// Nothing to say: no change, or a failure that was already returned.
+    Idle,
+    /// The entrypoint was compiled; the tick holds its artifact.
+    Recompiled(WatchTickResult),
+    /// The workspace could not be read or compiled; later steps keep watching it.
+    Failed(DesignError),
+}
+
 #[derive(Debug, Clone)]
 pub struct WorkspaceWatcher {
     config: WatchConfig,
     limits: DesignLimits,
     snapshot: BTreeMap<String, FileDigest>,
+    compile_pending: bool,
+    last_failure: Option<String>,
 }
 
 impl WorkspaceWatcher {
@@ -113,7 +126,20 @@ impl WorkspaceWatcher {
             config,
             limits: clamped,
             snapshot,
+            compile_pending: false,
+            last_failure: None,
         })
+    }
+
+    /// Creates a watcher that has not looked yet, so its first step always compiles; it cannot fail on a broken workspace.
+    pub fn unscanned(config: WatchConfig, limits: &DesignLimits) -> Self {
+        Self {
+            config,
+            limits: limits.clamped_to_hard_ceilings(),
+            snapshot: BTreeMap::new(),
+            compile_pending: true,
+            last_failure: None,
+        }
     }
 
     pub fn config(&self) -> &WatchConfig {
@@ -176,6 +202,10 @@ impl WorkspaceWatcher {
         Ok(changes)
     }
 
+    /// Recompiles after a change and moves the snapshot on only if that succeeds.
+    ///
+    /// A caller that polls again after an error compiles the same broken source again;
+    /// [`crate::engine::DesignEngine::watch_step`] reports it once instead.
     pub fn poll_and_recompile<F, C>(
         &mut self,
         fs: &dyn WorkspaceFs,
@@ -202,12 +232,14 @@ impl WorkspaceWatcher {
         C: FnMut(&WatchChanges, &CompiledFigArtifact) -> DesignResult<()>,
     {
         let (changes, next) = self.scan_diff_with_limits(fs, limits)?;
-        if !changes.is_empty() {
+        if self.compile_pending || !changes.is_empty() {
             let artifact = compile_fn(&changes)?;
             if let Some(cb) = on_recompile.as_mut() {
                 cb(&changes, &artifact)?;
             }
             self.snapshot = next;
+            self.compile_pending = false;
+            self.last_failure = None;
             Ok(WatchTickResult {
                 changes,
                 artifact: Some(artifact),
@@ -221,6 +253,63 @@ impl WorkspaceWatcher {
         }
     }
 
+    /// Moves the snapshot on before compiling, so that a failure is final until the next save.
+    pub(super) fn step<P>(
+        &mut self,
+        fs: &dyn WorkspaceFs,
+        limits: &DesignLimits,
+        manifest: DesignResult<P>,
+        compile_fn: impl FnOnce(P) -> DesignResult<CompiledFigArtifact>,
+    ) -> WatchStep {
+        let manifest_failed = manifest.is_err();
+        let (changes, next) = match self.scan_diff_with_limits(fs, limits) {
+            Ok(found) => found,
+            Err(err) => return self.look_failed(manifest.err().unwrap_or(err)),
+        };
+        self.snapshot = next;
+        let changed = !changes.is_empty();
+        if !changed && !self.compile_pending && !manifest_failed {
+            return WatchStep::Idle;
+        }
+        match manifest.and_then(compile_fn) {
+            Ok(artifact) => {
+                self.compile_pending = false;
+                self.last_failure = None;
+                WatchStep::Recompiled(WatchTickResult {
+                    changes,
+                    artifact: Some(artifact),
+                })
+            }
+            // The manifest is read before the scan, which may already have seen its next version.
+            Err(err) if manifest_failed => self.failed(err, changed, true),
+            Err(err) => {
+                // A file that was away only while compiling leaves no change to see: try once more.
+                let maybe_passing = matches!(err, DesignError::NotFound(_) | DesignError::Merge(_));
+                let retry = maybe_passing && (changed || !self.is_last_failure(&err));
+                self.failed(err, changed, retry)
+            }
+        }
+    }
+
+    /// Records that the workspace could not be read; the next step that can read it compiles.
+    pub(super) fn look_failed(&mut self, err: DesignError) -> WatchStep {
+        self.failed(err, false, true)
+    }
+
+    fn is_last_failure(&self, err: &DesignError) -> bool {
+        self.last_failure.as_deref() == Some(err.to_string().as_str())
+    }
+
+    fn failed(&mut self, err: DesignError, changed: bool, retry: bool) -> WatchStep {
+        self.compile_pending = retry;
+        if !changed && self.is_last_failure(&err) {
+            return WatchStep::Idle;
+        }
+        self.last_failure = Some(err.to_string());
+        WatchStep::Failed(err)
+    }
+
+    /// Polls up to `max_ticks` times with [`Self::poll_and_recompile`] and ends at the first error.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn run_bounded<F, C>(
         &mut self,

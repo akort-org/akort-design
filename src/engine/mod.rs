@@ -46,7 +46,8 @@ pub use commit::{
 pub use list_cache_types::{ListCacheMode, ListCacheStatus};
 pub use render_session::RenderSession;
 pub use watch::{
-    WatchChanges, WatchConfig, WatchTickResult, WorkspaceWatcher, scan_workspace_with_limits,
+    WatchChanges, WatchConfig, WatchStep, WatchTickResult, WorkspaceWatcher,
+    scan_workspace_with_limits,
 };
 
 use std::collections::BTreeMap;
@@ -599,7 +600,8 @@ impl DesignEngine {
 
     /// Polls `watcher` for workspace changes and recompiles its entrypoint to `.fig` if needed.
     ///
-    /// Advances `watcher` only when the tick succeeds.
+    /// Advances `watcher` only when the tick succeeds, so the next tick compiles a broken source again.
+    /// Use [`Self::watch_step`] to keep watching after an error.
     ///
     /// # Errors
     /// Propagates scan, link, or `.fig` compilation errors.
@@ -635,6 +637,48 @@ impl DesignEngine {
         })?;
         *watcher = next_watcher;
         Ok(tick_result)
+    }
+
+    /// Polls `watcher` like [`Self::watch_tick`], but keeps watching after a failure.
+    ///
+    /// Each failure is returned once as [`WatchStep::Failed`]; the next one comes with the next save
+    /// or with another message. Start with [`WorkspaceWatcher::unscanned`] to watch a workspace that
+    /// is broken from the first moment.
+    pub fn watch_step(
+        &self,
+        watcher: &mut WorkspaceWatcher,
+        overlay: Option<&ThemeOverlay>,
+        viewport: Option<&ViewportSpec>,
+    ) -> WatchStep {
+        let entrypoint = watcher.config().entrypoint.clone();
+        let looked = self.tx.with_read_lock(|| {
+            let peeked = self.peek_manifest_under_fence();
+            let limits = match &peeked {
+                Ok(peeked) => peeked.effective_limits,
+                Err(_) => *watcher.limits(),
+            };
+            let fs = self.fs_for_limits(&limits)?;
+            let mut candidate = watcher.clone();
+            let step = candidate.step(&fs, &limits, peeked, |peeked| {
+                let budget = RequestMemoryBudget::new(limits.max_peak_request_bytes);
+                self.compile_fig_artifact_with_peeked(
+                    &entrypoint,
+                    overlay,
+                    viewport,
+                    &budget,
+                    &peeked,
+                )
+                .map(|compiled| compiled.artifact)
+            });
+            Ok((candidate, step))
+        });
+        match looked {
+            Ok((next_watcher, step)) => {
+                *watcher = next_watcher;
+                step
+            }
+            Err(err) => watcher.look_failed(err),
+        }
     }
 }
 

@@ -270,8 +270,10 @@ akort-design watch card.akd --interval-ms 500
 | `--once` | off | Compile, look once, stop. |
 
 - Accepts `--font-dir` and the theme and viewport flags, but no matrix flags.
-- It ends with an error as soon as the source does not compile. Start it again after the fix.
-- `--json`: one `{event: "recompiled", tick}` per change; with `--once` `{file, initial, tick}`.
+- A source that does not compile, also at the start, is reported once on stderr as `error[Code]: message`. Save the fix, and it compiles again by itself.
+- It ends with an exit code for what no save can fix: wrong flags, a missing root, source or `--theme` file at the start, `--mode` or `--set` that the design does not know at its first compile, or a cache that cannot be written.
+- `--once` ends with the exit code of the error. `--max-ticks` ends with 0, also after errors.
+- `--json`: one object per event on stdout: `{event: "recompiled", tick}` or `{event: "error", error: {code, message}}`; with `--once` `{file, initial, tick}`.
 
 ### icons
 

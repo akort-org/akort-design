@@ -1,19 +1,27 @@
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use akort_design::engine::{DesignEngine, ListCacheMode, RenderRequest, RenderResult, WatchConfig};
-use akort_design::error::DesignResult;
+use akort_design::engine::{
+    DesignEngine, ListCacheMode, RenderRequest, RenderResult, WatchConfig, WatchStep,
+    WatchTickResult, WorkspaceWatcher,
+};
+use akort_design::error::{DesignError, DesignResult};
+use akort_design::fs::WorkspaceFs as _;
 use akort_design::ir::{
     BlurLook, DiffOptions, FigmaRounding, ParityTarget, RenderBackend, ResolvedRenderBackend,
     ThemeOverlay, ViewportSpec, extend_diagnostics_dedup,
 };
 use akort_design::limits::RequestMemoryBudget;
+use akort_design::linker::MANIFEST_FILE;
 use akort_design::parity::{SSIM_CHECK_DISABLED, compare_png_bytes_with_budget};
+use akort_design::source_path::is_source_path;
 use akort_design::vcs::{format_diff_ansi, format_diff_markdown};
+use serde::Serialize;
 
-use crate::args::{ParsedCmd, invalid_param, print_json};
+use crate::args::{CliErrorDetail, ParsedCmd, invalid_param, print_error, print_json};
 use crate::io_util::write_file_atomic;
 use crate::{normalize_under_root, resolve_workspace_and_file};
 
@@ -24,7 +32,7 @@ use super::json_out::{
 };
 use super::profile::{CliProfiler, print_json_with_profile, print_render_one_json};
 use super::render_batch::{BatchArgs, run_render_batch};
-use super::{cell_slug, matrix_opts, open_file};
+use super::{cell_slug, matrix_opts, open_file, warn_raised_limits};
 
 pub(super) fn run_render(cmd: &ParsedCmd) -> DesignResult<u8> {
     let profiler = CliProfiler::start(cmd)?;
@@ -485,54 +493,172 @@ pub(super) fn run_diff(cmd: &ParsedCmd) -> DesignResult<u8> {
 }
 
 pub(super) fn run_watch(cmd: &ParsedCmd) -> DesignResult<u8> {
-    let (engine, rel) = open_file(cmd)?;
-    let (ov, vp) = (cmd.theme.to_overlay()?, cmd.theme.to_viewport()?);
     let interval = Duration::from_millis(cmd.opt_num("--interval-ms")?.unwrap_or(250));
+    let max_ticks: Option<usize> = cmd.opt_num("--max-ticks")?;
+    let (ov, vp) = (cmd.theme.to_overlay()?, cmd.theme.to_viewport()?);
+    if cmd.has("--once") {
+        return watch_once(cmd, ov.as_ref(), vp.as_ref());
+    }
+    let (ws, rel) = resolve_workspace_and_file(cmd.root.as_deref(), cmd.pos(0))?;
+    let engine = DesignEngine::with_config(&ws, cmd.engine_config()?)?;
+    let mut limits_told = match warn_raised_limits(&engine) {
+        Ok(()) => true,
+        Err(err @ DesignError::InterruptedTransactionPending { .. }) => return Err(err),
+        Err(err) if !a_save_can_fix(&err) => return Err(err),
+        // The first step reports the same manifest.
+        Err(_) => false,
+    };
+    emit_diagnostics_stderr(engine.shaper().font_diagnostics());
+    require_files_of_arguments(&engine, &rel, ov.as_ref(), vp.as_ref())?;
+
     let mut cfg = WatchConfig::new(&rel);
     cfg.poll_interval = interval;
-    let mut watcher = engine.watch(cfg)?;
-    let initial = engine.compile_to_fig(&rel, ov.as_ref(), vp.as_ref())?;
-
-    if cmd.has("--once") {
-        let tick = engine.watch_tick(&mut watcher, ov.as_ref(), vp.as_ref())?;
-        if cmd.json {
-            print_json(&WatchOnceJsonOutput {
-                file: &rel,
-                initial: &initial,
-                tick: &tick,
-            })?;
-        } else {
-            println!(
-                "Watched `{rel}` -> {} (changes={})",
-                initial.path,
-                tick.changes.all_paths().len()
-            );
-        }
-        return Ok(0);
-    }
-    let max_ticks: Option<usize> = cmd.opt_num("--max-ticks")?;
+    let mut watcher = WorkspaceWatcher::unscanned(cfg, &engine.config().limits);
+    let mut compiled_before = false;
     let mut ticks = 0usize;
     loop {
-        if max_ticks.is_some_and(|l| ticks >= l) {
-            break;
+        match engine.watch_step(&mut watcher, ov.as_ref(), vp.as_ref()) {
+            WatchStep::Idle => {}
+            WatchStep::Recompiled(tick) => {
+                if ticks > 0 {
+                    report_recompiled(cmd.json, &rel, &tick)?;
+                }
+                if !limits_told {
+                    limits_told = warn_raised_limits(&engine).is_ok();
+                }
+                compiled_before = true;
+            }
+            WatchStep::Failed(err) => {
+                if !a_save_can_fix(&err)
+                    || (!compiled_before
+                        && theme_flags_are_wrong(&engine, &rel, ov.as_ref(), vp.as_ref()))
+                {
+                    return Err(err);
+                }
+                report_watch_error(cmd.json, &err)?;
+            }
+        }
+        if max_ticks.is_some_and(|limit| ticks >= limit) {
+            return Ok(0);
         }
         if !interval.is_zero() {
             std::thread::sleep(interval);
         }
-        let tick = engine.watch_tick(&mut watcher, ov.as_ref(), vp.as_ref())?;
         ticks += 1;
-        if let Some(art) = &tick.artifact {
-            if cmd.json {
-                print_json(&WatchRecompiledJsonOutput {
-                    event: "recompiled",
-                    tick: &tick,
-                })?;
-            } else {
-                println!("Recompiled `{rel}` -> {} (sha256={})", art.path, art.sha256);
-            }
-        }
+    }
+}
+
+fn watch_once(
+    cmd: &ParsedCmd,
+    ov: Option<&ThemeOverlay>,
+    vp: Option<&ViewportSpec>,
+) -> DesignResult<u8> {
+    let (engine, rel) = open_file(cmd)?;
+    let mut watcher = engine.watch(WatchConfig::new(&rel))?;
+    let initial = engine.compile_to_fig(&rel, ov, vp)?;
+    let tick = engine.watch_tick(&mut watcher, ov, vp)?;
+    if cmd.json {
+        print_json(&WatchOnceJsonOutput {
+            file: &rel,
+            initial: &initial,
+            tick: &tick,
+        })?;
+    } else {
+        println!(
+            "Watched `{rel}` -> {} (changes={})",
+            initial.path,
+            tick.changes.all_paths().len()
+        );
     }
     Ok(0)
+}
+
+#[derive(Serialize)]
+struct WatchErrorJsonOutput {
+    event: &'static str,
+    error: CliErrorDetail,
+}
+
+fn report_watch_error(json: bool, err: &DesignError) -> DesignResult<()> {
+    if json {
+        return print_json(&WatchErrorJsonOutput {
+            event: "error",
+            error: CliErrorDetail::new(err),
+        });
+    }
+    print_error(err, false, false);
+    Ok(())
+}
+
+fn report_recompiled(json: bool, rel: &str, tick: &WatchTickResult) -> DesignResult<()> {
+    if json {
+        return print_json(&WatchRecompiledJsonOutput {
+            event: "recompiled",
+            tick,
+        });
+    }
+    if let Some(art) = &tick.artifact {
+        println!("Recompiled `{rel}` -> {} (sha256={})", art.path, art.sha256);
+    }
+    Ok(())
+}
+
+/// Whether saving a project file can remove `err`; every other error ends `watch`.
+fn a_save_can_fix(err: &DesignError) -> bool {
+    match err {
+        // `InvalidData` is text that is not UTF-8, `NotFound` a file replaced at this moment.
+        DesignError::Io(io) => matches!(io.kind(), ErrorKind::InvalidData | ErrorKind::NotFound),
+        DesignError::InvalidParams(_)
+        | DesignError::ReadOnlyViolation(_)
+        | DesignError::UnsupportedPlatformJail
+        | DesignError::UnsupportedFilesystemAtomics(_)
+        | DesignError::Internal(_) => false,
+        _ => true,
+    }
+}
+
+/// Refuses a source or `--theme` file that is not there when `watch` starts.
+fn require_files_of_arguments(
+    engine: &DesignEngine,
+    rel: &str,
+    ov: Option<&ThemeOverlay>,
+    vp: Option<&ViewportSpec>,
+) -> DesignResult<()> {
+    if let Some(theme) = ov.and_then(|ov| ov.theme_file.as_deref())
+        && !engine.fs().exists(theme)?
+    {
+        return Err(DesignError::NotFound(theme.to_owned()));
+    }
+    let entry = if rel.is_empty() || rel == "." {
+        MANIFEST_FILE
+    } else {
+        rel
+    };
+    let watchable = entry == MANIFEST_FILE || is_source_path(entry);
+    if watchable && matches!(engine.fs().exists(entry), Ok(true)) {
+        return Ok(());
+    }
+    // The compiler names what is wrong with the argument.
+    engine.compile_to_fig(rel, ov, vp).map(drop)
+}
+
+/// Whether the design compiles without `--mode` and `--set`, but not with them.
+fn theme_flags_are_wrong(
+    engine: &DesignEngine,
+    rel: &str,
+    ov: Option<&ThemeOverlay>,
+    vp: Option<&ViewportSpec>,
+) -> bool {
+    let Some(ov) = ov.filter(|ov| !ov.active_modes.is_empty() || !ov.token_overrides.is_empty())
+    else {
+        return false;
+    };
+    let file_only = ov.theme_file.clone().map(|file| ThemeOverlay {
+        theme_file: Some(file),
+        ..ThemeOverlay::default()
+    });
+    engine.compile_to_fig(rel, file_only.as_ref(), vp).is_ok()
+        && engine.compile_to_fig(rel, Some(ov), vp).is_err()
 }
 
 fn overlay_for_cell(

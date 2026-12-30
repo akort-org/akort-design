@@ -329,7 +329,7 @@ Each command has its own flags. See `akort-design docs check`, with the name of 
 
 ### watch ends with an error
 
-`watch` stops at the first version that does not compile. Fix the error it shows and start it again.
+A design that does not compile does not end `watch`: it shows the error once and compiles again when you save the fix. It ends only for what no save can fix: a wrong flag, a file or root that is not there at the start, `--mode` or `--set` that the design does not know, or a folder that cannot be written. With `--once`, every error ends it. Correct the command and start it again.
 
 ### interrupted transaction pending
 

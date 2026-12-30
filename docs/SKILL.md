@@ -111,7 +111,7 @@ akort-design --root ws extract card.title --to components/title.akd --name Title
 akort-design lint card.akd --fix                       # safe automatic fixes
 akort-design tokens card.akd -f css -o tokens.css      # json, css, tailwind, dtcg, gpui
 akort-design diff old.akd new.akd --visual -f markdown
-akort-design watch card.akd                            # recompile on change; ends on an error
+akort-design watch card.akd                            # recompile on change; shows errors and goes on
 akort-design parity parity.toml                        # compare with reference PNGs
 akort-design --root . vcs install-git-drivers          # Git diff and merge; repeat it in repositories set up before .akd
 ```

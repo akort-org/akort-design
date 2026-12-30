@@ -13,6 +13,7 @@ fn make_doc_with_white_page() -> (AkDesignDocument, ResolvedView) {
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: Some(OPAQUE_WHITE),
+            background_token: None,
             root_children: Vec::new(),
         }],
         ..AkDesignDocument::default()

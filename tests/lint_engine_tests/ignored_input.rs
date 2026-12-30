@@ -419,7 +419,7 @@ fn an_undrawn_gradient_interpolation_is_a_warning() {
 }
 
 #[test]
-fn glass_on_a_text_or_an_icon_is_a_warning() {
+fn glass_on_a_text_an_icon_or_a_line_is_a_warning() {
     let text = |body: &str| format!("text \"x\" id=\"s.t\" size=14 fill=#000000 {{ {body} }}");
     let source = design("", &text("glass depth=20"));
     assert_eq!(
@@ -438,6 +438,9 @@ fn glass_on_a_text_or_an_icon_is_a_warning() {
     let icon = r#"icon "zap" id="s.i" size=20 color=#000000 { glass depth=20 }"#;
     let icon = only(&design("", icon), GLASS, "s.i");
     assert!(icon.contains("behind the icon"), "{icon}");
+    let line = r#"line "L" id="s.l" w=20 h=0 stroke=#000000 { glass depth=20 }"#;
+    let line = only(&design("", line), GLASS, "s.l");
+    assert!(line.contains("behind the line"), "{line}");
     let styled = design("", r#"text "x" id="s.t" size=14 fill=#000000 effect=@ice"#);
     let styles = "styles { effect ice { glass depth=20 } }\n  artboard";
     only(&styled.replacen("artboard", styles, 1), GLASS, "s.t");

@@ -222,6 +222,7 @@ pub(crate) fn sample_base_document() -> AkDesignDocument {
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: Some(ColorRgba::from_hex("#0f1115").expect("hex")),
+            background_token: None,
             root_children: vec![NodeId::new("dashboard")],
         }],
         nodes,

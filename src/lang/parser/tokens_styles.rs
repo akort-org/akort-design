@@ -4,9 +4,9 @@ use crate::error::DesignResult;
 use crate::ir::{
     CODE_PLATFORMS, CodeConnectEntry, CodeConnectLabel, NumberSemantic, SharedStyle,
     SharedStyleKind, TextStyle, VariableCollection, VariableDef, VariableMode, VariableType,
-    VariableUsage, VariableValue,
+    VariableUsage, VariableValue, split_ref,
 };
-use crate::lang::lexer::TokenKind;
+use crate::lang::lexer::{Token, TokenKind};
 
 use super::Parser;
 use super::primitives::token_desc;
@@ -17,6 +17,7 @@ struct ThemeOverrideEntry {
     semantic: Option<NumberSemantic>,
     name: String,
     value: VariableValue,
+    value_tok: Token,
     description: Option<String>,
     usage: Option<Box<VariableUsage>>,
 }
@@ -99,7 +100,7 @@ impl<'a> Parser<'a> {
                     Some("expected color, float, space, radius, size, number, string, or bool"),
                 )
             })?;
-            let var_name = self.expect_ident_or_string("token name")?;
+            let var_name = self.expect_token_name()?;
             self.name_statement(&var_name);
 
             let mut values_by_mode = BTreeMap::new();
@@ -247,10 +248,11 @@ impl<'a> Parser<'a> {
         while !self.is_eof() && self.peek().kind != TokenKind::RBrace {
             self.open_statement(StatementKind::Token);
             if self.is_ident_or_string_attr_start() {
-                let name = self.expect_ident_or_string("token name")?;
+                let name = self.expect_token_name()?;
                 self.name_statement(&name);
                 self.expect_token(TokenKind::Eq, "`=`")?;
-                let val_start = self.peek().start_byte;
+                let value_tok = self.peek().clone();
+                let val_start = value_tok.start_byte;
                 let value = self.parse_untyped_variable_value(&col_name)?;
                 let val_end = self.prev_end_byte();
                 let description = self.parse_optional_theme_description()?;
@@ -272,6 +274,7 @@ impl<'a> Parser<'a> {
                     semantic: None,
                     name,
                     value,
+                    value_tok,
                     description,
                     usage,
                 });
@@ -285,10 +288,11 @@ impl<'a> Parser<'a> {
                         None,
                     )
                 })?;
-                let name = self.expect_ident_or_string("token name")?;
+                let name = self.expect_token_name()?;
                 self.name_statement(&name);
                 self.expect_token(TokenKind::Eq, "`=`")?;
-                let val_start = self.peek().start_byte;
+                let value_tok = self.peek().clone();
+                let val_start = value_tok.start_byte;
                 let value = self.parse_variable_value(var_type, &col_name)?;
                 let val_end = self.prev_end_byte();
                 let description = self.parse_optional_theme_description()?;
@@ -310,6 +314,7 @@ impl<'a> Parser<'a> {
                     semantic,
                     name,
                     value,
+                    value_tok,
                     description,
                     usage,
                 });
@@ -360,6 +365,12 @@ impl<'a> Parser<'a> {
                     semantic: entry.semantic,
                     usage: None,
                 });
+            if var_def.var_type != VariableType::Color
+                && let VariableValue::Alias { name, .. } = &entry.value
+                && split_ref(name)?.1.is_some()
+            {
+                return Err(self.unwanted_alpha(&entry.value_tok, name));
+            }
             if var_def.semantic.is_none() && var_def.var_type == VariableType::Float {
                 var_def.semantic = entry.semantic;
             }
@@ -418,47 +429,20 @@ impl<'a> Parser<'a> {
         var_type: VariableType,
         current_collection: &str,
     ) -> DesignResult<VariableValue> {
-        let tok = self.peek().clone();
-        match &tok.kind {
-            TokenKind::TokenRef(name) => {
-                let name = name.clone();
-                self.advance();
-                Ok(VariableValue::Alias {
-                    collection: current_collection.to_owned(),
-                    name,
-                })
-            }
-            TokenKind::Ident(s) if s == "alias" && self.peek_at(1).kind == TokenKind::LParen => {
-                self.advance();
-                self.expect_token(TokenKind::LParen, "`(`")?;
-                let col = self.expect_string("alias collection name")?;
-                self.expect_token(TokenKind::Comma, "`,`")?;
-                let name = self.expect_string("alias token name")?;
-                self.expect_token(TokenKind::RParen, "`)`")?;
-                Ok(VariableValue::Alias {
-                    collection: col,
-                    name,
-                })
-            }
-            _ => match var_type {
-                VariableType::Color => {
-                    let c = self.expect_color()?;
-                    Ok(VariableValue::Color(c))
-                }
-                VariableType::Float => {
-                    let n = self.expect_f32("numeric token value")?;
-                    Ok(VariableValue::Float(n))
-                }
-                VariableType::String => {
-                    let s = self.expect_string("string token value")?;
-                    Ok(VariableValue::String(s))
-                }
-                VariableType::Boolean => {
-                    let b = self.expect_bool("boolean token value")?;
-                    Ok(VariableValue::Boolean(b))
-                }
-            },
+        let takes_color = var_type == VariableType::Color;
+        if let Some(alias) = self.take_alias(current_collection, takes_color)? {
+            return Ok(alias);
         }
+        Ok(match var_type {
+            VariableType::Color => VariableValue::Color(self.expect_color()?),
+            VariableType::Float => VariableValue::Float(self.expect_f32("numeric token value")?),
+            VariableType::String => {
+                VariableValue::String(self.expect_string("string token value")?)
+            }
+            VariableType::Boolean => {
+                VariableValue::Boolean(self.expect_bool("boolean token value")?)
+            }
+        })
     }
 
     fn parse_untyped_variable_value(
@@ -468,6 +452,9 @@ impl<'a> Parser<'a> {
         if self.is_color_start() {
             return Ok(VariableValue::Color(self.expect_color()?));
         }
+        if let Some(alias) = self.take_alias(current_collection, true)? {
+            return Ok(alias);
+        }
         let tok = self.peek().clone();
         match &tok.kind {
             TokenKind::Number(_) => Ok(VariableValue::Float(self.expect_f32("token value")?)),
@@ -476,26 +463,6 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(s) if s == "true" || s == "false" => {
                 Ok(VariableValue::Boolean(self.expect_bool("token value")?))
-            }
-            TokenKind::TokenRef(name) => {
-                let name = name.clone();
-                self.advance();
-                Ok(VariableValue::Alias {
-                    collection: current_collection.to_owned(),
-                    name,
-                })
-            }
-            TokenKind::Ident(s) if s == "alias" && self.peek_at(1).kind == TokenKind::LParen => {
-                self.advance();
-                self.expect_token(TokenKind::LParen, "`(`")?;
-                let col = self.expect_string("alias collection name")?;
-                self.expect_token(TokenKind::Comma, "`,`")?;
-                let name = self.expect_string("alias token name")?;
-                self.expect_token(TokenKind::RParen, "`)`")?;
-                Ok(VariableValue::Alias {
-                    collection: col,
-                    name,
-                })
             }
             _ => Err(self.error_at(
                 &tok,

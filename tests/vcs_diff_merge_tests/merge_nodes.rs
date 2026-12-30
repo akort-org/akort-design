@@ -750,23 +750,15 @@ fn merge_pages_existence_conflict_emits_sorted_non_widened_page_meta() {
     ours.pages.push(PageMeta {
         id: NodeId::new("page-2"),
         name: "Ours Details".to_owned(),
-        background: Some(ColorRgba {
-            r: 0.1,
-            g: 0.5,
-            b: 1.0,
-            a: 1.0,
-        }),
+        background: Some(ColorRgba::new(0.1, 0.5, 1.0, 1.0)),
+        background_token: None,
         root_children: Vec::new(),
     });
     theirs.pages.push(PageMeta {
         id: NodeId::new("page-2"),
         name: "Theirs Details".to_owned(),
-        background: Some(ColorRgba {
-            r: 0.2,
-            g: 0.5,
-            b: 1.0,
-            a: 1.0,
-        }),
+        background: Some(ColorRgba::new(0.2, 0.5, 1.0, 1.0)),
+        background_token: None,
         root_children: Vec::new(),
     });
 
@@ -801,12 +793,14 @@ fn merge_pages_existence_conflict_emits_sorted_non_widened_page_meta() {
         id: NodeId::new("page-3"),
         name: "Ours Exact".to_owned(),
         background: None,
+        background_token: None,
         root_children: Vec::new(),
     });
     theirs_exact.pages.push(PageMeta {
         id: NodeId::new("page-3"),
         name: "Theirs Exact".to_owned(),
         background: Some(ColorRgba::new(0.5, 0.5, 0.5, 1.0)),
+        background_token: None,
         root_children: Vec::new(),
     });
     let merged_exact =
@@ -855,6 +849,7 @@ fn f144_f145_summary_wire_fixed_point_parity_and_lossless_roundtrip() {
                 b: 1.0,
                 a: 1.0,
             }),
+            background_token: None,
             root_children: Vec::new(),
         });
         let mut node = make_node(
@@ -914,6 +909,7 @@ fn f144_f145_summary_wire_fixed_point_parity_and_lossless_roundtrip() {
         id: NodeId::new("page-31"),
         name: "Ch31".to_owned(),
         background: Some(ColorRgba::new(31.0 / 255.0, 0.5, 1.0, 1.0)),
+        background_token: None,
         root_children: Vec::new(),
     });
     let mut n31 = make_node(
@@ -975,6 +971,7 @@ fn f144_f145_summary_wire_fixed_point_parity_and_lossless_roundtrip() {
         id: "p-31".to_owned(),
         name: "P".to_owned(),
         background: Some(ColorRgba::new(31.0 / 255.0, 0.5, 1.0, 1.0).into()),
+        background_token: None,
         root_children: Vec::new(),
     });
     let direct_page_rt: DiffValue =

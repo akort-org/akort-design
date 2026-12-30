@@ -27,6 +27,7 @@ pub(super) fn record_page(nodes: Vec<NodeRecord>, crop: [f32; 4]) -> DisplayList
             id: NodeId::new("page"),
             name: "page".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new(root.as_str())],
         }],
         ..AkDesignDocument::default()
@@ -115,6 +116,7 @@ pub(super) fn effect(kind: EffectKind) -> Effect {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind,
+        color_token: None,
     }
 }
 

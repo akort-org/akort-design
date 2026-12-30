@@ -73,6 +73,7 @@ fn noise_effect(
             kind: "NOISE".to_owned(),
             raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
         },
+        color_token: None,
     }
 }
 
@@ -336,6 +337,7 @@ fn noise_blend_modes_opacity_rounded_and_multi_effect_order() {
                 spread: 0.0,
                 show_shadow_behind_node: true,
             },
+            color_token: None,
         });
         combo.effects.push(Effect {
             visible: true,
@@ -347,6 +349,7 @@ fn noise_blend_modes_opacity_rounded_and_multi_effect_order() {
                 radius: 3.0,
                 spread: 0.0,
             },
+            color_token: None,
         });
         combo.effects.push(noise_effect(
             "MONOTONE",
@@ -370,6 +373,7 @@ fn noise_blend_modes_opacity_rounded_and_multi_effect_order() {
             visible: true,
             blend_mode: BlendMode::Normal,
             kind: EffectKind::LayerBlur { radius: 2.0 },
+            color_token: None,
         });
         let scene = Scene::board(80.0, 80.0, vec![combo]);
         assert_parity("noise-stacked-shadows-blur", &scene);
@@ -600,6 +604,7 @@ fn texture_effect(size: [f32; 2], radius: f32, clip_to_shape: bool) -> Effect {
             kind: "GRAIN".to_owned(),
             raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
         },
+        color_token: None,
     }
 }
 

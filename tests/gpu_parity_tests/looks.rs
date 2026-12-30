@@ -88,6 +88,7 @@ fn on_page(mut scene: Scene, background: Option<ColorRgba>) -> Scene {
         id: NodeId::new("page"),
         name: "page".to_owned(),
         background,
+        background_token: None,
         root_children: vec![scene.root.clone()],
     }];
     scene

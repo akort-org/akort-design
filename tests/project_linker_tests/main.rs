@@ -7,3 +7,4 @@ mod limits_regressions;
 mod link_modules;
 mod slots_overrides;
 mod source_spans;
+mod token_alpha;

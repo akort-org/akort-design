@@ -6,10 +6,13 @@ use crate::error::DesignResult;
 use crate::ir::{AkDesignDocument, NodeId, TEXT_LEVEL};
 use crate::limits::DesignLimits;
 
+use super::older_text::SHADOW_TOKEN_LEVEL;
 use super::opacity_units::{PERCENT_KEY_LEVEL, name_stored_percent};
 use super::stated_look::{STATED_LOOK_LEVEL, settle_older_looks};
 
 const _: () = assert!(PERCENT_KEY_LEVEL < STATED_LOOK_LEVEL && STATED_LOOK_LEVEL <= TEXT_LEVEL);
+// A settled text must stay below the level of the shadow tokens, which only an export adds.
+const _: () = assert!(STATED_LOOK_LEVEL < SHADOW_TOKEN_LEVEL && SHADOW_TOKEN_LEVEL <= TEXT_LEVEL);
 
 /// Settles the nodes of older texts, each given with the level of its text, and marks `doc` as settled.
 pub(crate) fn settle_older_texts(

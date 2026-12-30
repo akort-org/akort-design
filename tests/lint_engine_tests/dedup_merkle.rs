@@ -622,6 +622,7 @@ fn dedup_preserves_64bit_integer_precision_in_legacy_paint_effect_slot_fills() {
                 val,
             )]))),
         },
+        color_token: None,
     };
 
     for (label, comp_val, clone_val) in [

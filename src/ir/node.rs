@@ -61,7 +61,7 @@ impl NodeKind {
 
     /// Whether a glass effect shows on the node; letters and icons give it no outline to refract in.
     pub(crate) const fn draws_glass(self) -> bool {
-        !matches!(self, Self::Text | Self::TextPath | Self::Icon)
+        !matches!(self, Self::Text | Self::TextPath | Self::Icon | Self::Line)
     }
 }
 

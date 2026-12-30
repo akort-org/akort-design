@@ -69,6 +69,7 @@ fn noise_fx(
             kind: "NOISE".to_owned(),
             raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
         },
+        color_token: None,
     }
 }
 
@@ -87,6 +88,7 @@ fn texture_fx(size: [f32; 2], radius: f32, clip: bool, seed: Option<u64>) -> Eff
             kind: "GRAIN".to_owned(),
             raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
         },
+        color_token: None,
     }
 }
 

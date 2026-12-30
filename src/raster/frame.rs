@@ -21,6 +21,7 @@ use crate::ir::{
 use crate::layout::{ResolvedOccurrence, resolve_root_occurrence};
 use crate::limits::{RequestMemoryBudget, ReservationHandle};
 use crate::traits::AssetLookup;
+use crate::variables::resolve::page_background;
 
 const GPU_UNAVAILABLE: Option<&str> = if cfg!(not(feature = "gpu")) {
     Some("GPU backend requires the `gpu` crate feature")
@@ -324,7 +325,10 @@ impl Rasterizer<'_> {
             .filter_map(|child| resolve_root_occurrence(self.doc, self.resolved, child))
             .map(|occ| (occ.occ_id, occ.source_id))
             .collect();
-        let background = opts.background.or(page.background);
+        let background = match opts.background {
+            Some(asked) => Some(asked),
+            None => page_background(self.doc, &self.resolved.tokens, page)?,
+        };
         let head = FrameHead {
             size: [crop[2], crop[3]],
             background,

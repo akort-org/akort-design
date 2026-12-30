@@ -76,6 +76,12 @@ fn assert_fails(layers: &[String], parts: &[&str]) {
     assert_issue(&on_white(layers), LintSeverity::Error, parts);
 }
 
+/// The text is hidden entirely, which may be meant, as below an open dialog.
+#[track_caller]
+fn assert_hidden(layers: &[String], parts: &[&str]) {
+    assert_issue(&on_white(layers), LintSeverity::Warning, parts);
+}
+
 #[track_caller]
 fn assert_undetermined(layers: &[String], parts: &[&str]) {
     let found = on_white(layers);
@@ -95,9 +101,9 @@ fn light_text_on_a_dark_sibling_passes_and_dark_text_fails() {
 fn an_opaque_layer_above_hides_the_text_and_is_named() {
     let cover = rect("Curtain", COVER, "fill=#3366ff");
     let hidden = ["1.00:1", "layer `Curtain` covers it"];
-    assert_fails(&[text("#000000"), cover.clone()], &hidden);
+    assert_hidden(&[text("#000000"), cover.clone()], &hidden);
     let nested = group("Row", "", &text_at(20, 20, "#000000"));
-    assert_fails(&[nested, cover], &hidden);
+    assert_hidden(&[nested, cover], &hidden);
     let half = rect("Curtain", [80, 20, 200, 60], "fill=#3366ff");
     let partly = ["layer `Curtain` covers part of it"];
     assert_fails(&[text("#000000"), half], &partly);
@@ -131,7 +137,7 @@ fn layers_that_show_nothing_over_the_text_do_not_count() {
         format!("frame \"Window\" id=\"window\" x=200 y=20 w=60 h=60 {clip} {{\n{wide}\n}}")
     };
     assert_passes(&[text("#000000"), window("clip=true")]);
-    assert_fails(&[text("#000000"), window("")], &["layer `Wide` covers it"]);
+    assert_hidden(&[text("#000000"), window("")], &["layer `Wide` covers it"]);
 }
 
 #[test]
@@ -223,7 +229,7 @@ fn group_opacities_multiply() {
         &["fg #808080", "bg #bfbfbf"],
     );
     let covered = ["layer `Panel` covers it"];
-    assert_fails(&[text("#000000"), nested("", "")], &covered);
+    assert_hidden(&[text("#000000"), nested("", "")], &covered);
     assert_passes(&[text("#000000"), nested("opacity=0.2", "")]);
 }
 
@@ -238,7 +244,7 @@ fn a_reversed_stack_paints_its_first_child_on_top() {
     assert_passes(&[row(&panel, &label, "")]);
     assert_passes(&[row(&label, &panel, "reverse-z=true")]);
     let covered = ["layer `Panel` covers it"];
-    assert_fails(&[row(&panel, &label, "reverse-z=true")], &covered);
+    assert_hidden(&[row(&panel, &label, "reverse-z=true")], &covered);
 }
 
 #[test]
@@ -253,7 +259,7 @@ fn an_instance_counts_with_all_it_shows() {
     let found = screen(plate, &text("#ffffff"));
     assert!(found.is_empty(), "{found:?}");
     let found = screen(&text("#000000"), plate);
-    assert_issue(&found, LintSeverity::Error, &["layer `Back` covers it"]);
+    assert_issue(&found, LintSeverity::Warning, &["layer `Back` covers it"]);
 }
 
 #[test]
@@ -265,7 +271,7 @@ fn a_mask_cuts_the_layers_behind_it() {
     };
     assert_passes(&[text("#000000"), cut([150, 0, 50, 60])]);
     let covered = ["layer `Curtain` covers it"];
-    assert_fails(&[text("#000000"), cut([0, 0, 200, 60])], &covered);
+    assert_hidden(&[text("#000000"), cut([0, 0, 200, 60])], &covered);
 }
 
 /// A round window whose top left corner is cut off up to about (58, 58) from its own corner.

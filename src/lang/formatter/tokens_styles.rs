@@ -12,6 +12,7 @@ use crate::ir::{
 use super::attrs::{format_effect_directive, format_fill_directive, inline_solid_paint};
 use super::documentation::{format_documentation, format_usage};
 use super::guides::format_layout_guide;
+use super::token_refs::color_ref_text;
 use super::{
     escape_str, fmt_f32, fmt_list, fmt_text_align, fmt_text_align_vertical, fmt_text_auto_resize,
     fmt_text_case, fmt_text_decoration, format_color, is_valid_ref_name, push_indent,
@@ -227,8 +228,10 @@ fn format_variable_value(out: &mut String, val: &VariableValue, current_collecti
         }
         VariableValue::Boolean(b) => out.push_str(if *b { "true" } else { "false" }),
         VariableValue::Alias { collection, name } => {
-            if collection == current_collection && is_valid_ref_name(name) {
-                let _ = write!(out, "${name}");
+            if collection == current_collection
+                && let Some(reference) = color_ref_text(name)
+            {
+                out.push_str(&reference);
             } else {
                 let _ = write!(
                     out,
@@ -350,7 +353,7 @@ pub(super) fn format_text_attrs<'a>(
     let ts = &text.default_style;
     let bind_text_color = ts.color.is_none()
         && ts.color_token.as_deref().is_some_and(|tok| {
-            is_valid_ref_name(tok)
+            color_ref_text(tok).is_some()
                 && node
                     .variable_bindings
                     .fields
@@ -473,13 +476,12 @@ pub(super) fn format_text_style_attrs(
         let _ = write!(out, " color={}", format_color(c));
     }
     if let Some(tok) = &ts.color_token {
-        if ts.color.is_none() && allow_color_token_shorthand && is_valid_ref_name(tok) {
-            let _ = write!(out, " color=${tok}");
-        } else if is_valid_ref_name(tok) {
-            let _ = write!(out, " color-token=${tok}");
-        } else {
-            let _ = write!(out, " color-token=\"{}\"", escape_str(tok));
-        }
+        let reference = color_ref_text(tok);
+        let reference = reference.unwrap_or_else(|| format!("\"{}\"", escape_str(tok)));
+        let is_short =
+            !reference.starts_with('"') && ts.color.is_none() && allow_color_token_shorthand;
+        let key = if is_short { "color" } else { "color-token" };
+        let _ = write!(out, " {key}={reference}");
     }
     if ts.text_case != TextCase::Original {
         let _ = write!(out, " case={}", fmt_text_case(ts.text_case));

@@ -36,12 +36,14 @@ fn render_bounds_strokes_effects_rotation_and_clipping() {
             spread: 2.0,
             show_shadow_behind_node: false,
         },
+        color_token: None,
     }];
     let mut blur = make_rect("blur", 20.0, 30.0, 100.0, 50.0);
     blur.effects = vec![Effect {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::LayerBlur { radius: 6.0 },
+        color_token: None,
     }];
     let mut rotated = make_rect("rotated", 20.0, 30.0, 100.0, 50.0);
     rotated.rotation = 90.0;
@@ -381,6 +383,7 @@ fn f58_render_bounds_cover_inside_stroked_line_and_blurred_overflowing_child() {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::LayerBlur { radius: 10.0 },
+        color_token: None,
     }];
     let overflow_child = make_rect("overflow-child", 150.0, 10.0, 50.0, 40.0);
 

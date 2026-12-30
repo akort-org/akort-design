@@ -463,6 +463,7 @@ fn p2_component_folder_rules_akdesign_extension_and_asset_resolution() {
         id: NodeId::new("page.custom"),
         name: "Custom".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("button.root")],
     }];
     write_module(
@@ -486,6 +487,7 @@ fn p2_component_folder_rules_akdesign_extension_and_asset_resolution() {
         id: NodeId::new("page.default"),
         name: "Custom".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("button.root")],
     }];
     write_module(
@@ -510,6 +512,7 @@ fn p2_component_folder_rules_akdesign_extension_and_asset_resolution() {
                 id: NodeId::new("page.default"),
                 name: "Custom".to_owned(),
                 background: None,
+                background_token: None,
                 root_children: Vec::new(),
             }],
             ..Default::default()
@@ -601,6 +604,7 @@ fn p2_component_folder_rules_akdesign_extension_and_asset_resolution() {
         id: NodeId::new("page.default"),
         name: "Page 1".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("button.root")],
     }];
     write_module(

@@ -2,10 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, InstanceOverride, NodeId, NodeKind, NodeRecord, OverrideValue, PageMeta,
-    PaintKind, VariableValue, absent_style, absent_token, is_absent,
+    AkDesignDocument, Effect, InstanceOverride, NodeId, NodeKind, NodeRecord, OverrideValue,
+    PageMeta, PaintKind, SharedStyle, VariableValue, absent_style, absent_token, is_absent,
 };
 use crate::limits::DesignLimits;
+use crate::vcs::token_refs::{layer_effects, ref_base, shown_alias, shown_ref};
 
 use super::index::{
     collection_canonical_modes, collection_mode_matches, find_bare_variable_in, find_collection_in,
@@ -19,11 +20,7 @@ use super::variants::{
     validate_instance_overrides_with_limits,
 };
 
-pub(crate) fn collect_paint_token_refs(
-    kind: &PaintKind,
-    prefix: &str,
-    out: &mut Vec<(String, String)>,
-) {
+fn collect_paint_token_refs(kind: &PaintKind, prefix: &str, out: &mut Vec<(String, String)>) {
     match kind {
         PaintKind::Solid {
             token_ref: Some(tok),
@@ -45,6 +42,36 @@ pub(crate) fn collect_paint_token_refs(
     }
 }
 
+fn collect_effect_token_refs<'a>(
+    effects: impl IntoIterator<Item = &'a Effect>,
+    prefix: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    for (idx, effect) in effects.into_iter().enumerate() {
+        if let Some(tok) = &effect.color_token {
+            out.push((format!("{prefix}[{idx}].color_token"), tok.clone()));
+        }
+    }
+}
+
+pub(crate) fn collect_style_token_refs(style: &SharedStyle, out: &mut Vec<(String, String)>) {
+    for (idx, paint) in style.paints.iter().enumerate() {
+        collect_paint_token_refs(&paint.kind, &format!("paints[{idx}]"), out);
+    }
+    if let Some(ts) = &style.text_style
+        && let Some(tok) = &ts.color_token
+    {
+        out.push(("text_style.color_token".to_owned(), tok.clone()));
+    }
+    collect_effect_token_refs(&style.effects, "effects", out);
+}
+
+pub(crate) fn collect_page_token_ref(page: &PageMeta, out: &mut Vec<(String, String)>) {
+    if let Some(tok) = &page.background_token {
+        out.push(("background_token".to_owned(), tok.clone()));
+    }
+}
+
 pub(crate) fn collect_node_token_refs(node: &NodeRecord, out: &mut Vec<(String, String)>) {
     for (field, tok) in &node.variable_bindings.fields {
         out.push((format!("variable_bindings.{field}"), tok.clone()));
@@ -55,6 +82,7 @@ pub(crate) fn collect_node_token_refs(node: &NodeRecord, out: &mut Vec<(String, 
     for (idx, stroke) in node.strokes.iter().enumerate() {
         collect_paint_token_refs(&stroke.paint.kind, &format!("strokes[{idx}]"), out);
     }
+    collect_effect_token_refs(&node.effects, "effects", out);
     if let Some(text) = &node.text {
         if let Some(tok) = &text.default_style.color_token {
             out.push(("text.default_style.color_token".to_owned(), tok.clone()));
@@ -76,8 +104,12 @@ pub(crate) fn collect_node_token_refs(node: &NodeRecord, out: &mut Vec<(String, 
             | OverrideValue::Property(_)
             | OverrideValue::ComponentSwap(_)
             | OverrideValue::Opacity(_)
-            | OverrideValue::Size { .. }
-            | OverrideValue::Layer(_) => continue,
+            | OverrideValue::Size { .. } => continue,
+            OverrideValue::Layer(layer) => {
+                let prefix = format!("instance_overrides[{idx}].effects");
+                collect_effect_token_refs(layer_effects(layer), &prefix, out);
+                continue;
+            }
         };
         for (pidx, paint) in paints.iter().enumerate() {
             collect_paint_token_refs(
@@ -398,6 +430,7 @@ fn check_alias_chain_consistent<'a>(
     else {
         return Ok(());
     };
+    let name = ref_base(name);
 
     let (next_col_key, next_col, next_var) = if collection.is_empty() {
         let Some((ck, nc, nv)) = find_bare_variable_in(&doc.collections, name) else {
@@ -414,21 +447,18 @@ fn check_alias_chain_consistent<'a>(
         (ck, nc, nv)
     };
 
-    if chain
-        .iter()
-        .any(|&(c, v)| c == next_col_key && v == name.as_str())
-    {
+    if chain.iter().any(|&(c, v)| c == next_col_key && v == name) {
         return Err(DesignError::Validation(format!(
             "variable alias cycle detected involving `{next_col_key}.{name}` (mode `{cur_mode}`)"
         )));
     }
 
     if assigned_modes.contains_key(next_col_key) {
-        chain.push((next_col_key, name.as_str()));
+        chain.push((next_col_key, name));
         let res = check_alias_chain_consistent(
             doc,
             next_col_key,
-            name.as_str(),
+            name,
             assigned_modes,
             chain,
             canonical_modes_by_col,
@@ -451,11 +481,11 @@ fn check_alias_chain_consistent<'a>(
             continue;
         }
         assigned_modes.insert(next_col_key, next_mode.clone());
-        chain.push((next_col_key, name.as_str()));
+        chain.push((next_col_key, name));
         let res = check_alias_chain_consistent(
             doc,
             next_col_key,
-            name.as_str(),
+            name,
             assigned_modes,
             chain,
             canonical_modes_by_col,
@@ -477,15 +507,17 @@ fn check_variable_alias_cycles(doc: &AkDesignDocument) -> DesignResult<()> {
                 let VariableValue::Alias { collection, name } = val else {
                     continue;
                 };
+                let base = ref_base(name);
                 let exists = if collection.is_empty() {
-                    find_bare_variable_in(&doc.collections, name).is_some()
+                    find_bare_variable_in(&doc.collections, base).is_some()
                 } else {
                     find_collection_in(&doc.collections, collection)
-                        .is_some_and(|(_, target_col)| target_col.variables.contains_key(name))
+                        .is_some_and(|(_, target_col)| target_col.variables.contains_key(base))
                 };
                 if !exists {
                     return Err(DesignError::Validation(format!(
-                        "token `{col_name}.{var_key}` mode `{mode}` aliases missing token `{collection}.{name}`"
+                        "token `{col_name}.{var_key}` mode `{mode}` aliases missing token `{}`",
+                        shown_alias(collection, name)
                     )));
                 }
             }
@@ -742,27 +774,34 @@ pub fn validate_document_invariants_with_limits(
         for (prop, raw_ref) in token_refs {
             if is_missing_token(doc, &raw_ref) {
                 return Err(DesignError::Validation(format!(
-                    "node `{}` property `{prop}` references missing token `{raw_ref}`",
-                    node.id
+                    "node `{}` property `{prop}` references missing token `{}`",
+                    node.id,
+                    shown_ref(&raw_ref)
                 )));
             }
         }
     }
 
+    for page in &doc.pages {
+        if let Some(raw_ref) = &page.background_token
+            && is_missing_token(doc, raw_ref)
+        {
+            return Err(DesignError::Validation(format!(
+                "page `{}` property `background_token` references missing token `{}`",
+                page.id,
+                shown_ref(raw_ref)
+            )));
+        }
+    }
+
     for (style_name, style) in &doc.styles {
         let mut style_refs = Vec::new();
-        for (idx, paint) in style.paints.iter().enumerate() {
-            collect_paint_token_refs(&paint.kind, &format!("paints[{idx}]"), &mut style_refs);
-        }
-        if let Some(ts) = &style.text_style
-            && let Some(tok) = &ts.color_token
-        {
-            style_refs.push(("text_style.color_token".to_owned(), tok.clone()));
-        }
+        collect_style_token_refs(style, &mut style_refs);
         for (prop, raw_ref) in style_refs {
             if is_missing_token(doc, &raw_ref) {
                 return Err(DesignError::Validation(format!(
-                    "style `{style_name}` property `{prop}` references missing token `{raw_ref}`"
+                    "style `{style_name}` property `{prop}` references missing token `{}`",
+                    shown_ref(&raw_ref)
                 )));
             }
         }

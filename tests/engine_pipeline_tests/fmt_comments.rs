@@ -96,3 +96,26 @@ fn lint_fix_keeps_the_comments_of_all_files() {
         assert_eq!(comments(before), comments(&after), "{after}");
     }
 }
+
+#[test]
+fn fmt_keeps_comments_and_faded_tokens_together() {
+    let dir = TempDir::new().unwrap();
+    let source = "design \"D\" version=1 {\n  tokens \"T\" modes=[light] { color brand = #336699 /* blue */ }\n  // the screen\n  page \"Home\" id=\"home\" bg=$brand/0.1 { // faded page\n    rect \"Box\" id=\"home.recent.1\" w=10 h=10 fill=$brand/0.2 { // faded box\n      // $brand/99% is no reference here\n      stroke $brand/50% weight=1 // half\n      shadow x=0 y=1 blur=2 spread=0 color=$brand/0.15 // soft\n    }\n  }\n}\n";
+    write_workspace_file(dir.path(), "home.akd", source.as_bytes());
+    let engine = DesignEngine::new(dir.path()).unwrap();
+    engine.fmt("home.akd", false, true).unwrap();
+    let once = read(dir.path(), "home.akd");
+    assert_eq!(comments(source), comments(&once), "{once}");
+    for (written, comment) in [
+        ("bg=$brand/10%", "// faded page"),
+        ("fill=$brand/20%", "// faded box"),
+        ("$brand/50%", "// half"),
+        ("$brand/15%", "// soft"),
+    ] {
+        let line = once.lines().find(|line| line.contains(written));
+        let line = line.unwrap_or_else(|| panic!("no `{written}`:\n{once}"));
+        assert!(line.ends_with(comment), "{line}");
+    }
+    engine.fmt("home.akd", false, true).unwrap();
+    assert_eq!(read(dir.path(), "home.akd"), once);
+}

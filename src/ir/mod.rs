@@ -38,6 +38,7 @@ pub mod text;
 pub mod text_link;
 pub mod text_list;
 pub mod text_paint;
+mod token_alpha;
 pub mod variable;
 pub mod vector_blobs;
 pub(crate) mod wire_render_only;
@@ -56,6 +57,7 @@ pub use code_connect::*;
 pub use diagnostics::{
     DiagnosticIndex, DiagnosticList, extend_diagnostics_dedup, summarize_diagnostics,
 };
+pub(crate) use diagnostics::{PAGE_BACKGROUND_TOKEN_NOT_EXPORTED, without_file_only};
 pub use documentation::*;
 pub(crate) use effect_words::*;
 pub use export_preset::*;
@@ -96,6 +98,7 @@ pub use text_link::*;
 pub use text_list::*;
 pub(crate) use text_paint::stored_paint_conflict;
 pub use text_paint::*;
+pub use token_alpha::*;
 pub use variable::*;
 pub use wire_render_only::RenderOnlyMessage;
 pub use wire_types::*;
@@ -319,6 +322,9 @@ pub struct PageMeta {
     pub id: NodeId,
     pub name: String,
     pub background: Option<ColorRgba>,
+    /// The variable that gives the page its background colour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub background_token: Option<String>,
     pub root_children: Vec<NodeId>,
 }
 

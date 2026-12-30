@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{
-    AkDesignDocument, AssetStore, EditPlan, FilePrecondition, ModuleKind, NodeId, Paint, PaintKind,
-    ParseMode, ParsedModule, PlannedFileDelete, PlannedFileWrite, SplitProject, UseDecl,
+    AkDesignDocument, AssetStore, CapabilityDiagnostic, EditPlan, FilePrecondition, ModuleKind,
+    NodeId, ParseMode, ParsedModule, PlannedFileDelete, PlannedFileWrite, SplitProject, UseDecl,
     VariableCollection,
 };
 use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
@@ -15,6 +15,7 @@ use crate::split_io::{
     serialize_sync_back_fig_envelope_sidecar,
 };
 use crate::traits::DesignFormatter;
+use crate::vcs::token_refs::{ref_base, shown_ref};
 
 use super::reparse_formatted_module;
 use super::validate::is_figma_wire_id;
@@ -25,6 +26,7 @@ pub(super) struct SyncBackPlanState<'a> {
     pub deleted_paths: &'a BTreeSet<String>,
     pub new_page_paths: Vec<String>,
     pub child_order: BTreeMap<String, Vec<String>>,
+    pub diagnostics: Vec<CapabilityDiagnostic>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -44,6 +46,7 @@ pub(super) fn build_sync_back_edit_plan(
         deleted_paths,
         mut new_page_paths,
         child_order,
+        diagnostics,
     } = state;
 
     let mut deletes = Vec::with_capacity(deleted_paths.len());
@@ -220,6 +223,7 @@ pub(super) fn build_sync_back_edit_plan(
             deletes,
         },
         guard,
+        diagnostics,
     })
 }
 
@@ -310,57 +314,26 @@ fn any_page_needs_root_order(
     false
 }
 
-pub(super) fn validate_paint_token_refs(
-    paint: &Paint,
-    module_path: &str,
-    modules: &BTreeMap<String, ParsedModule>,
-    alias_tables: &BTreeMap<&str, BTreeMap<&str, &str>>,
-) -> DesignResult<()> {
-    match &paint.kind {
-        PaintKind::Solid {
-            token_ref: Some(tok),
-            ..
-        } => validate_token_ref_in_modules(tok, module_path, modules, alias_tables),
-        PaintKind::GradientLinear { stops, .. }
-        | PaintKind::GradientRadial { stops, .. }
-        | PaintKind::GradientAngular { stops, .. }
-        | PaintKind::GradientDiamond { stops, .. } => {
-            for stop in stops {
-                if let Some(tok) = &stop.token_ref {
-                    validate_token_ref_in_modules(tok, module_path, modules, alias_tables)?;
-                }
-            }
-            Ok(())
-        }
-        PaintKind::Solid {
-            token_ref: None, ..
-        }
-        | PaintKind::Image { .. }
-        | PaintKind::Pattern { .. }
-        | PaintKind::Video { .. }
-        | PaintKind::Custom { .. } => Ok(()),
-    }
-}
-
 pub(super) fn validate_token_ref_in_modules(
     raw_ref: &str,
     module_path: &str,
     modules: &BTreeMap<String, ParsedModule>,
     alias_tables: &BTreeMap<&str, BTreeMap<&str, &str>>,
 ) -> DesignResult<()> {
-    let (had_sigil, body) = match raw_ref.strip_prefix('$') {
+    let shown = shown_ref(raw_ref);
+    let (had_sigil, body) = match ref_base(raw_ref).strip_prefix('$') {
         Some(s) => (true, s),
-        None => (false, raw_ref),
+        None => (false, ref_base(raw_ref)),
     };
     if body.is_empty() {
         return Err(DesignError::Validation(format!(
-            "dangling token reference `{raw_ref}` in `{module_path}`: empty token reference"
+            "dangling token reference `{shown}` in `{module_path}`: empty token reference"
         )));
     }
     if let Some((prefix, rest)) = body.split_once('.') {
         if rest.is_empty() {
             return Err(DesignError::Validation(format!(
-                "dangling token reference `{raw_ref}` in `{module_path}`: empty token name"
+                "dangling token reference `{shown}` in `{module_path}`: empty token name"
             )));
         }
         if let Some(&target_path) = alias_tables.get(module_path).and_then(|m| m.get(prefix)) {
@@ -369,7 +342,7 @@ pub(super) fn validate_token_ref_in_modules(
                 return Ok(());
             }
             return Err(DesignError::Validation(format!(
-                "dangling token reference `{raw_ref}` in `{module_path}`: `{rest}` not found in `{target_path}`"
+                "dangling token reference `{shown}` in `{module_path}`: `{rest}` not found in `{target_path}`"
             )));
         }
         if !had_sigil {
@@ -379,7 +352,7 @@ pub(super) fn validate_token_ref_in_modules(
             }
         }
         return Err(DesignError::Validation(format!(
-            "dangling token reference `{raw_ref}` in `{module_path}`: unknown import alias `{prefix}`"
+            "dangling token reference `{shown}` in `{module_path}`: unknown import alias `{prefix}`"
         )));
     }
 
@@ -390,7 +363,7 @@ pub(super) fn validate_token_ref_in_modules(
         }
     }
     Err(DesignError::Validation(format!(
-        "dangling token reference `{raw_ref}` in `{module_path}`: expected `$alias.token`"
+        "dangling token reference `{shown}` in `{module_path}`: expected `$alias.token`"
     )))
 }
 
@@ -538,7 +511,7 @@ pub(super) fn validate_style_ref_in_modules(
 ) -> DesignResult<()> {
     let (had_sigil, body) = match raw_ref.strip_prefix('@') {
         Some(s) => (true, s),
-        None => (false, raw_ref),
+        None => (false, ref_base(raw_ref)),
     };
     if body.is_empty() {
         return Err(DesignError::Validation(format!(

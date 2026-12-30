@@ -65,8 +65,9 @@ enum Role {
     Unfollowed,
     /// The variable a value is bound to; variables are always kept, so it is not followed either.
     Alias,
-    /// `colorVar`, which binds only in a fill or a stroke.
+    /// `colorVar`, which binds only in a fill, a stroke or an effect.
     PaintToken,
+    /// The paints and effects of the node.
     Paints,
     VariableBindings,
     /// One of [`STYLE_FIELDS`].
@@ -91,7 +92,7 @@ impl Role {
             "colorVar" => Self::PaintToken,
             "type" if def_name == "Effect" => Self::EffectType,
             _ if def_name != "NodeChange" => Self::Plain,
-            "fillPaints" | "strokePaints" => Self::Paints,
+            "fillPaints" | "strokePaints" | "effects" => Self::Paints,
             "variableConsumptionMap" | "parameterConsumptionMap" => Self::VariableBindings,
             "vectorData" => Self::Unbound,
             "derivedSymbolData" => Self::Derived,

@@ -33,6 +33,7 @@ fn dialog_in_round_clip(shadow: Option<EffectKind>) -> Scene {
     scene.doc.pages = vec![PageMeta {
         id: "page".into(),
         background: Some(ColorRgba::new(grey[0], grey[1], grey[2], 1.0)),
+        background_token: None,
         root_children: vec![scene.root.clone()],
         ..PageMeta::default()
     }];
@@ -116,6 +117,7 @@ fn glass_over_black(narrower: f32, clip: Option<f32>, page: [f32; 4]) -> Scene {
     scene.doc.pages = vec![PageMeta {
         id: "page".into(),
         background: Some(ColorRgba::new(r, g, b, a)),
+        background_token: None,
         root_children: vec![scene.root.clone()],
         ..PageMeta::default()
     }];

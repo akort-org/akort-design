@@ -284,6 +284,7 @@ pub fn build_rich_document() -> (AkDesignDocument, AssetStore) {
             id: NodeId::new("page.app"),
             name: "App".to_owned(),
             background: Some(ColorRgba::new(0.95, 0.95, 0.97, 1.0)),
+            background_token: None,
             root_children: vec![
                 NodeId::new("sec.flows"),
                 NodeId::new("screen.home"),
@@ -295,6 +296,7 @@ pub fn build_rich_document() -> (AkDesignDocument, AssetStore) {
             id: NodeId::new("page.library"),
             name: "Library".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("comp.btn"), NodeId::new("comp.card")],
         },
     ];

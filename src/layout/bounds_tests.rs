@@ -20,6 +20,7 @@ fn with_shadow(mut node: NodeRecord) -> NodeRecord {
             show_shadow_behind_node: false,
         },
         blend_mode: BlendMode::Normal,
+        color_token: None,
     });
     node
 }

@@ -29,6 +29,7 @@ fn background_blur_blurs_backdrop_under_node() {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::BackgroundBlur { radius: 8.0 },
+        color_token: None,
     });
     glass.fills.push(solid_paint(1.0, 1.0, 1.0, 0.1));
 
@@ -71,6 +72,7 @@ fn page_honors_top_level_sibling_mask_in_raster_and_svg() {
         id: NodeId::new("page-mask"),
         name: "Masked Page".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![mask_circle.id.clone(), target_rect.id.clone()],
     });
     doc.nodes.insert(mask_circle.id.clone(), mask_circle);
@@ -257,6 +259,7 @@ fn a_blurred_pass_through_layer_blends_its_content_with_nothing_below() {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::LayerBlur { radius: 4.0 },
+        color_token: None,
     });
 
     let mut child = make_node("child", NodeKind::Rectangle, 0.0, 0.0, 32.0, 32.0);
@@ -300,6 +303,7 @@ fn pass_through_blur_preserves_external_edge_and_scales_bg_blur_with_opacity() {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::LayerBlur { radius: 4.0 },
+        color_token: None,
     });
     let mut child = make_node("child", NodeKind::Rectangle, 0.0, 0.0, 10.0, 10.0);
     child.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));
@@ -331,6 +335,7 @@ fn pass_through_blur_preserves_external_edge_and_scales_bg_blur_with_opacity() {
             visible: true,
             blend_mode: BlendMode::Normal,
             kind: EffectKind::BackgroundBlur { radius: 8.0 },
+            color_token: None,
         });
         r.children = vec![left.id.clone(), right.id.clone(), glass.id.clone()];
         for n in [r, left, right, glass] {
@@ -378,6 +383,7 @@ fn f57_normal_node_opacity_scales_backdrop_blur_smoothly() {
                 visible: true,
                 blend_mode: BlendMode::Normal,
                 kind: EffectKind::BackgroundBlur { radius: 8.0 },
+                color_token: None,
             });
             root.children.push(glass.id.clone());
             doc.nodes.insert(glass.id.clone(), glass);
@@ -494,6 +500,7 @@ fn f68_huge_effect_parameters_do_not_overflow_or_panic() {
             spread: 1e30,
             show_shadow_behind_node: true,
         },
+        color_token: None,
     });
     rect.effects.push(Effect {
         visible: true,
@@ -505,11 +512,13 @@ fn f68_huge_effect_parameters_do_not_overflow_or_panic() {
             radius: 1e30,
             spread: -1e30,
         },
+        color_token: None,
     });
     rect.effects.push(Effect {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::LayerBlur { radius: 1e30 },
+        color_token: None,
     });
     board.children = vec![rect.id.clone()];
     doc.nodes.insert(board.id.clone(), board);

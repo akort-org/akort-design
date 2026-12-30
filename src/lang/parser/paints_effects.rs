@@ -62,9 +62,7 @@ impl<'a> Parser<'a> {
             "color" => {
                 if matches!(node.kind, NodeKind::Text | NodeKind::TextPath) {
                     let text = node.text.get_or_insert_with(TextData::default);
-                    if let TokenKind::TokenRef(tok) = &self.peek().kind {
-                        let tok = tok.clone();
-                        self.advance();
+                    if let Some(tok) = self.take_color_token() {
                         text.default_style.color_token = Some(tok.clone());
                         node.variable_bindings
                             .fields
@@ -115,28 +113,24 @@ impl<'a> Parser<'a> {
                 ..Paint::default()
             });
         }
-        let tok = self.peek().clone();
-        match &tok.kind {
-            TokenKind::TokenRef(name) => {
-                let name = name.clone();
-                self.advance();
-                Ok(Paint {
-                    kind: PaintKind::Solid {
-                        color: ColorRgba::default(),
-                        token_ref: Some(name),
-                    },
-                    ..Paint::default()
-                })
-            }
-            _ => Err(self.error_at(
-                &tok,
-                format!(
-                    "expected color or `$token` for fill, found `{}`",
-                    token_desc(&tok.kind)
-                ),
-                None,
-            )),
+        if let Some(name) = self.take_color_token() {
+            return Ok(Paint {
+                kind: PaintKind::Solid {
+                    color: ColorRgba::default(),
+                    token_ref: Some(name),
+                },
+                ..Paint::default()
+            });
         }
+        let tok = self.peek().clone();
+        Err(self.error_at(
+            &tok,
+            format!(
+                "expected color or `$token` for fill, found `{}`",
+                token_desc(&tok.kind)
+            ),
+            None,
+        ))
     }
 
     fn parse_paint_head(&mut self, fill_syntax: Option<&mut FillSyntax>) -> DesignResult<Paint> {
@@ -154,20 +148,19 @@ impl<'a> Parser<'a> {
             return Ok(paint);
         }
         let tok = self.peek().clone();
+        if let Some(name) = self.take_color_token() {
+            paint.kind = PaintKind::Solid {
+                color: ColorRgba::default(),
+                token_ref: Some(name),
+            };
+            if let Some(fs) = fill_syntax {
+                fs.color = Some(tok.start_byte..tok.end_byte);
+                fs.is_token = true;
+            }
+            return Ok(paint);
+        }
 
         match &tok.kind {
-            TokenKind::TokenRef(name) => {
-                let name = name.clone();
-                self.advance();
-                paint.kind = PaintKind::Solid {
-                    color: ColorRgba::default(),
-                    token_ref: Some(name),
-                };
-                if let Some(fs) = fill_syntax {
-                    fs.color = Some(tok.start_byte..tok.end_byte);
-                    fs.is_token = true;
-                }
-            }
             TokenKind::Ident(s) if s == "solid" => {
                 self.advance();
                 paint.kind = PaintKind::Solid {
@@ -308,7 +301,7 @@ impl<'a> Parser<'a> {
             if let Some(fs) = fill_syntax.as_deref_mut() {
                 let is_solid = matches!(&paint.kind, PaintKind::Solid { .. });
                 let val_start = self.peek().start_byte;
-                let val_is_token = matches!(self.peek().kind, TokenKind::TokenRef(_));
+                let val_is_token = self.at_color_token();
                 if !self.apply_paint_attr(&mut paint, &key, &key_tok)? {
                     return Err(self.error_at(
                         &key_tok,
@@ -386,9 +379,7 @@ impl<'a> Parser<'a> {
             }
             "color" => {
                 if let PaintKind::Solid { color, token_ref } = &mut paint.kind {
-                    if let TokenKind::TokenRef(tok) = &self.peek().kind {
-                        let tok = tok.clone();
-                        self.advance();
+                    if let Some(tok) = self.take_color_token() {
                         *token_ref = Some(tok);
                     } else {
                         *color = self.expect_color()?;
@@ -403,7 +394,7 @@ impl<'a> Parser<'a> {
             }
             "token" => {
                 if let PaintKind::Solid { token_ref, .. } = &mut paint.kind {
-                    *token_ref = Some(self.expect_string("paint token")?);
+                    *token_ref = Some(self.expect_color_ref_string("paint token")?);
                 } else {
                     return Err(self.error_at(
                         key_tok,
@@ -540,11 +531,10 @@ impl<'a> Parser<'a> {
                         return Err(self.error_at(&key, message, None));
                     }
                     self.expect_token(TokenKind::Eq, "`=`")?;
-                    token_ref = Some(self.expect_string("gradient stop token")?);
+                    token_ref = Some(self.expect_color_ref_string("gradient stop token")?);
                 }
-            } else if let TokenKind::TokenRef(t) = &self.peek().kind {
-                token_ref = Some(t.clone());
-                self.advance();
+            } else if let Some(token) = self.take_color_token() {
+                token_ref = Some(token);
                 if self.is_color_start() {
                     color = self.expect_color()?;
                 }
@@ -581,17 +571,14 @@ impl<'a> Parser<'a> {
                     color: self.expect_color()?,
                     token_ref: None,
                 };
+            } else if let Some(name) = self.take_color_token() {
+                stroke.paint.kind = PaintKind::Solid {
+                    color: ColorRgba::default(),
+                    token_ref: Some(name),
+                };
             } else {
                 let tok = self.peek().clone();
                 match &tok.kind {
-                    TokenKind::TokenRef(name) => {
-                        let name = name.clone();
-                        self.advance();
-                        stroke.paint.kind = PaintKind::Solid {
-                            color: ColorRgba::default(),
-                            token_ref: Some(name),
-                        };
-                    }
                     TokenKind::Ident(s)
                         if matches!(
                             s.as_str(),
@@ -645,6 +632,7 @@ impl<'a> Parser<'a> {
     ) -> DesignResult<Effect> {
         let mut visible = true;
         let mut blend_mode = BlendMode::Normal;
+        let mut color_token = None;
         let kind = match kw {
             "shadow" | "inner-shadow" => {
                 let (mut color, mut offset_x, mut offset_y, mut radius, mut spread, mut behind) =
@@ -658,7 +646,13 @@ impl<'a> Parser<'a> {
                         "y" => offset_y = self.expect_f32("shadow y")?,
                         "blur" | "radius" => radius = self.expect_f32("shadow blur")?,
                         "spread" => spread = self.expect_f32("shadow spread")?,
-                        "color" => color = self.expect_color()?,
+                        "color" => match self.take_color_token() {
+                            Some(token) => color_token = Some(token),
+                            None => color = self.expect_color()?,
+                        },
+                        "color-token" => {
+                            color_token = Some(self.parse_color_token_attr("shadow color token")?);
+                        }
                         "behind" => behind = self.expect_bool("shadow behind")?,
                         _ if self.apply_common_effect_attr(
                             &key,
@@ -725,6 +719,7 @@ impl<'a> Parser<'a> {
             visible,
             blend_mode,
             kind,
+            color_token,
         })
     }
 

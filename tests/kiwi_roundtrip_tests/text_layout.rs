@@ -31,6 +31,7 @@ fn prepared_render_data_emits_derived_text_for_invalidated_nodes() {
             id: page_id.clone(),
             name: "Page 1".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![text_id.clone()],
         }],
         ..Default::default()
@@ -229,6 +230,7 @@ fn regenerated_glyphs_emit_real_vector_outlines_and_deduplicate() {
             id: page_id.clone(),
             name: "Page 1".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![text_id.clone()],
         }],
         ..Default::default()
@@ -603,6 +605,7 @@ fn wrapped_auto_layout_space_between_align_content_roundtrips() {
             id: page_id.clone(),
             name: "Page 1".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![frame_id.clone()],
         }],
         ..Default::default()

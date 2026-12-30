@@ -136,6 +136,7 @@ pub(super) fn doc_with(nodes: Vec<NodeRecord>, roots: &[&str]) -> AkDesignDocume
             id: NodeId::new("page"),
             name: "page".to_owned(),
             background: None,
+            background_token: None,
             root_children: roots.iter().map(|r| NodeId::new(*r)).collect(),
         }],
         ..AkDesignDocument::default()
@@ -248,6 +249,7 @@ fn effect(kind: EffectKind) -> Effect {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind,
+        color_token: None,
     }
 }
 

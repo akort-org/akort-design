@@ -229,6 +229,7 @@ fn duplicate_imported_semantic_ids_disambiguate_node_id_and_source_id() {
             id: page_id.clone(),
             name: "Page 1".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![rect_a_id.clone(), rect_b_id.clone()],
         }],
         ..Default::default()
@@ -333,6 +334,7 @@ fn clearing_managed_akort_plugin_fields_strips_stale_payload_while_preserving_fo
             id: page_id.clone(),
             name: "Page 1".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![comp_id.clone(), inst_id.clone()],
         }],
         preserved: Some(preserved.into()),
@@ -451,6 +453,7 @@ fn invalidated_node_preserves_export_settings_and_drops_stale_layout_fields() {
             id: page_id.clone(),
             name: "Page 1".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![card_id.clone()],
         }],
         ..Default::default()

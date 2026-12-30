@@ -14,6 +14,9 @@ mod source_ext;
 mod stored_layout;
 mod stored_outlines;
 mod streaming_build;
+mod token_alpha;
+#[path = "../support/token_alpha.rs"]
+mod token_alpha_fixtures;
 mod tx_commit;
 mod watch_matrix;
 mod wire_fidelity;

@@ -580,22 +580,14 @@ impl<'a> Parser<'a> {
             "line-height" => ts.line_height = self.parse_line_height()?,
             "letter-spacing" => ts.letter_spacing = self.parse_letter_spacing()?,
             "color" => {
-                if let TokenKind::TokenRef(tok) = &self.peek().kind {
-                    let tok = tok.clone();
-                    self.advance();
+                if let Some(tok) = self.take_color_token() {
                     ts.color_token = Some(tok);
                 } else {
                     ts.color = Some(self.expect_color()?);
                 }
             }
             "color-token" => {
-                if let TokenKind::TokenRef(tok) = &self.peek().kind {
-                    let tok = tok.clone();
-                    self.advance();
-                    ts.color_token = Some(tok);
-                } else {
-                    ts.color_token = Some(self.expect_string("color token")?);
-                }
+                ts.color_token = Some(self.parse_color_token_attr("color token")?);
             }
             "case" => {
                 let tok = self.peek().clone();

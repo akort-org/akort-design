@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, BindingField, BindingKeyTarget, NodeId, NodeRecord, OPACITY_PERCENT_KEY,
-    PreservedFigData, SharedStyleKind, TEXT_LEVEL, TextCase, TextDecoration, TextStyle,
-    Transform2D, VariableMode, VariableType, VariableValue, WireGuid, binding_key,
-    effective_binding, expand_shorthand_fields,
+    AkDesignDocument, BindingField, BindingKeyTarget, DiagnosticList, NodeId, NodeRecord,
+    OPACITY_PERCENT_KEY, PreservedFigData, SharedStyleKind, TEXT_LEVEL, TextCase, TextDecoration,
+    TextStyle, Transform2D, VariableMode, VariableType, VariableValue, WireGuid, binding_key,
+    effective_binding, expand_shorthand_fields, token_name_for_fig,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::stream::WireStoreReader;
@@ -504,6 +504,7 @@ pub(super) fn emit_internal_canvas_resources(
     emitted_guids: &mut BTreeSet<WireGuid>,
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
+    diagnostics: &mut DiagnosticList,
 ) -> DesignResult<usize> {
     let (preserved, schema, ic_guid) = (ctx.preserved, ctx.schema, ctx.internal_canvas_guid);
     let text_level = preserved.map_or(TEXT_LEVEL, |p| p.text_level);
@@ -641,7 +642,7 @@ pub(super) fn emit_internal_canvas_resources(
                 cg,
                 vidx,
                 "VARIABLE",
-                wire_name(&var_def.name, vg).to_owned(),
+                token_name_for_fig(wire_name(&var_def.name, vg)).to_owned(),
             );
             if let Some(desc) = &var_def.description {
                 v_nc.insert("description".to_owned(), KiwiValue::String(desc.clone()));
@@ -706,11 +707,13 @@ pub(super) fn emit_internal_canvas_resources(
                 paints: paints
                     .map(|paint| paint_from_kiwi(paint, schema, names, images))
                     .collect(),
-                effects: effects.map(|own| effect_from_kiwi(own, schema)).collect(),
+                effects: effects
+                    .map(|own| effect_from_kiwi(own, schema, names))
+                    .collect(),
             }
         };
         let names = ctx.var_guid_to_token;
-        let style = &*older_text::completed_style(style, raw, read, names, text_level);
+        let style = &*older_text::completed_style(style, raw, read, names, text_level, diagnostics);
         let style_matches = raw_entry.as_ref().is_some_and(|(raw_style, _)| {
             style_matches_raw_nc(
                 style,
@@ -820,7 +823,7 @@ pub(super) fn emit_internal_canvas_resources(
             let ke: Vec<KiwiValue> = style
                 .effects
                 .iter()
-                .map(|e| effect_to_kiwi(e, schema))
+                .map(|e| effect_to_kiwi(e, schema, ctx.resolve_var_guid))
                 .collect::<DesignResult<_>>()?;
             s_nc.insert("effects".to_owned(), KiwiValue::Array(ke));
         }

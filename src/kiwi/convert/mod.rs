@@ -1,6 +1,11 @@
 mod absent_refs;
 mod asset_refs;
 mod blob_table;
+#[cfg(test)]
+mod color_edge_tests;
+#[cfg(test)]
+mod color_export_tests;
+mod color_refs;
 mod compile_pass;
 mod component_props;
 mod component_props_merge;
@@ -8,6 +13,7 @@ mod derived_text;
 mod documentation;
 mod effects;
 mod export_presets;
+mod faded_colors;
 mod geometry;
 mod guides;
 mod import_media;
@@ -24,6 +30,7 @@ mod older_import;
 mod older_text;
 mod opacity_units;
 mod override_paths;
+mod page_background;
 pub(crate) mod page_layers;
 mod paints;
 mod path_encode;
@@ -34,6 +41,7 @@ mod render_facts;
 mod render_only;
 mod scene_headers;
 mod settle_texts;
+mod shadow_tokens;
 mod stated_look;
 mod stroke_fresh;
 mod stroke_looks;
@@ -69,6 +77,7 @@ pub use legacy_upgrade::{
     estimate_sidecar_json_parse_peak_bytes, upgrade_legacy_preserved_envelope_with_budget,
 };
 pub(crate) use older_import::{lost_thumbnails, moved_components};
+pub(crate) use older_text::SHADOW_TOKEN_LEVEL;
 pub(crate) use paints::RawStylePaintDecoder;
 pub(crate) use path_encode::parse_svg_path_strict;
 pub(crate) use raw_match::match_preserved_stroke_geometry_with_reader;

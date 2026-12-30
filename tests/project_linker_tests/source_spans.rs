@@ -356,6 +356,7 @@ fn linked_unparsed_module_nodes_and_pages_get_file_only_spans() {
                 id: NodeId::new("page.unspanned"),
                 name: "Unspanned".to_owned(),
                 background: None,
+                background_token: None,
                 root_children: vec![NodeId::new("page.node")],
             }],
             nodes,

@@ -40,6 +40,7 @@ fn edited_geometry_parent_relative_transforms_flips_and_grid_roundtrip() {
             id: page_id.clone(),
             name: "Page 1".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![
                 parent_id.clone(),
                 flip_x_only_id.clone(),

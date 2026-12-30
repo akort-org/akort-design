@@ -11,7 +11,9 @@ use crate::ir::{
     TextStyle, VariableValue,
 };
 use crate::scene::tree::{is_fill_binding_field, is_stroke_binding_field};
-use crate::variables::resolve::{BoundPaintSlot, bound_paint_slot};
+use crate::variables::resolve::{
+    BoundPaintSlot, bound_paint_slot, effect_color_index, shadow_color_mut, shadow_token,
+};
 
 /// Whether a variable colour keeps the paint's own opacity (`.fig` bake) or replaces it (rendering).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -28,6 +30,8 @@ pub(super) struct StyleAuthority {
     pub(super) keep_text_color: bool,
     pub(super) owns_fills: bool,
     pub(super) owns_strokes: bool,
+    /// The effects are those of a style, which its snapshot has already coloured.
+    pub(super) owns_effects: bool,
     /// Text runs that repeat the node's own colour, so they follow the style as well.
     pub(super) inherited_runs: Vec<usize>,
 }
@@ -103,6 +107,12 @@ pub(super) fn apply_node_value_bindings_with_alpha(
     let mut floats: Vec<(BindingKeyTarget, f32)> = Vec::new();
     for (key, value) in props {
         if authority.supersedes(key) {
+            continue;
+        }
+        if let Some(index) = effect_color_index(key) {
+            if !is_fallback && !authority.owns_effects {
+                apply_shadow_color(node, index, value);
+            }
             continue;
         }
         // Prefix checks also match gradient stops, which `BindingField::Fill` does not cover.
@@ -334,6 +344,16 @@ fn apply_color(
             set_stop_color(&mut node.to_mut().strokes[paint].paint, stop, color);
         }
         _ => {}
+    }
+}
+
+fn apply_shadow_color(node: &mut Cow<'_, NodeRecord>, index: usize, value: &VariableValue) {
+    let has_token = |effect| shadow_token(effect).is_some();
+    if let VariableValue::Color(resolved) = value
+        && node.effects.get(index).is_some_and(has_token)
+        && let Some(color) = shadow_color_mut(&mut node.to_mut().effects[index].kind)
+    {
+        *color = *resolved;
     }
 }
 

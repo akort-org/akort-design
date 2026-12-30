@@ -383,9 +383,11 @@ fn a_merge_reads_each_side_at_its_own_level() {
         let doc = &merged.document;
         assert_eq!(states(doc, "own"), (expected, expected));
         assert_eq!(states(doc, "copy"), (false, false));
-        // What a merge wrote is a text of today, so reading it again changes nothing.
+        // One side is of level 13. The merge settled what its instances state, which is level 14, but only
+        // an export adds the variables of its shadows, which are level 15.
         let level = doc.preserved.as_ref().expect("preserved").text_level;
-        assert_eq!(level, TEXT_LEVEL);
+        assert_eq!((level, TEXT_LEVEL), (14, 15));
+        // Reading it again changes nothing.
         let again = merge_scenes(doc, doc, doc).expect("merge");
         assert_eq!(again.document.nodes, doc.nodes);
     }

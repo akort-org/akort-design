@@ -474,6 +474,7 @@ fn blurred_inner_shadow_spread_in_strokes_shrinks_the_ring_without_approximation
             radius,
             spread,
         },
+        color_token: None,
     };
     let make = |kind, align, spread| {
         let mut node = shadowed(kind, &[]);

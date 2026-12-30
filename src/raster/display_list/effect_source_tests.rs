@@ -41,6 +41,7 @@ fn card(radius: f32) -> NodeRecord {
             visible: true,
             blend_mode: BlendMode::Normal,
             kind,
+            color_token: None,
         })
         .into();
     card

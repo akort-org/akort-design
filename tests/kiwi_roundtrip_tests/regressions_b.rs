@@ -398,6 +398,7 @@ fn foreign_plugin_data_with_shared_prefix_keeps_exact_order_across_edits() {
                 id: page_id.clone(),
                 name: "Page 1".to_owned(),
                 background: None,
+                background_token: None,
                 root_children: vec![rect_id.clone()],
             }],
             preserved: Some(preserved.into()),

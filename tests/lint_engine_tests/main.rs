@@ -2,6 +2,7 @@
 
 mod autofix;
 mod common;
+mod cross_features;
 mod dedup_merkle;
 mod ignored_input;
 mod overlaps;
@@ -10,5 +11,8 @@ mod rules_contrast;
 mod rules_contrast_components;
 mod rules_contrast_layers;
 mod scoped_lint;
+#[path = "../fixtures/shadow_document.rs"]
+mod shadow_document;
 mod style_findings;
+mod token_alpha;
 mod token_lint;

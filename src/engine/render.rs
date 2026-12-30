@@ -7,6 +7,7 @@ use crate::fs::FileSection;
 use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, ParityReport,
     ParityTarget, RenderSettings, ResolvedView, RgbaImage, ThemeOverlay, extend_diagnostics_dedup,
+    without_file_only,
 };
 use crate::kiwi::convert::{FigImportSource, RenderOnlyDocument, import_fig_for_render};
 use crate::kiwi::render_scan::RenderScope;
@@ -366,7 +367,10 @@ impl DesignEngine {
         let mut output = self.render_doc_to_raster_output_with_limits(
             &doc, assets, None, node_id, req, budget, limits,
         )?;
-        extend_diagnostics_dedup(&mut output.diagnostics, compiled.diagnostics);
+        extend_diagnostics_dedup(
+            &mut output.diagnostics,
+            without_file_only(compiled.diagnostics),
+        );
         Ok(RenderResult {
             artifact: compiled.artifact,
             output,

@@ -15,6 +15,7 @@ fn glass(visible: bool) -> Effect {
             kind: "GLASS".to_owned(),
             raw: UnknownEffectRaw::default(),
         },
+        color_token: None,
     }
 }
 

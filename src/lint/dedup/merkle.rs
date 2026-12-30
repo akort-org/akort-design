@@ -3,8 +3,8 @@ use sha2::{Digest, Sha256};
 use crate::ir::{
     AutoLayout, ColorRgba, CornerRadii, Effect, EffectKind, GridTrack, ImageFilters,
     InstanceOverride, LetterSpacing, LineHeight, NodeId, NodeKind, NodeRecord, OverrideValue,
-    Paint, PaintKind, PropertyValue, Stroke, StrokeWeights, TextData, TextStyle, Transform2D,
-    normalize_f32, normalize_f64,
+    Paint, PaintKind, PropertyValue, StatedLook, Stroke, StrokeWeights, TextData, TextStyle,
+    Transform2D, normalize_f32, normalize_f64,
 };
 
 pub(super) fn feed_str(h: &mut Sha256, s: &str) {
@@ -152,7 +152,9 @@ fn feed_instance_override(h: &mut Sha256, ov: &InstanceOverride) {
         }
         OverrideValue::Layer(layer) => {
             feed_str(h, "Layer");
-            feed_str(h, &format!("{layer:?}"));
+            // An effect without a token hashes as it did before effects had tokens.
+            let text = format!("{layer:?}").replace(", color_token: None }", " }");
+            feed_str(h, &text);
         }
     }
 }
@@ -400,6 +402,10 @@ fn feed_effect(h: &mut Sha256, effect: &Effect) {
             feed_unknown_raw(h, &raw.kiwi_bytes, raw.metadata.as_ref());
         }
     }
+    if let Some(token) = &effect.color_token {
+        feed_str(h, "color_token");
+        feed_str(h, token);
+    }
 }
 
 fn feed_grid_track(h: &mut Sha256, track: GridTrack) {
@@ -605,7 +611,11 @@ pub(super) fn hash_node_merkle(
     feed_opt_str(&mut h, node.matrix.map(|m| format!("{m:?}")).as_deref());
     feed_str(&mut h, &format!("{:?}", node.constraints));
     feed_corner_radii(&mut h, node.corner_radii);
-    feed_str(&mut h, &format!("{:?}", node.stated_look));
+    // A node that states nothing hashes as it did before nodes had this field.
+    if node.stated_look != StatedLook::default() {
+        feed_str(&mut h, "stated_look");
+        feed_str(&mut h, &format!("{:?}", node.stated_look));
+    }
     feed_f32(&mut h, node.corner_smoothing);
 
     feed_u64(&mut h, node.fills.len() as u64);

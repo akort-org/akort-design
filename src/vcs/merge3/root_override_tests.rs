@@ -79,6 +79,7 @@ fn doc(comp_a_id: &str, inst: Option<NodeRecord>) -> AkDesignDocument {
             id: NodeId::new("page-1"),
             name: "Page".to_owned(),
             background: None,
+            background_token: None,
             root_children,
         }],
         nodes,

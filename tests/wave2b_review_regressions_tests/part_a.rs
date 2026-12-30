@@ -301,6 +301,7 @@ fn f184_dashed_stroke_charges_budget_instead_of_solid_fallback() {
         doc.pages.push(PageMeta {
             id: pid,
             name: "Page".to_owned(),
+            background_token: None,
             root_children: vec![rid.clone()],
             ..Default::default()
         });

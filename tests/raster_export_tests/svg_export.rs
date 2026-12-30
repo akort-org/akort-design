@@ -470,6 +470,7 @@ fn f60_svg_export_parity_and_explicit_capability_diagnostics() {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::BackgroundBlur { radius: 4.0 },
+        color_token: None,
     });
 
     root.children = vec![

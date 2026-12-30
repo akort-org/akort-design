@@ -58,6 +58,7 @@ fn vector_doc(vector: VectorData, filled: bool, strokes: Vec<Stroke>) -> AkDesig
             id: page_id.clone(),
             name: "Page 1".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![node_id.clone()],
         }],
         ..Default::default()

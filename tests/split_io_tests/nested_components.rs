@@ -66,6 +66,7 @@ fn doc(kind: NodeKind, is_artboard: bool) -> AkDesignDocument {
         id: NodeId::new("page"),
         name: "Page".to_owned(),
         background: None,
+        background_token: None,
         root_children: roots
             .into_iter()
             .filter(|id| doc.nodes.contains_key(id))

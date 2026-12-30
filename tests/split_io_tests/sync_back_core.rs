@@ -447,6 +447,7 @@ fn sync_back_rejects_component_instancing_cycles_and_inconsistent_pages() {
         id: NodeId::new("page.app"),
         name: "Duplicate App".to_owned(),
         background: None,
+        background_token: None,
         root_children: Vec::new(),
     });
     assert!(matches!(
@@ -576,6 +577,7 @@ fn f112_sync_back_reorders_page_root_children_through_link() {
         id: NodeId::new("page.app"),
         name: "App".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![
             NodeId::new("screen.a"),
             NodeId::new("note.mid"),

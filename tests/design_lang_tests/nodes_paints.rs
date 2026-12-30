@@ -78,6 +78,7 @@ design "Precision Colors" version=1 {
             spread: 0.0,
             show_shadow_behind_node: false,
         },
+        color_token: None,
     });
 
     let fill_box = doc.nodes.get_mut(&NodeId::new("box.fill")).unwrap();

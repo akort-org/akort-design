@@ -19,16 +19,17 @@ use crate::assets::png_budget::read_bytes_budgeted;
 use crate::error::{DesignError, DesignResult};
 use crate::fs::WorkspaceFs;
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, CompiledFigArtifact, INTERNAL_COMPONENTS_PAGE_ID,
-    LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId, OverrideValue, PageMeta, Paint,
-    PaintKind, ResolvedView, SharedStyle, ThemeOverlay, VariableCollection, VariableValue,
-    ViewportSpec, summarize_diagnostics,
+    AkDesignDocument, CapabilityDiagnostic, CompiledFigArtifact, Effect,
+    INTERNAL_COMPONENTS_PAGE_ID, LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId,
+    OverrideValue, PageMeta, Paint, PaintKind, ResolvedView, SharedStyle, ThemeOverlay,
+    VariableCollection, VariableValue, ViewportSpec, split_ref, summarize_diagnostics,
 };
 use crate::limits::{MAX_FIG_INPUT_BYTES, RequestMemoryBudget};
 use crate::linker::{LinkedProject, build_cache_key_for_project, sha256_hex};
+use crate::variables::resolve::shadow_token;
 
-pub const COMPILER_VERSION: &str = concat!("akort-design-", env!("CARGO_PKG_VERSION"), "-r59");
-pub const SCHEMA_VERSION: &str = "fig-kiwi-101";
+pub const COMPILER_VERSION: &str = concat!("akort-design-", env!("CARGO_PKG_VERSION"), "-r60");
+pub const SCHEMA_VERSION: &str = "fig-kiwi-103";
 pub const DESIGN_CACHE_DIR: &str = ".akort/design-cache";
 pub(crate) const MAX_CACHE_DIAG_BYTES: usize = 1024 * 1024;
 
@@ -281,8 +282,10 @@ pub(super) fn is_non_default_mode(doc: &AkDesignDocument, col_name: &str, mode: 
     }
 }
 
-pub(super) fn strip_token_sigil(raw: &str) -> &str {
+/// The name in a token or style reference; a malformed one stays whole, so it names nothing here and fails to resolve.
+pub(super) fn reference_name(raw: &str) -> &str {
     let trimmed = raw.trim();
+    let trimmed = split_ref(trimmed).map_or(trimmed, |(base, _)| base);
     trimmed
         .strip_prefix('$')
         .or_else(|| trimmed.strip_prefix('@'))
@@ -301,7 +304,7 @@ fn find_var_key_in_collection<'a>(col: &'a VariableCollection, name: &str) -> Op
 }
 
 pub(super) fn match_token_in_doc(doc: &AkDesignDocument, raw: &str) -> Vec<(String, String)> {
-    let stripped = strip_token_sigil(raw);
+    let stripped = reference_name(raw);
     if stripped.is_empty() {
         return Vec::new();
     }
@@ -346,8 +349,8 @@ fn resolve_alias_targets(
     collection: &str,
     name: &str,
 ) -> Vec<String> {
-    let col_s = strip_token_sigil(collection);
-    let name_s = strip_token_sigil(name);
+    let col_s = reference_name(collection);
+    let name_s = reference_name(name);
     if name_s.is_empty() {
         return Vec::new();
     }
@@ -421,7 +424,7 @@ pub(super) fn propagate_variable_aliases(
 }
 
 fn token_ref_is_invalidated(raw_ref: &str, ctx: &TokenInvalidationCtx<'_>) -> bool {
-    let stripped = strip_token_sigil(raw_ref);
+    let stripped = reference_name(raw_ref);
     if stripped.is_empty() {
         return false;
     }
@@ -478,6 +481,11 @@ fn paint_references_invalidated_token(paint: &Paint, ctx: &TokenInvalidationCtx<
     }
 }
 
+fn effects_reference_invalidated_token(effects: &[Effect], ctx: &TokenInvalidationCtx<'_>) -> bool {
+    let mut tokens = effects.iter().filter_map(shadow_token);
+    tokens.any(|token| token_ref_is_invalidated(token, ctx))
+}
+
 pub(super) fn style_references_invalidated_token(
     style: &SharedStyle,
     ctx: &TokenInvalidationCtx<'_>,
@@ -486,6 +494,7 @@ pub(super) fn style_references_invalidated_token(
         .paints
         .iter()
         .any(|paint| paint_references_invalidated_token(paint, ctx))
+        || effects_reference_invalidated_token(&style.effects, ctx)
     {
         return true;
     }
@@ -534,6 +543,9 @@ pub(super) fn node_references_invalidated_resource(
     {
         return true;
     }
+    if effects_reference_invalidated_token(&node.effects, ctx) {
+        return true;
+    }
     if let Some(text) = &node.text {
         if text
             .default_style
@@ -552,14 +564,15 @@ pub(super) fn node_references_invalidated_resource(
             return true;
         }
     }
-    if node.instance_overrides.iter().any(|ov| {
-        matches!(
-            &ov.value,
-            OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints)
-                if paints
-                    .iter()
-                    .any(|paint| paint_references_invalidated_token(paint, ctx))
-        )
+    if node.instance_overrides.iter().any(|ov| match &ov.value {
+        OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) => paints
+            .iter()
+            .any(|paint| paint_references_invalidated_token(paint, ctx)),
+        OverrideValue::Layer(layer) => {
+            let effects = layer.visual.as_ref().and_then(|own| own.effects());
+            effects.is_some_and(|own| effects_reference_invalidated_token(own, ctx))
+        }
+        _ => false,
     }) {
         return true;
     }
@@ -709,6 +722,7 @@ pub(super) fn with_transient_components<'a>(
             id: NodeId::new(INTERNAL_COMPONENTS_PAGE_ID),
             name: "Internal Components".to_owned(),
             background: None,
+            background_token: None,
             root_children: roots.clone(),
         }),
     }
@@ -721,6 +735,9 @@ pub(super) fn view_covers_roots(view: &ResolvedView, roots: &[NodeId]) -> bool {
         view.instances.contains_key(&occ) && view.layout.contains_key(&occ)
     })
 }
+
+#[cfg(test)]
+mod token_alpha_tests;
 
 #[cfg(test)]
 mod tests {

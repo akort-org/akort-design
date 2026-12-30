@@ -6,7 +6,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, CompiledFigArtifact, DiffOptions,
     ParityReport, ParityTarget, ParseMode, RenderSettings, ResolvedView, ThemeOverlay,
-    extend_diagnostics_dedup,
+    extend_diagnostics_dedup, without_file_only,
 };
 use crate::kiwi::convert::{FigImportSource, import_fig_for_render, lost_thumbnails};
 use crate::kiwi::render_scan::RenderScope;
@@ -297,7 +297,7 @@ impl DesignEngine {
             // The compiled file already carries the theme.
             overlay: None,
             artifact: compiled.artifact,
-            compile_diagnostics: compiled.diagnostics,
+            compile_diagnostics: without_file_only(compiled.diagnostics),
             fence,
         })
     }

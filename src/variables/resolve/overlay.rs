@@ -2,11 +2,14 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, ColorRgba, SharedStyle, ThemeOverlay,
-    VariableCollection, VariableDef, VariableType, VariableValue, normalize_f32,
+    AkDesignDocument, CapabilityDiagnostic, ColorRgba, SharedStyle, ThemeOverlay, TokenAlpha,
+    VariableCollection, VariableDef, VariableType, VariableValue, encode_ref, normalize_f32,
+    split_ref,
 };
 
 use super::DiagSink;
+
+pub(crate) use crate::ir::shown_ref;
 
 pub fn parse_token_override_value(
     raw: &str,
@@ -23,6 +26,11 @@ pub fn parse_token_override_value(
         if target.split(['.', '/']).any(|seg| seg.trim().is_empty()) {
             return Err(DesignError::Validation(format!(
                 "invalid alias reference `{trimmed}` in token override"
+            )));
+        }
+        if !matches!(split_ref(target), Ok((_, None))) {
+            return Err(DesignError::Validation(format!(
+                "invalid alias reference `{trimmed}` in token override: a name cannot end in `{{N%}}`; write an alpha as in `$brand/20%`"
             )));
         }
         return Ok(VariableValue::Alias {
@@ -320,7 +328,7 @@ pub(crate) fn build_override_map(
     for (raw_key, raw_val) in &overlay.token_overrides {
         let ((col_key, var_name), rank) = match_override_key(doc, raw_key)?;
         let var_def = &doc.collections[&col_key].variables[&var_name];
-        let mut val = raw_val.clone();
+        let mut val = with_authored_alpha(doc, raw_val.clone())?;
         val.normalize();
         if !matches!(val, VariableValue::Alias { .. })
             && !value_matches_type(&val, var_def.var_type)
@@ -347,6 +355,35 @@ pub(crate) fn build_override_map(
         }
     }
     Ok(ranked.into_iter().map(|(k, (_, v))| (k, v)).collect())
+}
+
+/// Reads the `/20%` at the end of an override alias, which is still as its author wrote it; a variable really named so wins.
+fn with_authored_alpha(
+    doc: &AkDesignDocument,
+    value: VariableValue,
+) -> DesignResult<VariableValue> {
+    let VariableValue::Alias { collection, name } = &value else {
+        return Ok(value);
+    };
+    if alias_target(doc, collection, name).is_ok() {
+        return Ok(value);
+    }
+    let Some((base, text)) = name.rsplit_once('/') else {
+        return Ok(value);
+    };
+    if !matches!(split_ref(base), Ok((_, None))) || alias_target(doc, collection, base).is_err() {
+        return Ok(value);
+    }
+    let alpha = TokenAlpha::parse_modifier(text).map_err(|error| {
+        DesignError::Validation(format!(
+            "invalid token reference `${name}` in token override: {error}; {}",
+            error.hint()
+        ))
+    })?;
+    Ok(VariableValue::Alias {
+        collection: collection.clone(),
+        name: encode_ref(base, alpha),
+    })
 }
 
 fn match_qualified_collection_key(
@@ -387,7 +424,7 @@ fn match_override_key(
     if let Some((col_key, var_name)) = match_qualified_collection_key(doc, stripped) {
         return Ok(((col_key, var_name), 2));
     }
-    let (col_key, var_name) = find_bare_variable(doc, stripped)?;
+    let (col_key, var_name) = find_bare_variable(doc, stripped, stripped)?;
     Ok(((col_key, var_name), 1))
 }
 
@@ -410,16 +447,47 @@ pub(crate) fn lookup_effective_raw_value(
     lookup_mode_value(col_key, col, var_name, var_def, mode_key, None).ok()
 }
 
+/// The variable that a stored reference names, and the alpha it puts on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TokenTarget {
+    pub(crate) collection: String,
+    pub(crate) name: String,
+    pub(crate) alpha: Option<TokenAlpha>,
+}
+
+/// The variable that an alias names, whatever alpha it puts on it; [`alias_target`] tells both.
 pub(crate) fn resolve_alias_target(
     doc: &AkDesignDocument,
     collection: &str,
     name: &str,
 ) -> DesignResult<(String, String)> {
-    let col_trimmed = collection.trim();
-    let name_trimmed = name.trim();
-    if col_trimmed.is_empty() {
-        return parse_token_ref_target(doc, name_trimmed);
+    alias_target(doc, collection, name).map(|target| (target.collection, target.name))
+}
+
+pub(crate) fn alias_target(
+    doc: &AkDesignDocument,
+    collection: &str,
+    name: &str,
+) -> DesignResult<TokenTarget> {
+    if collection.trim().is_empty() {
+        return token_target(doc, name);
     }
+    let (base, alpha) = split_ref(name.trim())?;
+    let (collection, name) = find_alias_variable(doc, collection.trim(), base)
+        .map_err(|shown| DesignError::Validation(format!("unresolved alias `{shown}`")))?;
+    Ok(TokenTarget {
+        collection,
+        name,
+        alpha,
+    })
+}
+
+/// The error is the name that was looked for.
+fn find_alias_variable(
+    doc: &AkDesignDocument,
+    col_trimmed: &str,
+    name_trimmed: &str,
+) -> Result<(String, String), String> {
     if let Some((col_key, col)) = find_collection(doc, col_trimmed)
         && col.variables.contains_key(name_trimmed)
     {
@@ -435,16 +503,33 @@ pub(crate) fn resolve_alias_target(
     {
         return Ok(found);
     }
-    Err(DesignError::Validation(format!(
-        "unresolved alias `{col_trimmed}.{name_trimmed}`"
-    )))
+    Err(format!("{col_trimmed}.{name_trimmed}"))
 }
 
+/// The variable that a reference names, whatever alpha it puts on it; [`token_target`] tells both.
 pub(crate) fn parse_token_ref_target(
     doc: &AkDesignDocument,
     raw_ref: &str,
 ) -> DesignResult<(String, String)> {
-    let trimmed = raw_ref.trim();
+    token_target(doc, raw_ref).map(|target| (target.collection, target.name))
+}
+
+pub(crate) fn token_target(doc: &AkDesignDocument, raw_ref: &str) -> DesignResult<TokenTarget> {
+    let (base, alpha) = split_ref(raw_ref.trim())?;
+    let (collection, name) = find_token_variable(doc, base, raw_ref)?;
+    Ok(TokenTarget {
+        collection,
+        name,
+        alpha,
+    })
+}
+
+fn find_token_variable(
+    doc: &AkDesignDocument,
+    base: &str,
+    raw_ref: &str,
+) -> DesignResult<(String, String)> {
+    let trimmed = base.trim();
     let stripped = trimmed
         .strip_prefix('$')
         .or_else(|| trimmed.strip_prefix('@'))
@@ -453,10 +538,19 @@ pub(crate) fn parse_token_ref_target(
     if let Some((col_key, var_name)) = match_qualified_collection_key(doc, stripped) {
         return Ok((col_key, var_name));
     }
-    find_bare_variable(doc, stripped)
+    let shown = if base == raw_ref.trim() {
+        stripped.to_owned()
+    } else {
+        shown_ref(raw_ref.trim())
+    };
+    find_bare_variable(doc, stripped, &shown)
 }
 
-fn find_bare_variable(doc: &AkDesignDocument, name: &str) -> DesignResult<(String, String)> {
+fn find_bare_variable(
+    doc: &AkDesignDocument,
+    name: &str,
+    shown: &str,
+) -> DesignResult<(String, String)> {
     let matches: Vec<&str> = doc
         .collections
         .iter()
@@ -471,10 +565,10 @@ fn find_bare_variable(doc: &AkDesignDocument, name: &str) -> DesignResult<(Strin
     match matches.as_slice() {
         [single] => Ok(((*single).to_owned(), name.to_owned())),
         [] => Err(DesignError::Validation(format!(
-            "unknown variable `{name}`: no matching collection contains it"
+            "unknown variable `{shown}`: no matching collection contains it"
         ))),
         many => Err(DesignError::Validation(format!(
-            "ambiguous variable `{name}` matches multiple collections: {} (use Collection.name or Collection/name)",
+            "ambiguous variable `{shown}` matches multiple collections: {} (use Collection.name or Collection/name)",
             many.join(", ")
         ))),
     }
@@ -488,6 +582,23 @@ pub(super) fn value_matches_type(val: &VariableValue, expected: VariableType) ->
             | (VariableValue::String(_), VariableType::String)
             | (VariableValue::Boolean(_), VariableType::Boolean)
     )
+}
+
+/// The value with `alpha` on it, which only a colour takes; `shown` names the reference in the error.
+pub(super) fn fade_value(
+    value: VariableValue,
+    alpha: Option<TokenAlpha>,
+    shown: impl FnOnce() -> String,
+) -> DesignResult<VariableValue> {
+    match (value, alpha) {
+        (value, None) => Ok(value),
+        (VariableValue::Color(color), Some(alpha)) => Ok(VariableValue::Color(alpha.apply(color))),
+        (other, Some(_)) => Err(DesignError::Validation(format!(
+            "token `{}` must resolve to Color, got {}; an alpha works only on a colour",
+            shown(),
+            value_type_name(&other)
+        ))),
+    }
 }
 
 pub(super) fn value_type_name(val: &VariableValue) -> &'static str {

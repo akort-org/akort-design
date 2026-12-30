@@ -8,6 +8,7 @@ mod nodes;
 mod paint_order;
 mod slots;
 mod stroke_looks;
+pub(crate) mod token_refs;
 mod tokens_styles;
 
 use std::collections::{BTreeMap, BTreeSet};

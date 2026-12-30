@@ -43,6 +43,7 @@ fn page_of(root_children: Vec<NodeId>) -> PageMeta {
         id: NodeId::new(PAGE),
         name: "Page".to_owned(),
         background: None,
+        background_token: None,
         root_children,
     }
 }

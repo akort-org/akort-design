@@ -932,6 +932,7 @@ fn fa253fa_legacy_baseline_projects_strokes_overrides_and_shared_styles() {
                 kind: "GLASS".to_owned(),
                 raw: UnknownEffectRaw::from_metadata(PropertyValue::Float(4.0)),
             },
+            color_token: None,
         }],
         documentation: None,
         guides: Vec::new(),

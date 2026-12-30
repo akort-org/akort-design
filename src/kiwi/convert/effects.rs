@@ -6,7 +6,7 @@ use crate::error::DesignResult;
 use crate::ir::{
     BlendMode, ColorRgba, DecodedGlass, Effect, EffectKind, EffectWord, GlassEffect, NoiseEffect,
     NoiseEffectKind, Paint, PreservedFigData, ProgressiveBlur, TextureEffect, UnknownEffectRaw,
-    WireGuid,
+    WireGuid, token_name_from_fig,
 };
 use crate::kiwi::schema_table::{
     KiwiSchema, KiwiValue, decode_binary_schema, encode_message, kiwi_to_property,
@@ -17,6 +17,7 @@ use crate::limits::{DesignLimits, RequestMemoryBudget};
 
 use super::import_pass::ImportPurpose;
 use super::paints::{decode_unknown_raw, paint_from_kiwi, unknown_kind_enum};
+use super::shadow_tokens::{self, ResolveVariable};
 use super::utf::{
     blend_mode_from_wire, blend_mode_to_wire, color_from_kiwi, color_to_kiwi, guid_from_kiwi,
     vector_from_kiwi, vector_to_kiwi,
@@ -209,9 +210,10 @@ fn raw_effect(kind: &str, effect: &KiwiValue, schema: &KiwiSchema) -> EffectKind
 pub(super) fn effect_for(
     effect: &KiwiValue,
     schema: &KiwiSchema,
+    tokens: &BTreeMap<WireGuid, String>,
     purpose: ImportPurpose,
 ) -> Effect {
-    let read = effect_from_kiwi(effect, schema);
+    let read = effect_from_kiwi(effect, schema, tokens);
     if purpose != ImportPurpose::RenderOnly {
         return read;
     }
@@ -276,7 +278,11 @@ pub(super) fn effect_for(
     }
 }
 
-pub(super) fn effect_from_kiwi(e: &KiwiValue, schema: &KiwiSchema) -> Effect {
+pub(super) fn effect_from_kiwi(
+    e: &KiwiValue,
+    schema: &KiwiSchema,
+    tokens: &BTreeMap<WireGuid, String>,
+) -> Effect {
     let visible = e
         .field("visible")
         .and_then(KiwiValue::as_bool)
@@ -334,15 +340,23 @@ pub(super) fn effect_from_kiwi(e: &KiwiValue, schema: &KiwiSchema) -> Effect {
         other => raw_effect(other, e, schema),
     };
 
+    let color_token =
+        shadow_tokens::shadow_color(&kind).and_then(|_| shadow_tokens::read(e, tokens));
     Effect {
         visible,
         blend_mode,
         kind,
+        color_token,
     }
 }
 
-pub(super) fn effect_to_kiwi(effect: &Effect, schema: &KiwiSchema) -> DesignResult<KiwiValue> {
+pub(super) fn effect_to_kiwi(
+    effect: &Effect,
+    schema: &KiwiSchema,
+    resolve_var_guid: ResolveVariable<'_>,
+) -> DesignResult<KiwiValue> {
     let mut map = BTreeMap::new();
+    map.extend(shadow_tokens::to_wire(effect, schema, resolve_var_guid));
     map.insert("visible".to_owned(), KiwiValue::Bool(effect.visible));
     map.insert(
         "blendMode".to_owned(),
@@ -547,6 +561,7 @@ impl<'a> RawStylePaintDecoder<'a> {
             .field("name")
             .and_then(KiwiValue::as_str)
             .unwrap_or("variable");
+        let var_name = token_name_from_fig(var_name);
         Some(format!("{col_name}/{var_name}"))
     }
 

@@ -51,6 +51,12 @@ mod texture_effect;
 #[cfg(feature = "gpu")]
 mod tight_work;
 #[cfg(feature = "gpu")]
+mod token_alpha;
+#[cfg(feature = "gpu")]
+#[allow(dead_code)]
+#[path = "../support/token_alpha.rs"]
+mod token_alpha_fixtures;
+#[cfg(feature = "gpu")]
 mod variable_width;
 #[cfg(feature = "gpu")]
 mod wavering;
@@ -389,6 +395,7 @@ mod harness {
             visible: true,
             blend_mode: BlendMode::Normal,
             kind,
+            color_token: None,
         }
     }
 

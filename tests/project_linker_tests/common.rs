@@ -477,6 +477,7 @@ max_matrix = 8
                 id: NodeId::new("page.overview"),
                 name: "Overview".to_owned(),
                 background: None,
+                background_token: None,
                 root_children: vec![NodeId::new("overview.section")],
             }],
             nodes: BTreeMap::from([(section.id.clone(), section)]),

@@ -184,7 +184,7 @@ impl<'a> Parser<'a> {
         if !self.is_attr_start() {
             return Err(self.error_at(
                 &start_tok,
-                "expected override value (`text=`, `icon=`, `image=`, `visible=`, `fill=`, `stroke=`, `stroke-paints=`, `component=`, `opacity=`, `size=`, `prop=`, `{ ... }`, `stroke-paints { ... }`, or `layer { ... }`)",
+                "expected override value (`text=`, `icon=`, `image=`, `visible=`, `fill=`, `color=`, `stroke=`, `stroke-paints=`, `component=`, `opacity=`, `size=`, `prop=`, `{ ... }`, `stroke-paints { ... }`, or `layer { ... }`)",
                 None,
             ));
         }
@@ -206,6 +206,8 @@ impl<'a> Parser<'a> {
                     OverrideValue::Fills(vec![self.parse_inline_fill_value()?])
                 }
             }
+            // The colour of a text, which is its fill; `fmt` writes `fill=`.
+            "color" => OverrideValue::Fills(vec![self.parse_inline_fill_value()?]),
             "component" => OverrideValue::ComponentSwap(NodeId::new(
                 self.expect_ident_or_string("override component")?,
             )),
@@ -229,7 +231,7 @@ impl<'a> Parser<'a> {
                     &key_tok,
                     format!("unknown `override` attribute `{key}`"),
                     Some(
-                        "expected text, icon, image, visible, fill, stroke, stroke-paints, component, opacity, size, or prop",
+                        "expected text, icon, image, visible, fill, color, stroke, stroke-paints, component, opacity, size, or prop",
                     ),
                 ));
             }
@@ -237,7 +239,12 @@ impl<'a> Parser<'a> {
 
         if let Some(ov_syn) = override_syntax {
             ov_syn.target_path = target_path.clone();
-            ov_syn.key = Some(key);
+            // An edit looks for the paint under `fill`, whichever word the text uses.
+            ov_syn.key = Some(if key == "color" {
+                "fill".to_owned()
+            } else {
+                key
+            });
             ov_syn.value = Some(val_start..self.prev_end_byte());
         }
 

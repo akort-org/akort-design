@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{AkDesignDocument, VariableCollection, VariableType, VariableValue};
 use crate::variables::resolve::{
-    MAX_ALIAS_HOPS, collection_mode_ids, lookup_effective_raw_value, resolve_alias_target,
+    MAX_ALIAS_HOPS, alias_target, collection_mode_ids, lookup_effective_raw_value, shown_ref,
 };
 
 /// Most alias edges one check follows; an edit that needs more is refused.
@@ -179,9 +179,18 @@ impl AliasGraph {
                 for (raw, modes) in groups {
                     let target = match raw {
                         Some(VariableValue::Alias { collection, name }) => {
-                            match resolve_alias_target(doc, &collection, &name) {
-                                Ok((c, n)) => index
-                                    .get(&(c.as_str(), n.as_str()))
+                            match alias_target(doc, &collection, &name) {
+                                Ok(found)
+                                    if found.alpha.is_some()
+                                        && var.var_type != VariableType::Color =>
+                                {
+                                    Target::Unresolved(format!(
+                                        "alias `{}` has an alpha, which works only on a colour",
+                                        shown_ref(&name)
+                                    ))
+                                }
+                                Ok(found) => index
+                                    .get(&(found.collection.as_str(), found.name.as_str()))
                                     .map_or(Target::Concrete, |at| Target::Token(*at)),
                                 Err(err) => Target::Unresolved(err.to_string()),
                             }

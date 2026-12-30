@@ -167,7 +167,7 @@ fn stated_visual(row: &K, target: WireGuid, ctx: &NodeProjectionCtx<'_>) -> Vec<
     let effects = arr(row, "effects").map(|list| {
         let effects: Box<[Effect]> = list
             .iter()
-            .map(|effect| effect_for(effect, ctx.schema, ctx.purpose))
+            .map(|effect| effect_for(effect, ctx.schema, ctx.var_guid_to_token, ctx.purpose))
             .collect();
         VisualField::Effects(effects)
     });
@@ -627,6 +627,7 @@ mod tests {
                 visible: true,
                 blend_mode: BlendMode::Normal,
                 kind: EffectKind::LayerBlur { radius: 4.0 },
+                color_token: None,
             }]
             .into(),
         );

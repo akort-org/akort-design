@@ -2,9 +2,12 @@
 
 mod comments;
 mod documentation;
+mod faded_refs;
+mod faded_refs_errors;
 mod formatter;
 mod guides;
 mod internal_components_syntax;
+mod lexer_faded_refs;
 mod lexer_parser;
 mod limits_regressions;
 mod line_height;
@@ -180,6 +183,7 @@ fn formatter_assign_missing_ids_directly_updates_references() {
             id: NodeId::new("page.default"),
             name: "Page 1".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("")],
         }],
         nodes,

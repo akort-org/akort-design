@@ -147,7 +147,11 @@ impl<'a> Reporter<'a, '_> {
             return;
         }
         self.out.on_node(IgnoredKind::GlassNotDrawn, author, || {
-            let what = if kind == NodeKind::Icon { "icon" } else { "text" };
+            let what = match kind {
+                NodeKind::Icon => "icon",
+                NodeKind::Line => "line",
+                _ => "text",
+            };
             let origin = override_path.map_or_else(String::new, |path| format!("override `{path}`: "));
             format!(
                 "{origin}`glass` is kept for the .fig file but not drawn on {what}; put it on a frame or shape behind the {what} instead"

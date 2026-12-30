@@ -57,6 +57,7 @@ fn expand(nodes: Vec<NodeRecord>) -> BTreeMap<OccurrenceId, NodeRecord> {
             id: page.clone(),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("inst")],
         }],
         nodes: nodes.into_iter().map(|n| (n.id.clone(), n)).collect(),

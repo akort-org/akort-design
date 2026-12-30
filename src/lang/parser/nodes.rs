@@ -1,7 +1,8 @@
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     BooleanOp, ColorRgba, CornerRadii, EllipseArc, MaskKind, NodeId, NodeKind, NodeRecord,
-    PageMeta, ParseMode, SlotDecl, SlotFill, SourceSpan, StrokeWeights, TextData, VectorData,
+    PageMeta, ParseMode, SlotDecl, SlotFill, SourceSpan, StrokeWeights, TextData, VariableType,
+    VectorData, binding_key,
 };
 use crate::lang::lexer::{Token, TokenKind};
 use crate::limits::MAX_POLYGON_SIDES;
@@ -19,6 +20,7 @@ impl<'a> Parser<'a> {
         let name = self.expect_string("page name")?;
         let mut explicit_id: Option<(String, Token)> = None;
         let mut background: Option<ColorRgba> = None;
+        let mut background_token = None;
 
         while self.is_attr_start() {
             let key_tok = self.advance().clone();
@@ -31,13 +33,20 @@ impl<'a> Parser<'a> {
                     explicit_id = Some((val, id_tok));
                 }
                 "bg" | "background" | "fill" => {
-                    background = Some(self.expect_color()?);
+                    if let Some(token) = self.take_color_token() {
+                        background_token = Some(token);
+                    } else {
+                        background = Some(self.expect_color()?);
+                    }
+                }
+                "bg-token" => {
+                    background_token = Some(self.parse_color_token_attr("page background token")?);
                 }
                 _ => {
                     return Err(self.error_at(
                         &key_tok,
                         format!("unknown `page` attribute `{key}`"),
-                        Some("supported attributes: id, bg"),
+                        Some("supported attributes: id, bg, bg-token"),
                     ));
                 }
             }
@@ -68,6 +77,7 @@ impl<'a> Parser<'a> {
             id: page_id,
             name,
             background,
+            background_token,
             root_children,
         });
         Ok(())
@@ -243,7 +253,7 @@ impl<'a> Parser<'a> {
                 explicit_id = Some((val, id_tok));
             } else if let Some(ns) = &mut node_syntax {
                 let val_start = self.peek().start_byte;
-                let is_token = matches!(self.peek().kind, TokenKind::TokenRef(_));
+                let is_token = self.at_color_token();
                 let fills_before = node.fills.len();
                 self.apply_node_attr(&mut node, &key, &key_tok)?;
                 let val_range = val_start..self.prev_end_byte();
@@ -489,26 +499,29 @@ impl<'a> Parser<'a> {
                 if self.peek().kind == TokenKind::Eq {
                     self.advance();
                 }
-                let val_start = self.peek().start_byte;
-                let tok_name = match &self.peek().kind {
-                    TokenKind::TokenRef(t) => {
-                        let t = t.clone();
-                        self.advance();
-                        t
-                    }
+                let val_tok = self.peek().clone();
+                let val_start = val_tok.start_byte;
+                let takes_color = binding_key(&field)
+                    .is_some_and(|target| target.value_type() == VariableType::Color);
+                let tok_name = match &val_tok.kind {
                     TokenKind::StringLit(s) => {
-                        let s = s.clone();
                         self.advance();
-                        s
+                        self.check_ref(&val_tok, s, takes_color)?;
+                        s.clone()
                     }
-                    _ => {
-                        let t = self.peek().clone();
-                        return Err(self.error_at(
-                            &t,
-                            "expected `$token` reference after `bind`",
-                            None,
-                        ));
-                    }
+                    _ => match self.take_color_token() {
+                        Some(reference) => {
+                            self.check_ref(&val_tok, &reference, takes_color)?;
+                            reference
+                        }
+                        None => {
+                            return Err(self.error_at(
+                                &val_tok,
+                                "expected `$token` reference after `bind`",
+                                None,
+                            ));
+                        }
+                    },
                 };
                 let val_end = self.prev_end_byte();
                 if let Some(ns) = node_syntax {

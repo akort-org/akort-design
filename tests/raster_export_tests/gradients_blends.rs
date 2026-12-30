@@ -212,6 +212,7 @@ fn f75_mode_bindings_and_shared_styles_change_png_and_svg_colors() {
                     spread: 0.0,
                     show_shadow_behind_node: false,
                 },
+                color_token: None,
             }],
             documentation: None,
             guides: Vec::new(),
@@ -346,6 +347,7 @@ fn f75_mode_bindings_and_shared_styles_change_png_and_svg_colors() {
         id: NodeId::new("page-1"),
         name: "Page 1".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("card")],
     });
 

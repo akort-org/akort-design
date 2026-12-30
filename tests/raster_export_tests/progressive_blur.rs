@@ -55,6 +55,7 @@ fn progressive_effect(
             .to_owned(),
             raw: UnknownEffectRaw::from_metadata(PropertyValue::Object(fields)),
         },
+        color_token: None,
     }
 }
 
@@ -376,6 +377,7 @@ fn progressive_layer_blur_enforces_peak_memory_budget() {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::LayerBlur { radius: 0.25 },
+        color_token: None,
     });
     let mut pf = NodeRecord {
         id: NodeId::new("pf"),
@@ -575,6 +577,7 @@ fn progressive_blur_reports_invalid_radii_axes_and_extra_layer_blurs() {
             visible: true,
             blend_mode: BlendMode::Normal,
             kind: EffectKind::LayerBlur { radius: 4.0 },
+            color_token: None,
         },
         progressive_effect(false, 0.0, 8.0, [0.5, 0.0], [0.5, 1.0]),
     ]);

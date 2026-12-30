@@ -21,6 +21,7 @@ fn subtree_queries_and_metadata_xml_escaping_and_depth() {
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("header")],
         }],
         ..AkDesignDocument::default()
@@ -167,6 +168,7 @@ fn metadata_xml_strips_invalid_xml10_control_chars() {
             id: NodeId::new("page-1"),
             name: "Page\u{0001}One".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("ctrl-node")],
         }],
         ..AkDesignDocument::default()
@@ -212,6 +214,7 @@ fn metadata_xml_resolves_nested_selection_occurrence_path() {
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("header")],
         }],
         ..AkDesignDocument::default()
@@ -295,6 +298,7 @@ fn metadata_xml_resolves_nested_slot_fill_and_child_expanded_paths() {
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("instance")],
         }],
         ..AkDesignDocument::default()
@@ -408,6 +412,7 @@ fn untagged_instance_children_are_expanded_and_dangling_children_error() {
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("inst")],
         }],
         ..AkDesignDocument::default()
@@ -534,6 +539,7 @@ fn metadata_xml_expands_instances_slots_untagged_overrides_and_respects_max_dept
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("screen")],
         }],
         ..AkDesignDocument::default()
@@ -654,6 +660,7 @@ fn emit_metadata_xml_with_limits_honors_custom_limits() {
             id: page_id.clone(),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("root")],
         }],
         ..AkDesignDocument::default()

@@ -33,6 +33,7 @@ fn shadowed(kind: NodeKind, children: &[&str], spread: f32) -> NodeRecord {
             visible: true,
             blend_mode: BlendMode::Normal,
             kind,
+            color_token: None,
         })
         .into();
     root

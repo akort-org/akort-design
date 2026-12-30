@@ -277,6 +277,7 @@ pub(crate) fn build_comprehensive_doc_base() -> (AkDesignDocument, AssetStore) {
         id: page_id.clone(),
         name: "Main Page".to_owned(),
         background: Some(ColorRgba::new(0.08, 0.09, 0.11, 1.0)),
+        background_token: None,
         root_children: vec![section_id.clone()],
     });
 
@@ -512,6 +513,7 @@ pub(crate) fn build_comprehensive_doc_base() -> (AkDesignDocument, AssetStore) {
                         spread: 1.0,
                         show_shadow_behind_node: true,
                     },
+                    color_token: None,
                 },
                 Effect {
                     visible: true,
@@ -523,16 +525,19 @@ pub(crate) fn build_comprehensive_doc_base() -> (AkDesignDocument, AssetStore) {
                         radius: 3.0,
                         spread: 0.5,
                     },
+                    color_token: None,
                 },
                 Effect {
                     visible: true,
                     blend_mode: BlendMode::Normal,
                     kind: EffectKind::LayerBlur { radius: 4.0 },
+                    color_token: None,
                 },
                 Effect {
                     visible: true,
                     blend_mode: BlendMode::Normal,
                     kind: EffectKind::BackgroundBlur { radius: 16.0 },
+                    color_token: None,
                 },
             ],
             variable_bindings: VariableBindings {

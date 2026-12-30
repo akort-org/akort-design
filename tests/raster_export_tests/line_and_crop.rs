@@ -297,6 +297,7 @@ fn clipping_artboard_exports_its_own_shadow_but_not_overflowing_children() {
             spread: 0.0,
             show_shadow_behind_node: false,
         },
+        color_token: None,
     });
     let mut child = make_node("child", NodeKind::Rectangle, 700.0, 400.0, 200.0, 200.0);
     child.fills.push(solid_paint(1.0, 0.0, 0.0, 1.0));

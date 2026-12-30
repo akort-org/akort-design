@@ -131,7 +131,9 @@ fn find_setters(tokens: &[Token]) -> Option<Vec<(Setter, Range<usize>)>> {
 /// How many tokens the colour or `$token` at the start of `tokens` takes.
 fn color_len(tokens: &[Token]) -> Option<usize> {
     match &tokens.first()?.kind {
-        TokenKind::HexColor(_) | TokenKind::TokenRef(_) => Some(1),
+        TokenKind::HexColor(_) | TokenKind::TokenRef(_) | TokenKind::FadedTokenRef { .. } => {
+            Some(1)
+        }
         TokenKind::Ident(name) if name == "rgba" => tokens
             .iter()
             .position(|token| token.kind == TokenKind::RParen)

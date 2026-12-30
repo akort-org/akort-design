@@ -533,6 +533,7 @@ mod tests {
                 radius: 3.0,
                 spread: 0.0,
             },
+            color_token: None,
         }];
         let nodes = vec![filled(pattern(2, [])), frame, dot];
         let list = record_root(nodes, &ResolvedView::default(), "root");
@@ -676,6 +677,7 @@ mod tests {
             visible: true,
             blend_mode: BlendMode::Normal,
             kind: EffectKind::LayerBlur { radius: 2.0 },
+            color_token: None,
         }];
         // Two paints, so that no closed form draws them.
         dot.fills.push(solid(0.2));

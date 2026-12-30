@@ -2,15 +2,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, ParsedModule,
-    SourceId, SplitProject, VariableValue,
+    AkDesignDocument, ModuleKind, NodeId, NodeKind, NodeRecord, ParsedModule, SourceId,
+    SplitProject, VariableValue,
 };
 use crate::linker::{classify_module_path, validate_folder_dag_edge, validate_rel_module_path};
 use crate::source_path::is_source_path;
+use crate::split_io::token_refs::{node_token_refs, page_token_refs, style_token_refs};
+use crate::vcs::token_refs::{ref_base, shown_alias};
 
-use super::plan::{
-    validate_paint_token_refs, validate_style_ref_in_modules, validate_token_ref_in_modules,
-};
+use super::plan::{validate_style_ref_in_modules, validate_token_ref_in_modules};
 use super::route::ProjectIndex;
 
 pub(super) fn validate_manifest_and_edited_pages(
@@ -355,50 +355,26 @@ pub fn validate_merged_modules(modules: &BTreeMap<String, ParsedModule>) -> Desi
 
     for (rel_path, module) in modules {
         for node in module.document.nodes.values() {
-            for tok in node.variable_bindings.fields.values() {
-                validate_token_ref_in_modules(tok, rel_path, modules, &alias_tables)?;
-            }
-            for paint in &node.fills {
-                validate_paint_token_refs(paint, rel_path, modules, &alias_tables)?;
-            }
-            for stroke in &node.strokes {
-                validate_paint_token_refs(&stroke.paint, rel_path, modules, &alias_tables)?;
-            }
-            if let Some(text) = &node.text {
-                if let Some(tok) = &text.default_style.color_token {
-                    validate_token_ref_in_modules(tok, rel_path, modules, &alias_tables)?;
-                }
-                for run in &text.runs {
-                    if let Some(tok) = &run.style.color_token {
-                        validate_token_ref_in_modules(tok, rel_path, modules, &alias_tables)?;
-                    }
-                }
-            }
-            for ov in &node.instance_overrides {
-                if let OverrideValue::Fills(paints) = &ov.value {
-                    for paint in paints {
-                        validate_paint_token_refs(paint, rel_path, modules, &alias_tables)?;
-                    }
-                }
+            for token in node_token_refs(node) {
+                validate_token_ref_in_modules(token, rel_path, modules, &alias_tables)?;
             }
             for style_ref in node.style_refs.values() {
                 validate_style_ref_in_modules(style_ref, rel_path, modules, &alias_tables)?;
             }
         }
         for style in module.document.styles.values() {
-            for paint in &style.paints {
-                validate_paint_token_refs(paint, rel_path, modules, &alias_tables)?;
+            for token in style_token_refs(style) {
+                validate_token_ref_in_modules(token, rel_path, modules, &alias_tables)?;
             }
-            if let Some(ts) = &style.text_style
-                && let Some(tok) = &ts.color_token
-            {
-                validate_token_ref_in_modules(tok, rel_path, modules, &alias_tables)?;
-            }
+        }
+        for token in page_token_refs(&module.document.pages) {
+            validate_token_ref_in_modules(token, rel_path, modules, &alias_tables)?;
         }
         for col in module.document.collections.values() {
             for var_def in col.variables.values() {
                 for val in var_def.values_by_mode.values() {
                     if let VariableValue::Alias { collection, name } = val {
+                        let base = ref_base(name);
                         let raw = if collection.starts_with('$') {
                             Some(format!("{collection}.{name}"))
                         } else if collection.is_empty() && !name.is_empty() {
@@ -421,15 +397,16 @@ pub fn validate_merged_modules(modules: &BTreeMap<String, ParsedModule>) -> Desi
                             if collection_is_alias || local_col.is_none() {
                                 Some(format!("{collection}.{name}"))
                             } else if let Some(col_def) = local_col
-                                && (col_def.variables.contains_key(name.as_str())
-                                    || col_def.variables.values().any(|v| v.name == *name))
+                                && (col_def.variables.contains_key(base)
+                                    || col_def.variables.values().any(|v| v.name == base))
                             {
                                 None
-                            } else if name.starts_with('$') || name.contains('.') {
+                            } else if base.starts_with('$') || base.contains('.') {
                                 Some(name.clone())
                             } else {
                                 return Err(DesignError::Validation(format!(
-                                    "dangling token alias `{collection}.{name}` in `{rel_path}`"
+                                    "dangling token alias `{}` in `{rel_path}`",
+                                    shown_alias(collection, name)
                                 )));
                             }
                         } else {

@@ -42,6 +42,7 @@ use crate::raster::{
     resolve_standalone_target,
 };
 use crate::text_icons::{CosmicTextShaper, LucideIconResolver};
+use crate::variables::resolve::page_background;
 
 const INLINE_ENTRYPOINT: &str = "inline.akd";
 
@@ -653,8 +654,9 @@ impl WasmGpuRenderer {
                 .filter_map(|child| resolve_root_occurrence(&doc, &resolved, child))
                 .map(|occ| (occ.occ_id, occ.source_id))
                 .collect();
-            let recorded = record_page_display_list(inputs, &roots, crop.into(), page.background)?;
-            (crop, page.background, recorded)
+            let background = page_background(&doc, &resolved.tokens, page)?;
+            let recorded = record_page_display_list(inputs, &roots, crop.into(), background)?;
+            (crop, background, recorded)
         } else {
             let node = resolve_standalone_target(&doc, &resolved, &target_id)
                 .ok_or_else(|| DesignError::NotFound(format!("node `{target_id}` not found")))?;

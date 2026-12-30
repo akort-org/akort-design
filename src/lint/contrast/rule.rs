@@ -244,8 +244,13 @@ impl<'a> ContrastRule<'a> {
                     if failure.hidden_by.is_none() {
                         failure.dimmed_by = ground.dimming_layer(ink, threshold, is_whole);
                     }
+                    // Nobody has to read what an open dialog or drawer hides entirely.
+                    let severity = match failure.hidden_by {
+                        Some((_, true)) => LintSeverity::Warning,
+                        _ => LintSeverity::Error,
+                    };
                     let (message, hint) = self.failure(&node.name, part, &failure);
-                    report(LintSeverity::Error, message, Some(hint));
+                    report(severity, message, Some(hint));
                 }
                 Verdict::Unknown(cause) if cause.reason == UNPLACED => {}
                 Verdict::Unknown(cause) if causes.contains(&cause) => {}

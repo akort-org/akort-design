@@ -8,14 +8,16 @@ use super::envelope::{
     has_retained_collection_record, has_retained_style_record, has_retained_variable_record,
     has_retained_wire_record,
 };
+use super::token_refs::{edit_node_token_refs, edit_ref_base, edit_style_token_refs};
 use super::{declared_pages, sha256_canonical_json};
 use crate::error::DesignResult;
 use crate::ir::{
-    AkDesignDocument, DocumentColorProfile, LayoutGuide, ModuleKind, NodeId, NodeRecord,
-    OverrideValue, Paint, PaintKind, PreservedFigData, SharedStyle, SharedStyleKind, SourceId,
-    SplitProject, VariableCollection, VariableDef, VariableMode, VariableValue, WireGuid,
+    AkDesignDocument, DocumentColorProfile, LayoutGuide, ModuleKind, NodeId, NodeRecord, Paint,
+    PaintKind, PreservedFigData, SharedStyle, SharedStyleKind, SourceId, SplitProject,
+    VariableCollection, VariableDef, VariableMode, VariableValue, WireGuid,
 };
 use crate::limits::{MemoryReservation, RequestMemoryBudget};
+use crate::vcs::token_refs::ref_base;
 pub(crate) use baselines_legacy::LegacyDigestMatcher;
 use baselines_legacy::{
     LegacyRawSchema, hash_node_legacy_raw, hash_node_one_list, hash_style_capital_features,
@@ -148,7 +150,7 @@ pub fn compute_baseline_digests(doc: &AkDesignDocument) -> BaselineDigests {
     let mut schema = LegacyRawSchema::new(doc.preserved.as_deref());
     let nodes = compute_node_digests(doc, DigestMode::Current, &mut schema);
     let (collections, variables) = compute_collection_and_variable_digests(doc);
-    let styles = compute_style_digests(doc, DigestMode::Current, &mut schema);
+    let styles = compute_style_digests(doc, &doc.styles, DigestMode::Current, &mut schema);
     BaselineDigests {
         nodes,
         collections,
@@ -161,7 +163,12 @@ pub fn compute_legacy_baseline_digests(doc: &AkDesignDocument) -> BaselineDigest
     let mut schema = LegacyRawSchema::new(doc.preserved.as_deref());
     let nodes = compute_node_digests(doc, DigestMode::LegacyPreTokenCanonV1, &mut schema);
     let (collections, variables) = compute_collection_and_variable_digests(doc);
-    let styles = compute_style_digests(doc, DigestMode::LegacyPreTokenCanonV1, &mut schema);
+    let styles = compute_style_digests(
+        doc,
+        &doc.styles,
+        DigestMode::LegacyPreTokenCanonV1,
+        &mut schema,
+    );
     BaselineDigests {
         nodes,
         collections,
@@ -184,7 +191,7 @@ pub fn compute_legacy_baseline_digest_candidates(doc: &AkDesignDocument) -> Lega
             .into_iter()
             .map(|(k, d)| (k, vec![d]))
             .collect(),
-        styles: legacy_style_candidates(doc, &mut schema),
+        styles: legacy_style_candidates(doc, &doc.styles, &mut schema),
     }
 }
 
@@ -261,10 +268,11 @@ fn compute_node_digests(
 
 fn legacy_style_candidates(
     doc: &AkDesignDocument,
+    styles: &BTreeMap<String, SharedStyle>,
     schema: &mut LegacyRawSchema<'_>,
 ) -> BTreeMap<String, Vec<String>> {
     merge_digest_candidates(
-        LEGACY_DIGEST_MODES.map(|mode| compute_style_digests(doc, mode, schema)),
+        LEGACY_DIGEST_MODES.map(|mode| compute_style_digests(doc, styles, mode, schema)),
     )
 }
 
@@ -309,6 +317,7 @@ fn compute_collection_and_variable_digests(
 
 fn compute_style_digests(
     doc: &AkDesignDocument,
+    own_styles: &BTreeMap<String, SharedStyle>,
     mode: DigestMode,
     schema: &mut LegacyRawSchema<'_>,
 ) -> BTreeMap<String, String> {
@@ -323,7 +332,7 @@ fn compute_style_digests(
     let lacks_text_paint = |style: &SharedStyle| {
         !canonicalize_refs && style.kind == SharedStyleKind::Text && style.paints.is_empty()
     };
-    let mut styles_of_doc = doc.styles.values();
+    let mut styles_of_doc = own_styles.values();
     let raw_style_paints = styles_of_doc
         .any(|style| is_sampled(style) || lacks_text_paint(style))
         .then(|| {
@@ -332,7 +341,7 @@ fn compute_style_digests(
                 .map(crate::kiwi::convert::RawStylePaintDecoder::new)
         })
         .flatten();
-    for (style_name, style) in &doc.styles {
+    for (style_name, style) in own_styles {
         let mut canonical_style = style.clone();
         if is_sampled(style)
             && let Some(sample) = raw_style_paints
@@ -345,15 +354,10 @@ fn compute_style_digests(
             if canonical_style.kind == SharedStyleKind::Text {
                 canonical_style.paints.clear();
             }
-            for paint in &mut canonical_style.paints {
-                canonicalize_paint_token_refs(paint, &doc.collections);
-            }
+            edit_style_token_refs(&mut canonical_style, &mut |token| {
+                canonicalize_token_ref_str(token, &doc.collections);
+            });
             canonicalize_guide_token_refs(&mut canonical_style.guides, &doc.collections);
-            if let Some(ts) = &mut canonical_style.text_style
-                && let Some(tok) = &mut ts.color_token
-            {
-                canonicalize_token_ref_str(tok, &doc.collections);
-            }
         } else if lacks_text_paint(style) {
             if let Some(raw_paints) = raw_style_paints
                 .as_ref()
@@ -393,41 +397,11 @@ fn canonicalize_token_ref_str(
     tok: &mut String,
     doc_collections: &BTreeMap<String, VariableCollection>,
 ) {
-    let raw = tok.strip_prefix('$').unwrap_or(tok.as_str());
-    if let Some((col, var)) = split_doc_collection_var(doc_collections, raw) {
-        *tok = format!("{col}.{var}");
-    } else if raw.len() != tok.len() {
-        *tok = raw.to_owned();
-    }
-}
-
-fn canonicalize_paint_token_refs(
-    paint: &mut crate::ir::Paint,
-    doc_collections: &BTreeMap<String, VariableCollection>,
-) {
-    match &mut paint.kind {
-        PaintKind::Solid {
-            token_ref: Some(tok),
-            ..
-        } => canonicalize_token_ref_str(tok, doc_collections),
-        PaintKind::GradientLinear { stops, .. }
-        | PaintKind::GradientRadial { stops, .. }
-        | PaintKind::GradientAngular { stops, .. }
-        | PaintKind::GradientDiamond { stops, .. } => {
-            for stop in stops {
-                if let Some(tok) = &mut stop.token_ref {
-                    canonicalize_token_ref_str(tok, doc_collections);
-                }
-            }
-        }
-        PaintKind::Solid {
-            token_ref: None, ..
-        }
-        | PaintKind::Image { .. }
-        | PaintKind::Video { .. }
-        | PaintKind::Pattern { .. }
-        | PaintKind::Custom { .. } => {}
-    }
+    edit_ref_base(tok, |base| {
+        let raw = base.strip_prefix('$').unwrap_or(base);
+        split_doc_collection_var(doc_collections, raw)
+            .map_or_else(|| raw.to_owned(), |(col, var)| format!("{col}.{var}"))
+    });
 }
 
 fn canonicalize_guide_token_refs(
@@ -449,32 +423,9 @@ fn canonicalize_node_token_refs(
     if let Some(guides) = &mut node.guides {
         canonicalize_guide_token_refs(&mut guides.layout, doc_collections);
     }
-    for paint in &mut node.fills {
-        canonicalize_paint_token_refs(paint, doc_collections);
-    }
-    for stroke in &mut node.strokes {
-        canonicalize_paint_token_refs(&mut stroke.paint, doc_collections);
-    }
-    if let Some(text) = &mut node.text {
-        if let Some(tok) = &mut text.default_style.color_token {
-            canonicalize_token_ref_str(tok, doc_collections);
-        }
-        for run in &mut text.runs {
-            if let Some(tok) = &mut run.style.color_token {
-                canonicalize_token_ref_str(tok, doc_collections);
-            }
-        }
-    }
-    for tok in node.variable_bindings.fields.values_mut() {
-        canonicalize_token_ref_str(tok, doc_collections);
-    }
-    for ov in &mut node.instance_overrides {
-        if let OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) = &mut ov.value {
-            for paint in paints {
-                canonicalize_paint_token_refs(paint, doc_collections);
-            }
-        }
-    }
+    edit_node_token_refs(node, &mut |token| {
+        canonicalize_token_ref_str(token, doc_collections);
+    });
 }
 
 fn canonicalize_variable_def(
@@ -504,23 +455,28 @@ fn canonicalize_variable_alias(
     if let Some(stripped) = name.strip_prefix('$') {
         *name = stripped.to_owned();
     }
+    let base = ref_base(name);
+    let mut renamed = None;
     if collection.is_empty() {
-        if let Some((c, v)) = split_doc_collection_var(doc_collections, name) {
+        if let Some((c, v)) = split_doc_collection_var(doc_collections, base) {
             *collection = c;
-            *name = v;
-        } else if !name.contains('.') {
+            renamed = Some(v);
+        } else if !base.contains('.') {
             *collection = current_col_name.to_owned();
         }
     } else if let Some(local_col) = doc_collections
         .get(collection.as_str())
         .or_else(|| doc_collections.values().find(|c| c.name == *collection))
     {
-        let has_var = local_col.variables.contains_key(name.as_str())
-            || local_col.variables.values().any(|v| v.name == *name);
-        if !has_var && let Some((c, v)) = split_doc_collection_var(doc_collections, name) {
+        let has_var = local_col.variables.contains_key(base)
+            || local_col.variables.values().any(|v| v.name == base);
+        if !has_var && let Some((c, v)) = split_doc_collection_var(doc_collections, base) {
             *collection = c;
-            *name = v;
+            renamed = Some(v);
         }
+    }
+    if let Some(renamed) = renamed {
+        edit_ref_base(name, |_| renamed);
     }
 }
 

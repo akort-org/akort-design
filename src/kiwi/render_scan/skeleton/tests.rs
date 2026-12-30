@@ -382,7 +382,7 @@ fn only_what_the_import_turns_into_a_binding_binds() {
     ];
     let skeleton = scan(records, &budget);
     let binds: Vec<_> = skeleton.nodes.iter().map(|node| node.binds).collect();
-    assert_eq!(binds, [true, true, true, true, false, false, false, false]);
+    assert_eq!(binds, [true, true, true, true, false, false, true, false]);
 }
 
 #[test]

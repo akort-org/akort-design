@@ -107,6 +107,7 @@ fn zero_wiggle_keeps_even_stroke_with_no_diagnostics() {
         id: page_id.clone(),
         name: "page".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![node.id.clone()],
     });
     let svg = export_svg_with_budget(
@@ -160,6 +161,7 @@ fn layout_bounds_and_svg_export_hold_wavering_strokes() {
         id: page_id.clone(),
         name: "page".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![node.id.clone()],
     });
     let svg = export_svg_with_budget(
@@ -261,6 +263,7 @@ fn wavering_strokes_with_shadow_match_between_whole_frame_and_slices() {
             spread: 0.0,
             show_shadow_behind_node: false,
         },
+        color_token: None,
     });
     let (_, mut curve) = wv_vector(
         "M 0 80 C 20 -20 50 -20 50 40 C 50 100 80 100 96 10",

@@ -5,7 +5,7 @@ use crate::error::DesignResult;
 use crate::ir::{
     AkDesignDocument, AssetStore, ImportDiagnostics, PreservedFigData, SharedStyle,
     SharedStyleKind, TextStyle, VariableCollection, VariableDef, VariableMode, VariableType,
-    WireGuid, WireNodeSlice,
+    WireGuid, WireNodeSlice, token_name_from_fig,
 };
 use crate::kiwi::schema_table::{KiwiSchema, KiwiValue};
 use crate::kiwi::wire::reserve_additional;
@@ -16,7 +16,6 @@ use super::blob_table::{CaptureMode, capture_preserved_fields, push_budgeted_vec
 use super::documentation::{from_style, usage_from_kiwi};
 use super::guides::{UNREADABLE, UNREADABLE_MESSAGE, layout_guides};
 use super::import_pass::{ImportPurpose, capture_thumbnails};
-use super::opacity_units;
 use super::paints::{effect_for, paint_from_kiwi};
 use super::scene_headers::NodeDecoder;
 use super::text::text_style_from_nc;
@@ -24,6 +23,7 @@ use super::unsaid;
 use super::utf::guid_from_kiwi;
 use super::variables::import_variable_value;
 use super::wire_names::{NamedRecord, unique_names};
+use super::{faded_colors, opacity_units};
 
 /// Code and message of the diagnostic that says why a variable was left out.
 type Removal = (&'static str, &'static str);
@@ -43,6 +43,10 @@ const VALUE_UNSUPPORTED: Removal = (
 const VALUE_MISSING: Removal = (
     "VariableValueMissing",
     "a variable has no value for the default mode of its collection and was left out",
+);
+const NAME_RESERVED: (&str, &str) = (
+    "VariableNameReserved",
+    "the name of a variable ends like the alpha of a reference, so the source calls it by that name with a `_` at the end; an export takes the `_` away",
 );
 const ALIAS_MISSING: Removal = (
     "VariableAliasMissing",
@@ -198,7 +202,7 @@ pub(super) struct ImportResources {
     variable_slices: Vec<(WireGuid, WireNodeSlice)>,
     style_slices: Vec<(WireGuid, WireNodeSlice)>,
     diagnostics: ImportDiagnostics,
-    /// See [`opacity_units::is_plain_form`].
+    /// See [`opacity_units::is_plain_form`] and [`faded_colors::is_plain_form`].
     pub(super) plain_forms: BTreeSet<opacity_units::VarKey>,
 }
 
@@ -411,11 +415,18 @@ impl ImportResources {
                 Ok(values) => (values, None),
                 Err(removal) => (ModeValues::default(), Some(removal)),
             };
+            let raw = raw_name(&nc, "variable");
+            let name = token_name_from_fig(&raw).into_owned();
+            if removed.is_none() && name != raw {
+                let (code, message) = NAME_RESERVED;
+                self.diagnostics
+                    .record(code, message, Some(&guid.to_string()));
+            }
             let entry = VariableEntry {
                 guid,
                 slice,
                 set,
-                name: raw_name(&nc, "variable"),
+                name,
                 rank: name_rank(&nc, slice.record_order),
                 values,
                 removed,
@@ -557,7 +568,7 @@ impl ImportResources {
                 .and_then(KiwiValue::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            if opacity_units::is_plain_form(&nc) {
+            if opacity_units::is_plain_form(&nc) || faded_colors::is_plain_form(&nc) {
                 self.plain_forms
                     .insert((col_name.clone(), var_name.clone()));
             }
@@ -642,7 +653,7 @@ impl ImportResources {
                 .and_then(KiwiValue::as_array)
                 .map(|arr| {
                     arr.iter()
-                        .map(|e| effect_for(e, ctx.schema, self.purpose))
+                        .map(|e| effect_for(e, ctx.schema, &self.names.tokens, self.purpose))
                         .collect()
                 })
                 .unwrap_or_default();

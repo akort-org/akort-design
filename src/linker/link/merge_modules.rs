@@ -4,14 +4,14 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     ModuleKind, NodeId, NodeKind, NodeRecord, PageMeta, SharedStyle, SourceSpan,
-    VariableCollection, VariableValue,
+    VariableCollection, VariableType, VariableValue, authored_ref, join_ref, split_ref,
 };
 use crate::linker::graph::{LoadedModule, ProjectGraph, is_synthetic_default_page};
 use crate::linker::manifest::MANIFEST_FILE;
 
 use super::refs::{
-    resolve_token_ref_parts, rewrite_guide_tokens, rewrite_paint_tokens, rewrite_text_style_tokens,
-    try_find_component_in_module,
+    resolve_color_token_ref, resolve_token_ref_parts, rewrite_effect_tokens, rewrite_guide_tokens,
+    rewrite_paint_tokens, rewrite_text_style_tokens, try_find_component_in_module,
 };
 
 pub(super) fn merge_module_collections(
@@ -23,9 +23,17 @@ pub(super) fn merge_module_collections(
 ) -> DesignResult<()> {
     for (col_key, col) in collections {
         let mut resolved_col = col.clone();
-        for var_def in resolved_col.variables.values_mut() {
+        for (var_key, var_def) in &mut resolved_col.variables {
             for val in var_def.values_by_mode.values_mut() {
                 if let VariableValue::Alias { collection, name } = val {
+                    let (base, alpha) = split_ref(name)?;
+                    if alpha.is_some() && var_def.var_type != VariableType::Color {
+                        return Err(DesignError::Link(format!(
+                            "token `{col_key}.{var_key}` in `{module_path}` is {:?}, but its alias `{}` has an alpha, which works only on a colour",
+                            var_def.var_type,
+                            authored_ref(name)
+                        )));
+                    }
                     let raw = if collection.starts_with('$') {
                         Some(format!("{collection}.{name}"))
                     } else if collection.is_empty() && !name.is_empty() {
@@ -40,25 +48,27 @@ pub(super) fn merge_module_collections(
                         if collection_is_alias || local_col.is_none() {
                             Some(format!("{collection}.{name}"))
                         } else if let Some(col_def) = local_col
-                            && (col_def.variables.contains_key(name.as_str())
-                                || col_def.variables.values().any(|v| v.name == *name))
+                            && (col_def.variables.contains_key(base)
+                                || col_def.variables.values().any(|v| v.name == base))
                         {
                             None
-                        } else if name.starts_with('$') || name.contains('.') {
+                        } else if base.starts_with('$') || base.contains('.') {
                             Some(name.clone())
                         } else {
+                            let full = format!("{collection}.{name}");
+                            let shown = alpha.map_or_else(|| full.clone(), |_| authored_ref(&full));
                             return Err(DesignError::Link(format!(
-                                "unresolved token alias `{collection}.{name}` in `{module_path}`"
+                                "unresolved token alias `{shown}` in `{module_path}`"
                             )));
                         }
                     } else {
                         None
                     };
                     if let Some(raw_ref) = raw {
-                        let (c, n) =
+                        let found =
                             resolve_token_ref_parts(&raw_ref, module_path, graph, alias_tables)?;
-                        *collection = c;
-                        *name = n;
+                        *collection = found.collection;
+                        *name = join_ref(&found.name, found.alpha);
                     }
                 }
             }
@@ -108,6 +118,12 @@ pub(super) fn merge_module_styles(
         for paint in &mut resolved_style.paints {
             rewrite_paint_tokens(paint, module_path, graph, alias_tables)?;
         }
+        rewrite_effect_tokens(
+            &mut resolved_style.effects,
+            module_path,
+            graph,
+            alias_tables,
+        )?;
         rewrite_guide_tokens(&mut resolved_style.guides, module_path, graph, alias_tables)?;
         if let Some(ts) = &mut resolved_style.text_style {
             rewrite_text_style_tokens(ts, module_path, graph, alias_tables)?;
@@ -182,7 +198,7 @@ pub(super) fn assemble_pages(
     packed_modules: &BTreeSet<String>,
     nodes: &BTreeMap<NodeId, NodeRecord>,
     node_to_file: &mut BTreeMap<NodeId, SourceSpan>,
-) -> Vec<PageMeta> {
+) -> DesignResult<Vec<PageMeta>> {
     let mut collected_pages: Vec<(String, PageMeta)> = Vec::new();
     for rel_path in primary_modules {
         let Some(module) = graph.modules.get(rel_path) else {
@@ -215,6 +231,13 @@ pub(super) fn assemble_pages(
                 }
             }
             ModuleKind::Token | ModuleKind::Theme => {}
+        }
+    }
+
+    for (rel_path, page) in &mut collected_pages {
+        if let Some(token) = &mut page.background_token {
+            let place = "the background of a page";
+            *token = resolve_color_token_ref(token, place, rel_path, graph, alias_tables)?;
         }
     }
 
@@ -376,6 +399,7 @@ pub(super) fn assemble_pages(
             id: NodeId::new("page.default"),
             name: graph.manifest.manifest.name.clone(),
             background: None,
+            background_token: None,
             root_children,
         });
     } else if !pages.is_empty() {
@@ -386,7 +410,7 @@ pub(super) fn assemble_pages(
         }
     }
 
-    pages
+    Ok(pages)
 }
 
 fn is_parser_synthesized_order_key(key: &str) -> bool {

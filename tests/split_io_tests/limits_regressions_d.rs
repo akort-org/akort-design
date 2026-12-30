@@ -105,6 +105,7 @@ fn f36_extract_component_wraps_drawable_non_container_nodes() {
         id: NodeId::new("page.app"),
         name: "App".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("screen.home")],
     }];
 
@@ -423,6 +424,7 @@ fn f37_extract_preserves_legal_custom_token_alias_and_round_trips_strict() {
                 id: NodeId::new("page.app"),
                 name: "App".to_owned(),
                 background: None,
+                background_token: None,
                 root_children: vec![NodeId::new("screen.home")],
             }],
             ..Default::default()

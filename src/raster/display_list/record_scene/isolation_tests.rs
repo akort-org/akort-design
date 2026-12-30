@@ -139,6 +139,7 @@ fn a_normal_parent_needs_no_layer_on_an_opaque_ground_it_clips_to() {
             spread: 0.0,
             show_shadow_behind_node: false,
         },
+        color_token: None,
     }];
     assert_eq!(tags(shadowed)[0], "iso");
 }
@@ -211,6 +212,7 @@ fn a_round_clip_that_cuts_nothing_needs_no_layer() {
                 spread: 0.0,
                 show_shadow_behind_node: false,
             },
+            color_token: None,
         }];
     };
     // The frame is 40 by 30, and only its top left corner is round, with a radius of 8.

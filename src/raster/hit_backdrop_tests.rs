@@ -82,6 +82,7 @@ fn build_with_ctx(
             id: NodeId::new("page"),
             name: "page".to_owned(),
             background,
+            background_token: None,
             root_children: Vec::new(),
         }],
         ..AkDesignDocument::default()
@@ -750,6 +751,7 @@ fn large_screen_depth_1_reports_hit_work_and_stays_fast() {
             id: NodeId::new("page"),
             name: "page".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("root")],
         }],
         ..AkDesignDocument::default()

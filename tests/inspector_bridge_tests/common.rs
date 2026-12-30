@@ -67,6 +67,7 @@ pub(crate) fn make_doc_with_page(
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: roots,
         }],
         nodes: map,

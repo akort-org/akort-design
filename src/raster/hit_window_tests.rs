@@ -77,6 +77,7 @@ fn build_list(
             id: NodeId::new("page"),
             name: "page".to_owned(),
             background: None,
+            background_token: None,
             root_children: Vec::new(),
         }],
         ..AkDesignDocument::default()

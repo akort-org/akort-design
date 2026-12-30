@@ -24,6 +24,7 @@ fn effect(kind: EffectKind) -> Effect {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind,
+        color_token: None,
     }
 }
 
@@ -61,6 +62,7 @@ fn with_doc<T>(
             id: NodeId::new("page"),
             name: "page".to_owned(),
             background,
+            background_token: None,
             root_children: on_page.iter().map(|id| NodeId::new(*id)).collect(),
         }],
         ..AkDesignDocument::default()

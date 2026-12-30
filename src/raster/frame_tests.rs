@@ -196,6 +196,7 @@ fn nested_doc(blur: f32) -> AkDesignDocument {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::LayerBlur { radius: blur },
+        color_token: None,
     }];
     let mut top = node("top", NodeKind::Frame, [30.4, 20.6, 90.0, 70.0], &["group"]);
     top.fills = vec![solid(0.3)];
@@ -205,6 +206,7 @@ fn nested_doc(blur: f32) -> AkDesignDocument {
             id: NodeId::new("page"),
             name: "First".to_owned(),
             background: Some(ColorRgba::new(1.0, 1.0, 1.0, 1.0)),
+            background_token: None,
             root_children: vec![NodeId::new("top")],
         }],
         nodes: [top, group, leaf]

@@ -16,14 +16,14 @@ mod gitignore;
 mod readable;
 pub mod split_import;
 pub mod sync_back;
+mod token_refs;
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{
-    FilePrecondition, ModuleKind, NodeRecord, OverrideValue, PageMeta, Paint, PaintKind,
-    ParsedModule, SourceId, is_valid_source_id,
+    FilePrecondition, ModuleKind, NodeRecord, PageMeta, ParsedModule, SourceId, is_valid_source_id,
 };
 use crate::linker::graph::is_synthetic_default_page;
 use crate::source_path::strip_source_ext;
@@ -207,59 +207,10 @@ pub(crate) fn check_source_size_with_limit(
     Ok(())
 }
 
-pub(crate) fn paint_uses_token(paint: &Paint) -> bool {
-    match &paint.kind {
-        PaintKind::Solid { token_ref, .. } => token_ref.is_some(),
-        PaintKind::GradientLinear { stops, .. }
-        | PaintKind::GradientRadial { stops, .. }
-        | PaintKind::GradientAngular { stops, .. }
-        | PaintKind::GradientDiamond { stops, .. } => {
-            stops.iter().any(|stop| stop.token_ref.is_some())
-        }
-        PaintKind::Image { .. }
-        | PaintKind::Pattern { .. }
-        | PaintKind::Video { .. }
-        | PaintKind::Custom { .. } => false,
-    }
-}
-
 pub(crate) fn node_uses_tokens_or_styles(node: &NodeRecord) -> bool {
-    if !node.variable_bindings.fields.is_empty()
-        || !node.pinned_modes.is_empty()
+    !node.pinned_modes.is_empty()
         || !node.style_refs.is_empty()
-    {
-        return true;
-    }
-    if node.fills.iter().any(paint_uses_token) {
-        return true;
-    }
-    if node
-        .strokes
-        .iter()
-        .any(|stroke| paint_uses_token(&stroke.paint))
-    {
-        return true;
-    }
-    if let Some(text) = &node.text
-        && (text.default_style.color_token.is_some()
-            || text.runs.iter().any(|run| run.style.color_token.is_some()))
-    {
-        return true;
-    }
-    node.instance_overrides.iter().any(|ov| match &ov.value {
-        OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) => {
-            paints.iter().any(paint_uses_token)
-        }
-        OverrideValue::Text(_)
-        | OverrideValue::Icon(_)
-        | OverrideValue::ImageAsset(_)
-        | OverrideValue::Visible(_)
-        | OverrideValue::Property(_)
-        | OverrideValue::ComponentSwap(_)
-        | OverrideValue::Opacity(_)
-        | OverrideValue::Size { .. }
-        | OverrideValue::Layer(_) => false,
-    })
+        || !token_refs::node_token_refs(node).is_empty()
 }
 
 /// Where an import puts all collections and styles.

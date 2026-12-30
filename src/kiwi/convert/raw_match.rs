@@ -5,7 +5,7 @@ use crate::ir::{
     AkDesignDocument, BlendMode, CompactWireStore, DocumentColorProfile, Effect, EffectKind,
     ImageScaleMode, LayoutGuide, NodeId, NodeKind, NodeRecord, OverrideValue, PageMeta, Paint,
     PaintKind, PreservedFigData, SharedStyle, SharedStyleKind, TextData, TextStyle,
-    VariableCollection, VariableDef, VariableType, WireGuid,
+    VariableCollection, VariableDef, VariableType, WireGuid, token_name_from_fig,
 };
 use crate::kiwi::schema_table::{
     KiwiFieldType, KiwiSchema, KiwiValue, encode_message, property_to_kiwi_for_type,
@@ -136,7 +136,15 @@ fn normalize_guides_for_match(
     }
 }
 
-fn normalize_effect_for_raw_match(effect: &mut Effect, schema: &KiwiSchema) {
+fn normalize_effect_for_raw_match(
+    effect: &mut Effect,
+    schema: &KiwiSchema,
+    resolve_var_guid: &dyn Fn(&str) -> Option<(WireGuid, VariableType)>,
+    var_guid_to_token: &BTreeMap<WireGuid, String>,
+) {
+    if let Some(tok) = &mut effect.color_token {
+        *tok = normalize_token_ref_for_match(tok, resolve_var_guid, var_guid_to_token);
+    }
     if let EffectKind::Exotic { raw, .. } = &mut effect.kind
         && raw.kiwi_bytes.is_empty()
         && let Some(meta) = &raw.metadata
@@ -276,7 +284,7 @@ pub(super) fn canonicalize_node_for_raw_match(
         );
     }
     for effect in &mut rec.effects {
-        normalize_effect_for_raw_match(effect, schema);
+        normalize_effect_for_raw_match(effect, schema, resolve_var_guid, var_guid_to_token);
     }
     if let Some(text) = &mut rec.text {
         if let Some(tok) = text.default_style.color_token.as_mut() {
@@ -521,7 +529,7 @@ pub(super) fn variable_matches_raw_nc(
         .field("name")
         .and_then(KiwiValue::as_str)
         .unwrap_or("variable");
-    let name = if matches_wire_name(&var_def.name, raw_nc, raw_name) {
+    let name = if matches_wire_name(&var_def.name, raw_nc, &token_name_from_fig(raw_name)) {
         var_def.name.clone()
     } else {
         raw_name.to_owned()
@@ -631,7 +639,11 @@ pub(super) fn style_matches_raw_nc(
     let effects = raw_nc
         .field("effects")
         .and_then(KiwiValue::as_array)
-        .map(|arr| arr.iter().map(|e| effect_from_kiwi(e, schema)).collect())
+        .map(|arr| {
+            arr.iter()
+                .map(|e| effect_from_kiwi(e, schema, var_guid_to_token))
+                .collect()
+        })
         .unwrap_or_default();
     let mut projected = SharedStyle {
         name,
@@ -652,7 +664,7 @@ pub(super) fn style_matches_raw_nc(
         );
     }
     for e in &mut projected.effects {
-        normalize_effect_for_raw_match(e, schema);
+        normalize_effect_for_raw_match(e, schema, resolve_var_guid, var_guid_to_token);
     }
     if let Some(ts) = &mut projected.text_style
         && let Some(tok) = ts.color_token.as_mut()
@@ -676,7 +688,7 @@ pub(super) fn style_matches_raw_nc(
         );
     }
     for e in &mut current.effects {
-        normalize_effect_for_raw_match(e, schema);
+        normalize_effect_for_raw_match(e, schema, resolve_var_guid, var_guid_to_token);
     }
     if let Some(ts) = &mut current.text_style
         && let Some(tok) = ts.color_token.as_mut()

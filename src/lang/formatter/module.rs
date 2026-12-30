@@ -9,12 +9,13 @@ use crate::ir::{
 };
 
 use super::nodes::format_node;
+use super::token_refs::write_color_attr;
 use super::tokens_styles::{
     format_code_connect, format_collection, format_styles, format_theme_collection,
 };
 use super::{
     IMPLICIT_PAGE_ID, IMPLICIT_PAGE_NAME, escape_str, fmt_align, fmt_f32, fmt_justify,
-    format_color, format_token_shorthand, push_indent, write_ident_or_string,
+    format_token_shorthand, push_indent, write_ident_or_string,
 };
 
 pub(super) struct FormatCtx<'a> {
@@ -261,6 +262,7 @@ fn is_implicit_default_page(page: &PageMeta, spans: &BTreeMap<NodeId, SourceSpan
     valid_id
         && page.name == IMPLICIT_PAGE_NAME
         && page.background.is_none()
+        && page.background_token.is_none()
         && !page.root_children.is_empty()
         && !spans.contains_key(&page.id)
 }
@@ -273,9 +275,7 @@ pub(super) fn format_page(out: &mut String, ctx: &FormatCtx<'_>, page: &PageMeta
         escape_str(&page.name),
         escape_str(page.id.as_str())
     );
-    if let Some(bg) = page.background {
-        let _ = write!(out, " bg={}", format_color(bg));
-    }
+    write_color_attr(out, "bg", page.background, page.background_token.as_deref());
     if page.root_children.is_empty() {
         out.push_str(" {}\n");
     } else {

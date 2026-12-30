@@ -58,12 +58,14 @@ fn page_symbol_only_component_use_preserves_library_ownership_roundtrip() {
             id: NodeId::new("page.app"),
             name: "App".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("app.inline-btn")],
         },
         PageMeta {
             id: NodeId::new("page.library"),
             name: "Library".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("comp.btn"), NodeId::new("lib.inline-btn")],
         },
     ];
@@ -231,6 +233,7 @@ fn page_symbol_only_component_use_preserves_library_ownership_roundtrip() {
         id: NodeId::new("page.app"),
         name: "App".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("brand.primary"), NodeId::new("app.ref-inst")],
     }];
 
@@ -346,6 +349,7 @@ fn f33_sync_back_reparses_figma_wire_ids_losslessly() {
         id: NodeId::new("0:1"),
         name: "App".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("1:2")],
     }];
 
@@ -481,6 +485,7 @@ custom_rule = "keep-me"
                 id: NodeId::new("page.app"),
                 name: "App".to_owned(),
                 background: None,
+                background_token: None,
                 root_children: Vec::new(),
             }],
             ..Default::default()
@@ -596,6 +601,7 @@ fn sync_back_with_limits_enforces_custom_limits() {
         id: NodeId::new("page.app"),
         name: "App".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("screen.home")],
     }];
 
@@ -785,6 +791,7 @@ fn sync_back_with_limits_propagates_max_ast_depth_during_routing() {
         id: NodeId::new("page.app"),
         name: "App".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("f0")],
     };
     let (mut project, digests) = minimal_f37_project_with_owner(

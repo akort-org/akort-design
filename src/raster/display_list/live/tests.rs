@@ -132,6 +132,7 @@ pub(super) fn build_doc(roots: &[&str], nodes: Vec<NodeRecord>) -> AkDesignDocum
         id: NodeId::new("page"),
         name: "Page".to_owned(),
         background: Some(ColorRgba::new(0.95, 0.95, 0.95, 1.0)),
+        background_token: None,
         root_children: roots.iter().map(|s| NodeId::new(*s)).collect(),
     };
     AkDesignDocument {
@@ -657,6 +658,7 @@ fn p0_3_dirty_encloses_overflowing_vector_stroke_shadow_and_aa() {
                 spread: 4.0,
                 show_shadow_behind_node: false,
             },
+            color_token: None,
         }];
 
         let doc = build_doc(&["p"], vec![root, frame, child]);

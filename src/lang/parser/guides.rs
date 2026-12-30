@@ -36,7 +36,12 @@ impl Parser<'_> {
                         self.advance();
                         token
                     }
-                    _ => self.expect_string(&key)?,
+                    _ => {
+                        let tok = self.peek().clone();
+                        let token = self.expect_string(&key)?;
+                        self.check_ref(&tok, &token, false)?;
+                        token
+                    }
                 };
                 guide.tokens.insert(word.to_owned(), token);
                 continue;

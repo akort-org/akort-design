@@ -143,6 +143,7 @@ fn edit(doc: &mut AkDesignDocument) {
         kind: akort_design::ir::EffectKind::LayerBlur { radius: 2.0 },
         visible: true,
         blend_mode: akort_design::ir::BlendMode::Normal,
+        color_token: None,
     });
 }
 

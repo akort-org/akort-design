@@ -4,13 +4,15 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{
-    AkDesignDocument, ModuleKind, NodeId, NodeRecord, OverrideValue, Paint, PaintKind,
-    ParsedModule, SourceId, SplitProject, WireGuid,
+    AkDesignDocument, ModuleKind, NodeId, NodeRecord, ParsedModule, SourceId, SplitProject,
+    WireGuid,
 };
 use crate::linker::strip_collection_prefix;
 use crate::source_path::{SOURCE_EXT, strip_source_ext};
 use crate::split_io::split_import::ComponentPlaces;
+use crate::split_io::token_refs::node_token_refs;
 use crate::split_io::{declared_pages, disambiguate_filename};
+use crate::vcs::token_refs::ref_base;
 
 pub(super) struct ProjectIndex {
     pub node_id_to_module: BTreeMap<NodeId, String>,
@@ -392,12 +394,13 @@ fn record_bare_var(
     }
 }
 
+/// The name of the token without its alpha, and the module that defines it.
 pub(super) fn resolve_token_ref_target(
     raw: &str,
     existing_alias_to_path: &BTreeMap<String, String>,
     token_index: &TokenModuleIndex,
 ) -> (String, Option<String>) {
-    let clean = raw.strip_prefix('$').unwrap_or(raw);
+    let clean = ref_base(raw.strip_prefix('$').unwrap_or(raw));
     if clean.is_empty() {
         return (String::new(), None);
     }
@@ -452,46 +455,20 @@ pub(super) fn resolve_style_ref_target(
     (clean.to_owned(), None)
 }
 
-pub(super) fn collect_paint_token_modules(
-    paint: &Paint,
+pub(super) fn collect_token_modules<'a>(
+    token_refs: impl IntoIterator<Item = &'a str>,
     existing_alias_to_path: &BTreeMap<String, String>,
     token_index: &TokenModuleIndex,
     rel_path: &str,
     needed_paths: &mut BTreeSet<String>,
 ) {
-    match &paint.kind {
-        PaintKind::Solid {
-            token_ref: Some(tok),
-            ..
-        } => {
-            if let (_, Some(def_mod)) =
-                resolve_token_ref_target(tok, existing_alias_to_path, token_index)
-                && def_mod != rel_path
-            {
-                needed_paths.insert(def_mod);
-            }
+    for raw in token_refs {
+        if let (_, Some(def_mod)) =
+            resolve_token_ref_target(raw, existing_alias_to_path, token_index)
+            && def_mod != rel_path
+        {
+            needed_paths.insert(def_mod);
         }
-        PaintKind::GradientLinear { stops, .. }
-        | PaintKind::GradientRadial { stops, .. }
-        | PaintKind::GradientAngular { stops, .. }
-        | PaintKind::GradientDiamond { stops, .. } => {
-            for stop in stops {
-                if let Some(tok) = &stop.token_ref
-                    && let (_, Some(def_mod)) =
-                        resolve_token_ref_target(tok, existing_alias_to_path, token_index)
-                    && def_mod != rel_path
-                {
-                    needed_paths.insert(def_mod);
-                }
-            }
-        }
-        PaintKind::Solid {
-            token_ref: None, ..
-        }
-        | PaintKind::Image { .. }
-        | PaintKind::Pattern { .. }
-        | PaintKind::Video { .. }
-        | PaintKind::Custom { .. } => {}
     }
 }
 
@@ -502,63 +479,13 @@ pub(super) fn collect_node_token_and_style_modules(
     rel_path: &str,
     needed_paths: &mut BTreeSet<String>,
 ) {
-    for val in node.variable_bindings.fields.values() {
-        if let (_, Some(def_mod)) =
-            resolve_token_ref_target(val, existing_alias_to_path, token_index)
-            && def_mod != rel_path
-        {
-            needed_paths.insert(def_mod);
-        }
-    }
-    for paint in &node.fills {
-        collect_paint_token_modules(
-            paint,
-            existing_alias_to_path,
-            token_index,
-            rel_path,
-            needed_paths,
-        );
-    }
-    for stroke in &node.strokes {
-        collect_paint_token_modules(
-            &stroke.paint,
-            existing_alias_to_path,
-            token_index,
-            rel_path,
-            needed_paths,
-        );
-    }
-    if let Some(text) = &node.text {
-        if let Some(tok) = &text.default_style.color_token
-            && let (_, Some(def_mod)) =
-                resolve_token_ref_target(tok, existing_alias_to_path, token_index)
-            && def_mod != rel_path
-        {
-            needed_paths.insert(def_mod);
-        }
-        for run in &text.runs {
-            if let Some(tok) = &run.style.color_token
-                && let (_, Some(def_mod)) =
-                    resolve_token_ref_target(tok, existing_alias_to_path, token_index)
-                && def_mod != rel_path
-            {
-                needed_paths.insert(def_mod);
-            }
-        }
-    }
-    for ov in &node.instance_overrides {
-        if let OverrideValue::Fills(paints) = &ov.value {
-            for paint in paints {
-                collect_paint_token_modules(
-                    paint,
-                    existing_alias_to_path,
-                    token_index,
-                    rel_path,
-                    needed_paths,
-                );
-            }
-        }
-    }
+    collect_token_modules(
+        node_token_refs(node),
+        existing_alias_to_path,
+        token_index,
+        rel_path,
+        needed_paths,
+    );
     for col_name in node.pinned_modes.keys() {
         if let Some(def_mod) = token_index
             .collection_to_mod

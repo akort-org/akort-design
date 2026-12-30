@@ -3,10 +3,11 @@
 use std::collections::BTreeMap;
 
 use crate::ir::binding::{BindingField, effective_binding};
-use crate::ir::{AutoLayout, NodeRecord, Paint, PaintKind, SizingMode, Stroke};
+use crate::ir::{AutoLayout, Effect, NodeRecord, Paint, PaintKind, SizingMode, Stroke};
 
 use super::{LITERAL_EPSILON, OverrideFlags, adopt_stroke_geometry, select_bindings};
 use crate::scene::tree::{is_fill_binding_field, is_stroke_binding_field};
+use crate::variables::resolve::{shadow_color_mut, shadow_token};
 
 /// Compares the instance with the variant it is defined with; a token decides before the literal it resolves to.
 struct Definition<'a> {
@@ -82,6 +83,24 @@ fn unresolved(paint: &Paint) -> Paint {
         _ => {}
     }
     paint
+}
+
+/// Compares shadows with a token by the token, because their stored colours depend on the theme.
+fn same_effects(own: &[Effect], old: &[Effect]) -> bool {
+    let unresolved = |effect: &Effect| {
+        let mut effect = effect.clone();
+        if shadow_token(&effect).is_some()
+            && let Some(color) = shadow_color_mut(&mut effect.kind)
+        {
+            *color = Default::default();
+        }
+        effect
+    };
+    own.len() == old.len()
+        && own
+            .iter()
+            .zip(old)
+            .all(|(own, old)| own == old || unresolved(own) == unresolved(old))
 }
 
 fn follow<T: PartialEq + Clone>(own: &mut T, old: &T, new: &T) {
@@ -171,7 +190,9 @@ pub(super) fn rebase_on_variant(
         &old.clips_content,
         &new.clips_content,
     );
-    follow(&mut inst.effects, &old.effects, &new.effects);
+    if same_effects(&inst.effects, &old.effects) {
+        inst.effects.clone_from(&new.effects);
+    }
 
     if !flags.fills_overridden {
         let (own, base): (Vec<_>, Vec<_>) =

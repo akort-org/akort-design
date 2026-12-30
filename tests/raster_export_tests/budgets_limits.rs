@@ -280,6 +280,7 @@ fn budget_24mib_resident_plus_48mib_diff_fails_closed() {
         id: NodeId::new("page-stream"),
         name: "Stream".to_owned(),
         background: None,
+        background_token: None,
         root_children,
     });
 

@@ -6,20 +6,25 @@ use std::collections::BTreeMap;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
     AkDesignDocument, AutoLayout, BindingField, BindingKeyTarget, CapabilityDiagnostic,
-    ExpandedInstance, GradientStop, LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId,
-    OverrideValue, Paint, PaintKind, ResolvedBindings, ResolvedView, SharedStyle, TextPaintSource,
-    ThemeOverlay, VariableValue, binding_covers_field, binding_key, effective_binding,
-    text_paint_source,
+    ExpandedInstance, GradientStop, LayoutMode, NodeId, NodeKind, NodeRecord, OccurrenceId, Paint,
+    PaintKind, ResolvedBindings, ResolvedView, SharedStyle, TextPaintSource, ThemeOverlay,
+    VariableValue, binding_covers_field, binding_key, effective_binding, text_paint_source,
 };
 use crate::layout::materialize_node_bindings;
 use crate::scene::tree::{is_fill_binding_field, is_stroke_binding_field};
-use crate::variables::resolve::resolve_view_bindings_with_diagnostics;
+use crate::variables::resolve::{resolve_view_bindings_with_diagnostics, shadow_token};
 use crate::variables::resolve_shared_style;
 
 use super::{
     InvalidationReport, find_style, is_auto_layout, is_container, is_internal_page, is_master,
-    page_roots, strip_token_sigil,
+    page_roots, reference_name,
 };
+
+mod overrides;
+mod pages;
+
+use overrides::{bake_overrides, override_holder, override_occurrence};
+use pages::bake_pages;
 
 pub(in crate::engine) struct BakeContext<'a> {
     /// The document as `resolved` saw it, before the effective theme was applied.
@@ -39,6 +44,7 @@ pub(in crate::engine) fn bake_document(
 ) -> DesignResult<()> {
     let styles = bake_styles(doc, ctx, diagnostics)?;
     let nodes = bake_nodes(doc, ctx, diagnostics)?;
+    bake_pages(doc, ctx)?;
     if styles.is_empty() && nodes.is_empty() {
         return Ok(());
     }
@@ -77,6 +83,7 @@ fn bake_styles(
         let dirty =
             doc.preserved.is_none() || ctx.invalidation.invalidated_styles.contains(key.as_str());
         let has_token = style.paints.iter().any(paint_has_token)
+            || style.effects.iter().any(|own| shadow_token(own).is_some())
             || style
                 .text_style
                 .as_ref()
@@ -101,6 +108,10 @@ fn bake_styles(
         baked.paints = resolved.paints;
         for (own, stated) in baked.paints.iter_mut().zip(&style.paints) {
             keep_absent_tokens(&mut own.kind, &stated.kind);
+        }
+        baked.effects = resolved.effects;
+        for (own, stated) in baked.effects.iter_mut().zip(&style.effects) {
+            own.color_token.clone_from(&stated.color_token);
         }
         if let (Some(own), Some(text)) = (&mut baked.text_style, resolved.text_style) {
             own.color = text.color;
@@ -136,7 +147,7 @@ fn bake_nodes(
         };
         let mut baked = materialize_alone(node, &OccurrenceId::new(id.as_str()), &mut bindings);
         keep_text_style_token(ctx.source, raw, &mut baked);
-        bake_override_paints(node, &flat, &mut bindings, &mut baked);
+        bake_overrides(node, &flat, &mut bindings, &mut baked);
         if raw.kind == NodeKind::Instance {
             match definitions.get(id) {
                 Some((occ, inst)) => {
@@ -261,26 +272,11 @@ fn needs_resolution(node: &NodeRecord) -> bool {
         || !node.style_refs.is_empty()
         || node.fills.iter().any(paint_has_token)
         || node.strokes.iter().any(|s| paint_has_token(&s.paint))
+        || node.effects.iter().any(|own| shadow_token(own).is_some())
         || node.text.as_ref().is_some_and(|text| {
             text.default_style.color_token.is_some()
                 || text.runs.iter().any(|run| run.style.color_token.is_some())
         })
-}
-
-fn override_paints(value: &OverrideValue) -> Option<&Vec<Paint>> {
-    match value {
-        OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints)
-            if paints.iter().any(paint_has_token) =>
-        {
-            Some(paints)
-        }
-        _ => None,
-    }
-}
-
-/// NUL cannot occur in a parsed id, so an override never shadows a real child occurrence.
-fn override_occurrence(id: &NodeId, index: usize) -> OccurrenceId {
-    OccurrenceId::new(format!("{id}\0override{index}"))
 }
 
 fn push_flat_occurrences(
@@ -302,12 +298,8 @@ fn push_flat_occurrences(
     };
     let mut has_overrides = false;
     for (index, ov) in node.instance_overrides.iter().enumerate() {
-        if let Some(paints) = override_paints(&ov.value) {
+        if let Some(holder) = override_holder(&ov.value) {
             has_overrides = true;
-            let holder = NodeRecord {
-                fills: paints.clone(),
-                ..NodeRecord::default()
-            };
             let child = override_occurrence(&node.id, index);
             entry(child, Some(occ.clone()), None, holder);
         }
@@ -320,6 +312,7 @@ fn push_flat_occurrences(
             component_id: node.component_id.clone(),
             fills: node.fills.clone(),
             strokes: node.strokes.clone(),
+            effects: node.effects.clone(),
             text: node.text.clone(),
             variable_bindings: node.variable_bindings.clone(),
             pinned_modes: node.pinned_modes.clone(),
@@ -458,7 +451,7 @@ fn keep_text_style_token(
     baked: &mut Cow<'_, NodeRecord>,
 ) {
     if let TextPaintSource::StyleRef(style_ref) = text_paint_source(source, raw)
-        && let Some((_, style)) = find_style(source, strip_token_sigil(style_ref))
+        && let Some((_, style)) = find_style(source, reference_name(style_ref))
         && let Some(token) = style
             .text_style
             .as_ref()
@@ -466,26 +459,6 @@ fn keep_text_style_token(
         && let Some(text) = &mut baked.to_mut().text
     {
         text.default_style.color_token = Some(token.clone());
-    }
-}
-
-fn bake_override_paints(
-    node: &NodeRecord,
-    flat: &BTreeMap<OccurrenceId, ExpandedInstance>,
-    bindings: &mut ResolvedBindings,
-    baked: &mut Cow<'_, NodeRecord>,
-) {
-    for index in 0..node.instance_overrides.len() {
-        let occ = override_occurrence(&node.id, index);
-        let Some(holder) = flat.get(&occ) else {
-            continue;
-        };
-        let resolved = materialize_alone(&holder.effective_node, &occ, bindings).into_owned();
-        if let OverrideValue::Fills(paints) | OverrideValue::StrokePaints(paints) =
-            &mut baked.to_mut().instance_overrides[index].value
-        {
-            *paints = resolved.fills;
-        }
     }
 }
 
@@ -595,7 +568,7 @@ mod tests {
         compute_invalidation_closure, view_covers_roots, with_transient_components,
     };
     use crate::engine::{DesignEngine, resolve_document_view};
-    use crate::ir::{ColorRgba, ParseMode, SizingMode, SourceId};
+    use crate::ir::{ColorRgba, OverrideValue, ParseMode, SizingMode, SourceId};
     use crate::kiwi::import_fig;
     use crate::lang::AkDesignParser;
     use crate::limits::DesignLimits;

@@ -62,6 +62,7 @@ fn standalone_nested_occurrence_honors_stored_world_transform_in_raster_and_svg(
         id: NodeId::new("page-wt"),
         name: "WT".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("box")],
     });
     let mut page_resolved = ResolvedView::default();
@@ -136,6 +137,7 @@ fn f59_boolean_operation_without_fill_renders_stroke_and_shadows_in_png_and_svg(
             spread: 0.0,
             show_shadow_behind_node: true,
         },
+        color_token: None,
     });
     bool_node.effects.push(Effect {
         visible: true,
@@ -147,6 +149,7 @@ fn f59_boolean_operation_without_fill_renders_stroke_and_shadows_in_png_and_svg(
             radius: 1.0,
             spread: 0.0,
         },
+        color_token: None,
     });
 
     let mut rect_a = make_node("bool-a", NodeKind::Rectangle, 12.0, 12.0, 24.0, 24.0);
@@ -272,6 +275,7 @@ fn f59_boolean_vector_fallback_with_hidden_operands_renders_shadows_in_png_and_s
             spread: 0.0,
             show_shadow_behind_node: true,
         },
+        color_token: None,
     });
     bool_node.effects.push(Effect {
         visible: true,
@@ -283,6 +287,7 @@ fn f59_boolean_vector_fallback_with_hidden_operands_renders_shadows_in_png_and_s
             radius: 0.0,
             spread: 0.0,
         },
+        color_token: None,
     });
 
     let mut hidden_child = make_node("bool-vec-hidden", NodeKind::Rectangle, 0.0, 0.0, 40.0, 40.0);
@@ -366,11 +371,13 @@ fn f59_boolean_layer_blur_does_not_clip_offset_drop_shadow_in_svg() {
             spread: 0.0,
             show_shadow_behind_node: true,
         },
+        color_token: None,
     });
     bool_node.effects.push(Effect {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::LayerBlur { radius: 2.0 },
+        color_token: None,
     });
 
     let mut rect_a = make_node("bool-blur-a", NodeKind::Rectangle, 0.0, 0.0, 24.0, 40.0);
@@ -435,6 +442,7 @@ fn f62_standalone_nested_occurrence_path_and_descendant_world_transforms() {
         id: NodeId::new("page-inst"),
         name: "Instances".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("inst-1")],
     });
 
@@ -480,6 +488,7 @@ fn f62_standalone_nested_occurrence_path_and_descendant_world_transforms() {
         id: NodeId::new("page-desc-wt"),
         name: "DescWT".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("board")],
     });
 
@@ -556,6 +565,7 @@ fn f117_boolean_vector_fallback_sharp_miter_tip_not_clipped_by_layer_blur() {
         visible: true,
         blend_mode: BlendMode::Normal,
         kind: EffectKind::LayerBlur { radius: 2.0 },
+        color_token: None,
     });
     doc.nodes.insert(bool_node.id.clone(), bool_node);
 

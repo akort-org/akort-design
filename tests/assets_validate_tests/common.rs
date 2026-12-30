@@ -134,6 +134,7 @@ pub(crate) fn simple_doc(nodes: Vec<NodeRecord>, root_ids: Vec<&str>) -> AkDesig
         id: NodeId::new("page.main"),
         name: "Main".to_owned(),
         background: None,
+        background_token: None,
         root_children: root_ids.into_iter().map(NodeId::new).collect(),
     };
     doc.pages.push(page);

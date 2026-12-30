@@ -14,6 +14,7 @@ use crate::raster::transforms::{
     PlacedOccurrence, StandaloneTarget, resolve_occurrence_box, shown_page_bounds,
     transform2d_to_skia,
 };
+use crate::variables::resolve::page_background;
 
 use super::super::record_ctx::RecordContext;
 use super::super::record_fills::{is_plain, is_visible_paint, record_path_fills};
@@ -65,7 +66,10 @@ pub(in crate::raster::display_list) fn record_underlay(
     }
     let outermost = target.ancestors.first().map_or(&target.occ, |top| &top.occ);
     let page = page_of(ctx, outermost);
-    let color = page.and_then(|page| page.background);
+    let color = match page {
+        Some(page) => page_background(ctx.doc, &ctx.resolved.tokens, page)?,
+        None => None,
+    };
 
     let crop_bounds = ctx.builder.crop_bounds;
     let mut below = RecordContext::without_notes(ctx.inputs(), crop_bounds, color)?;

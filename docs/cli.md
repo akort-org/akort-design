@@ -64,7 +64,7 @@ akort-design check card.akd
 - Warnings alone exit with 0. Errors, including lint errors such as `wcag-contrast`, exit with 1 or 3.
 - Unknown icon names and malformed path data are errors. With `--lossless`, they are only warnings on nodes with a `.fig` id such as `1:2`.
 - Overrides, `bind` fields, and tokens that have no effect are also errors. In content imported from a `.fig`, you get one warning per kind instead.
-- Glass on `text`, `text-path`, or `icon` is kept but not drawn, and gives the warning `glass-not-drawn`. `glass-not-checked` means that a layer could not be expanded to look for it.
+- Glass on `text`, `text-path`, `icon`, or `line` is kept but not drawn, and gives the warning `glass-not-drawn`. `glass-not-checked` means that a layer could not be expanded to look for it.
 - `check` doesn't detect missing fonts; `render` does.
 - `--json`: `{passed, file, validation_issues[], lint: {issues[], overlaps, error_count, warning_count, info_count}}`. If the check fails, stdout is empty and the error is written to stderr.
 

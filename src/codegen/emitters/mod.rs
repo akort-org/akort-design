@@ -11,9 +11,9 @@ use serde::{Deserialize, Serialize};
 use crate::codegen::code_connect::collect_subtree_code_connect;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, CodeConnectEntry, LayoutBox, McpDesignContextContent, McpStructuredContent,
-    McpToolResult, NodeId, NodeRecord, OccurrenceId, ResolvedTokenValue, ResolvedView,
-    VariableValue, normalize_f32,
+    AkDesignDocument, CodeConnectEntry, ColorRgba, LayoutBox, McpDesignContextContent,
+    McpStructuredContent, McpToolResult, NodeId, NodeRecord, OccurrenceId, ResolvedTokenValue,
+    ResolvedView, TokenAlpha, VariableValue, normalize_f32,
 };
 use crate::variables::export::tailwind_css_var_name;
 
@@ -184,6 +184,33 @@ impl<'a> EmitCtx<'a> {
         }
     }
 
+    /// Records the bare token of a faded colour with its unfaded value.
+    fn record_faded_token(
+        &mut self,
+        occ_id: &OccurrenceId,
+        prop_keys: &[&str],
+        style_slot: Option<&str>,
+        token: &str,
+        alpha: TokenAlpha,
+    ) {
+        self.referenced_tokens.insert(token.to_owned());
+        let of_view = lookup_token_in_map(&self.resolved.tokens.values, token);
+        // Styles list the plain colours of their tokens, and properties hold what is painted.
+        let of_style = self.lookup_occurrence_value(occ_id, &[], style_slot, token);
+        let own = of_style.cloned().or_else(|| {
+            let painted = self.lookup_occurrence_value(occ_id, prop_keys, None, token)?;
+            unfaded(painted, of_view, alpha)
+        });
+        if let Some(own) = own {
+            self.occurrence_token_values.insert(token.to_owned(), own);
+        } else if of_view.is_some() && alpha.factor() == 0.0 {
+            self.diagnostics.push(format!(
+                "`{}` at `{occ_id}` hides its color; resolved_tokens holds the one of the active modes",
+                alpha.authored(token)
+            ));
+        }
+    }
+
     pub(super) fn format_token_and_record(
         &mut self,
         occ_id: &OccurrenceId,
@@ -192,6 +219,10 @@ impl<'a> EmitCtx<'a> {
         token: &str,
     ) -> String {
         self.record_token_for_occ(occ_id, prop_keys, style_slot, token);
+        self.format_token(token)
+    }
+
+    fn format_token(&self, token: &str) -> String {
         if self.framework == TargetFramework::ReactTailwind {
             let var_name = tailwind_css_var_name(self.doc, &self.resolved.tokens, token);
             format!("var({var_name})")
@@ -241,6 +272,26 @@ impl<'a> EmitCtx<'a> {
         }
         out
     }
+}
+
+/// The colour that `alpha` faded to `painted`: that of the view where it fits, else the quotient.
+fn unfaded(
+    painted: &VariableValue,
+    of_view: Option<&VariableValue>,
+    alpha: TokenAlpha,
+) -> Option<VariableValue> {
+    let VariableValue::Color(painted) = painted else {
+        return None;
+    };
+    if let Some(VariableValue::Color(own)) = of_view
+        && alpha.apply(*own) == *painted
+    {
+        return Some(VariableValue::Color(*own));
+    }
+    (alpha.factor() > 0.0).then(|| {
+        let a = (painted.a / alpha.factor()).min(1.0);
+        VariableValue::Color(ColorRgba { a, ..*painted })
+    })
 }
 
 fn token_key_variants(token: &str) -> (String, String, String) {

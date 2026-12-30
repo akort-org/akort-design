@@ -208,6 +208,7 @@ fn f73_import_rejects_max_nodes_and_promoted_component_overflow() {
         id: NodeId::new("page.app"),
         name: "App".to_owned(),
         background: None,
+        background_token: None,
         root_children: vec![NodeId::new("screen.home"), NodeId::new("screen.other")],
     }];
 
@@ -353,6 +354,7 @@ fn f73_split_import_rejects_max_project_files_early_and_via_assets() {
             id: NodeId::new(format!("page.{i}")),
             name: format!("Page {i}"),
             background: None,
+            background_token: None,
             root_children: Vec::new(),
         });
     }
@@ -369,6 +371,7 @@ fn f73_split_import_rejects_max_project_files_early_and_via_assets() {
             id: NodeId::new("page.0"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: Vec::new(),
         }],
         ..Default::default()
@@ -406,6 +409,7 @@ fn f73_import_rejects_oversized_asset_and_total_project_bytes() {
             id: NodeId::new("page.0"),
             name: "Main".to_owned(),
             background: None,
+            background_token: None,
             root_children: Vec::new(),
         }],
         ..Default::default()
@@ -698,6 +702,7 @@ fn split_import_with_limits_auto_profile_tracks_emitted_page_syntax_depth() {
             id: NodeId::new("page.deep"),
             name: "Deep".to_owned(),
             background: None,
+            background_token: None,
             root_children: vec![NodeId::new("f0")],
         }];
         doc

@@ -78,12 +78,11 @@ use tiny_skia::FillRule;
 use crate::ir::{
     AkDesignDocument, BlendMode, CapabilityDiagnostic, ColorRgba, NodeId, NodeRecord, Paint,
     PaintKind, PositionedGlyph, PreparedRenderData, ResolvedView, RgbaImage, ShapedGlyphRun,
-    ShapedText, TextData, TextPaintSource, TextStyle, Transform2D, VariableValue,
-    node_text_paint_source,
+    ShapedText, TextData, TextPaintSource, TextStyle, Transform2D, node_text_paint_source,
 };
 use crate::limits::{DesignLimits, ReservationHandle};
 use crate::traits::{AssetLookup, IconResolver, TextShaper};
-use crate::variables::resolve::{normalize_token_key, resolve_alias_target};
+use crate::variables::resolve::{shown_ref, token_color};
 
 /// Configuration for [`Rasterizer`] node, page, and artboard renders.
 #[derive(Debug, Clone)]
@@ -463,7 +462,8 @@ pub(crate) fn text_paint_diagnostics(
             code: "UnresolvedTextColorToken".to_owned(),
             node_id: Some(node.id.as_str().to_owned()),
             message: format!(
-                "text color token `{token}` did not resolve to a color; painted with {substitute}"
+                "text color token `{}` did not resolve to a color; painted with {substitute}",
+                shown_ref(token)
             ),
         })
         .collect()
@@ -480,20 +480,13 @@ fn text_style_color(
     })
 }
 
+/// `None` for a token that gives no colour, which [`text_paint_diagnostics`] reports.
 fn text_token_color(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
     token: &str,
 ) -> Option<ColorRgba> {
-    let values = &resolved.tokens.values;
-    let value = values.get(&normalize_token_key(token)).or_else(|| {
-        let (collection, name) = resolve_alias_target(doc, "", token).ok()?;
-        values.get(&format!("{collection}.{name}"))
-    })?;
-    match value {
-        VariableValue::Color(color) => Some(*color),
-        _ => None,
-    }
+    token_color(doc, &resolved.tokens, token).ok()
 }
 
 pub(crate) fn run_style_for_cluster(text: &TextData, cluster: usize) -> Option<&TextStyle> {

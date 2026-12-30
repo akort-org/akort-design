@@ -23,6 +23,7 @@ fn on_page([width, height]: [f32; 2], nodes: Vec<NodeRecord>) -> Scene {
     scene.doc.pages = vec![PageMeta {
         id: "page".into(),
         background: Some(ColorRgba::new(0.9, 0.95, 0.9, 1.0)),
+        background_token: None,
         root_children: vec![scene.root.clone()],
         ..PageMeta::default()
     }];

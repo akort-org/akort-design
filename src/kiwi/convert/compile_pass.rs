@@ -31,7 +31,6 @@ use super::internal_components::{
 use super::layout::extract_grid_track_guids;
 use super::node_export::{NodeExportCtx, NodeExportState};
 use super::node_import::NodeProjectionCtx;
-use super::opacity_units;
 use super::override_paths::OverridePathIndex;
 use super::raw_match::{
     document_matches_raw_nc, page_matches_raw_nc, pages_raw_positions_valid, raw_parent_pos,
@@ -45,6 +44,7 @@ use super::variables::{InternalCanvasEmitCtx, emit_internal_canvas_resources};
 use super::wire_images::WireImages;
 use super::zip_pack::{CompiledFigStream, CompiledMessage, pack_fig_to_vec, pack_fig_to_writer};
 use super::{AKORT_PLUGIN_ID, AKORT_SEMANTIC_ID_KEY};
+use super::{faded_colors, opacity_units, page_background, shadow_tokens};
 
 type GridMaps = (
     BTreeMap<WireGuid, Vec<WireGuid>>,
@@ -637,8 +637,7 @@ fn compile_message(
         .map(|p| WireStoreReader::open(schema, &p.wire_store, budget, limits))
         .transpose()?;
     let in_percent = opacity_units::with_percent_variables(doc, budget, diagnostics)?;
-    let doc = in_percent.as_ref();
-    let wctx = WireCtx {
+    let stored = WireCtx {
         doc,
         preserved,
         reader: wire_reader.as_ref(),
@@ -646,6 +645,11 @@ fn compile_message(
         budget,
         limits,
     };
+    let with_forms = faded_colors::with_faded_variables(in_percent, &stored, diagnostics)?;
+    let doc = with_forms.as_ref();
+    let with_colors = page_background::with_colors(doc, &effective_pages, diagnostics)?;
+    let effective_pages: &[PageMeta] = &with_colors;
+    let wctx = WireCtx { doc, ..stored };
     let mut splicer = WireMessageSplicer::new(budget)?;
     write_header_fields(&wctx, &mut splicer)?;
     let mut pending = PendingNodeEmissions::new(budget, limits.max_node_changes)?;
@@ -673,7 +677,7 @@ fn compile_message(
         id_to_g.insert(nid.clone(), g);
     }
     let mut page_to_g = BTreeMap::new();
-    for page in &effective_pages {
+    for page in effective_pages {
         let g = preserved
             .and_then(|p| p.source_to_wire.get(&page.id).copied())
             .or_else(|| doc.nodes.get(&page.id).and_then(|n| n.wire_guid))
@@ -797,6 +801,8 @@ fn compile_message(
         Some((g, VariableType::Float))
     };
 
+    shadow_tokens::report_unbound(doc, schema, &resolve_var_guid, diagnostics);
+
     let mut blobs = BlobTable::new(
         preserved,
         wire_reader.as_ref(),
@@ -810,7 +816,7 @@ fn compile_message(
     emit_doc_node(&wctx, doc_guid, &mut pending, &mut emitted_guids)?;
     let keep_page_pos = preserved.zip(wire_reader.as_ref()).is_some_and(|(p, r)| {
         let s = &p.wire_store;
-        pages_raw_positions_valid(schema, r, s, &effective_pages, doc_guid, &page_to_g)
+        pages_raw_positions_valid(schema, r, s, effective_pages, doc_guid, &page_to_g)
     });
     let export_ctx = NodeExportCtx {
         doc,
@@ -888,6 +894,7 @@ fn compile_message(
             state.emitted_guids,
             budget,
             limits,
+            state.diagnostics,
         )?;
         let roots = in_stored_order(&placement.unplaced_roots, ic_guid, &export_ctx);
         export_root_subtrees(&roots, ic_guid, next_idx, &export_ctx, &mut state)?;

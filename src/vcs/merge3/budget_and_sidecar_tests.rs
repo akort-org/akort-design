@@ -96,6 +96,7 @@ fn derived_text_transcode_uses_target_renamed_definition() {
                 id: NodeId::new("page-1"),
                 name: "P1".into(),
                 background: None,
+                background_token: None,
                 root_children: vec![NodeId::new("n1")],
             }],
             nodes: BTreeMap::from([(

@@ -5,9 +5,10 @@ use serde::Serialize;
 use super::DocIndex;
 use crate::ir::{
     AkDesignDocument, DiffChange, DiffKind, DiffValue, NodeRecord, NodeSummary, PageMeta,
-    PageSummary, VariableCollection,
+    PageSummary, VariableCollection, authored_ref,
 };
 use crate::vcs::MergeEntityKey;
+use crate::vcs::token_refs::show_refs;
 
 #[derive(Serialize)]
 struct SiblingOrderDiff<'a> {
@@ -17,6 +18,13 @@ struct SiblingOrderDiff<'a> {
 
 fn push_change(changes: &mut Vec<DiffChange>, mut change: DiffChange) {
     change.normalize();
+    let property = change.property.as_deref().unwrap_or_default();
+    for value in [&mut change.before, &mut change.after]
+        .into_iter()
+        .flatten()
+    {
+        show_refs(property, value);
+    }
     changes.push(change);
 }
 
@@ -53,6 +61,7 @@ fn page_summary(page: &PageMeta, idx: &DocIndex<'_>) -> DiffValue {
         background: page
             .background
             .map(crate::ir::SummaryColorRgba::from_color_legacy_json),
+        background_token: page.background_token.as_deref().map(authored_ref),
         root_children: roots,
     };
     summary.normalize();
@@ -116,6 +125,13 @@ pub(super) fn diff_page_entry(
                 "background",
                 &bp.background,
                 &hp.background,
+            );
+            push_prop_change(
+                changes,
+                &target,
+                "background_token",
+                &bp.background_token.as_deref().map(authored_ref),
+                &hp.background_token.as_deref().map(authored_ref),
             );
 
             let b_roots: Vec<MergeEntityKey> = bp

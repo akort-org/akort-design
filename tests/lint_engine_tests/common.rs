@@ -107,6 +107,7 @@ pub(crate) fn make_doc_with_page(bg: Option<ColorRgba>) -> (AkDesignDocument, Re
             id: NodeId::new("page-1"),
             name: "Main".to_owned(),
             background: bg,
+            background_token: None,
             root_children: Vec::new(),
         }],
         ..AkDesignDocument::default()

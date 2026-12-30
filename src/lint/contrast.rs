@@ -16,7 +16,7 @@ mod rule;
 mod scene;
 mod shape;
 
-pub(crate) use rule::{ContrastRule, contrast_issues};
+pub(crate) use rule::{ContrastByOccurrence, ContrastRule, contrast_issues};
 
 pub const WCAG_NORMAL_THRESHOLD: f64 = 4.5;
 pub const WCAG_LARGE_THRESHOLD: f64 = 3.0;

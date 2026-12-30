@@ -140,6 +140,8 @@ pub(crate) fn lint_view_scoped(
 /// The findings of one view before they are sorted, joined and counted.
 pub(crate) struct Findings {
     pub(crate) issues: Vec<LintIssue>,
+    /// The `wcag-contrast` part of `issues`, whether in scope or not.
+    pub(crate) contrast: contrast::ContrastByOccurrence,
     overlaps: OverlapAnalysis,
 }
 
@@ -150,7 +152,8 @@ pub(crate) fn collect_findings(
     config: &LintConfig,
     scope: Option<&LintScope>,
 ) -> Findings {
-    let (mut issues, overlaps) = rules::run_rules(doc, resolved, source_index, config, scope);
+    let (mut issues, overlaps, contrast) =
+        rules::run_rules(doc, resolved, source_index, config, scope);
     issues.extend(dedup::lint_reuse_scoped(
         doc,
         resolved,
@@ -164,7 +167,11 @@ pub(crate) fn collect_findings(
         ignored.retain(|issue| issue.node_id.as_ref().is_some_and(|id| shown.contains(id)));
     }
     issues.extend(ignored);
-    Findings { issues, overlaps }
+    Findings {
+        issues,
+        contrast,
+        overlaps,
+    }
 }
 
 impl Findings {
@@ -178,6 +185,7 @@ impl Findings {
         let Self {
             mut issues,
             overlaps,
+            ..
         } = self;
         issues.sort_by(|a, b| {
             a.severity

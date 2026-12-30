@@ -3,7 +3,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::assets::ValidationMode;
 use crate::engine::MatrixSweepOptions;
-use crate::ir::{McpStructuredContent, VerifyDesignParams};
+use crate::ir::{McpStructuredContent, ParseMode, VerifyDesignParams};
 use crate::traits::DesignService as _;
 
 const FILE: &str = "d.akd";
@@ -279,4 +279,28 @@ fn mcp_reports_other_modes_and_a_matrix_does_not_repeat_them() {
         .collect();
     assert_eq!(cells.concat().len(), 1, "{cells:?}");
     assert!(!cells.concat()[0].contains("[mode"), "{cells:?}");
+}
+
+#[test]
+fn another_mode_switches_the_whole_view_and_leaves_no_trace() {
+    let (_dir, engine) = engine_of(&[(FILE, &theme_screen())]);
+    let peeked = engine.peek_manifest_snapshot().expect("manifest");
+    let linked = engine.load_and_link_with_peeked(FILE, ParseMode::LosslessImport, None, &peeked);
+    let doc = linked.expect("link").document;
+    let mut view = engine.resolve_linked_view(&doc, None, None).expect("view");
+    let before = view.clone();
+    let dark = engine.resolve_linked_view(&doc, Some(&overlay(&[("Theme", "dark")])), None);
+    let dark = dark.expect("dark view");
+    assert_ne!(before.active_modes, dark.active_modes);
+    for outcome in [Ok(()), Err("failed")] {
+        let (tokens, bindings) = (dark.tokens.clone(), dark.bindings.clone());
+        let judged = with_mode_values(&mut view, tokens, bindings, |own| {
+            assert_eq!(own.active_modes, dark.active_modes);
+            assert_eq!(own.tokens, dark.tokens);
+            assert_eq!(own.bindings, dark.bindings);
+            outcome
+        });
+        assert_eq!(judged, outcome);
+        assert_eq!(view, before);
+    }
 }

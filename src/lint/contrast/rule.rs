@@ -1,6 +1,7 @@
 //! The `wcag-contrast` rule: judges every text against what is painted below and above it.
 
 use std::cell::OnceCell;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::ir::{
@@ -169,22 +170,28 @@ impl Ground {
     }
 }
 
+/// The issues of each text occurrence that has any; copies of one text have equal issues.
+pub(crate) type ContrastByOccurrence = BTreeMap<OccurrenceId, Vec<LintIssue>>;
+
 /// The issues of every text in `scope`.
 pub(crate) fn contrast_issues(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
     source_index: Option<&ProjectSourceIndex>,
     scope: Option<&LintScope>,
-) -> Vec<LintIssue> {
+) -> ContrastByOccurrence {
     let rule = ContrastRule::new(doc, resolved);
-    let mut issues = Vec::new();
+    let mut found = ContrastByOccurrence::new();
     for (occ_id, inst) in &resolved.instances {
         let is_covered = || scope.is_none_or(|s| s.covers(occ_id, inst.source_node_id.as_str()));
         if is_covered() {
-            rule.check(occ_id, inst, source_index, &mut issues);
+            let issues = rule.check(occ_id, inst, source_index);
+            if !issues.is_empty() {
+                found.insert(occ_id.clone(), issues);
+            }
         }
     }
-    issues
+    found
 }
 
 impl<'a> ContrastRule<'a> {
@@ -207,20 +214,22 @@ impl<'a> ContrastRule<'a> {
         occ_id: &OccurrenceId,
         inst: &ExpandedInstance,
         source_index: Option<&ProjectSourceIndex>,
-        issues: &mut Vec<LintIssue>,
-    ) {
+    ) -> Vec<LintIssue> {
+        let mut issues = Vec::new();
         let node = &inst.effective_node;
         if node.kind != NodeKind::Text {
-            return;
+            return issues;
         }
         let drawn = drawn_node(occ_id, node, self.resolved);
-        let Some(text) = &drawn.text else { return };
+        let Some(text) = &drawn.text else {
+            return issues;
+        };
         if !drawn.visible
             || drawn.opacity <= 0.0
             || text.content.trim().is_empty()
             || !has_visible_ancestor_chain(occ_id, self.doc, self.resolved)
         {
-            return;
+            return issues;
         }
         let mut report = |severity, message, hint| {
             let source = Some(&inst.source_node_id);
@@ -246,16 +255,16 @@ impl<'a> ContrastRule<'a> {
         }
         let parts = self.parts(occ_id, inst, text);
         if parts.is_empty() {
-            return;
+            return issues;
         }
         let colors: Vec<ColorRgba> = parts.iter().map(|part| part.color).collect();
         let ground = match self.ground(occ_id, inst, &colors) {
             Ok(Some(ground)) => ground,
             // Clipped away or masked out entirely.
-            Ok(None) => return,
+            Ok(None) => return issues,
             Err(cause) => {
                 report(LintSeverity::Info, undetermined(&self.explain(cause)), None);
-                return;
+                return issues;
             }
         };
 
@@ -285,6 +294,7 @@ impl<'a> ContrastRule<'a> {
                 }
             }
         }
+        issues
     }
 
     fn explain(&self, cause: Cause) -> String {

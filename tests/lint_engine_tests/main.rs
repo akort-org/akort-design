@@ -2,6 +2,7 @@
 
 mod autofix;
 mod common;
+mod contrast_modes;
 mod cross_features;
 mod dedup_merkle;
 mod ignored_input;

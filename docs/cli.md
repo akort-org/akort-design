@@ -62,7 +62,7 @@ akort-design check card.akd
 
 - After the totals, `check` lists validation warnings and the findings about correctness, then counts the [style hints](#lint) per rule with a few examples. Three or more overlapping pairs under one parent take one line. `lint --all` lists everything.
 - Warnings alone exit with 0. Errors, including lint errors such as `wcag-contrast`, exit with 1 or 3.
-- `wcag-contrast` also judges every other mode, one collection at a time with the rest at their defaults, and ends such a finding with `[mode Theme=dark]`. A mode that you select with `--mode` in `lint`, or that a node pins, stays as it is.
+- `wcag-contrast` also judges every other mode, one collection at a time with the rest at their defaults, and ends such a finding with `[mode Theme=dark]`. A token without a value for that mode gives a warning, because the default value is judged instead. A mode that you select with `--mode` in `lint`, or that a node pins, stays as it is.
 - Unknown icon names and malformed path data are errors. With `--lossless`, they are only warnings on nodes with a `.fig` id such as `1:2`.
 - Overrides, `bind` fields, and tokens that have no effect are also errors. In content imported from a `.fig`, you get one warning per kind instead.
 - Glass on `text`, `text-path`, `icon`, or `line` is kept but not drawn, and gives the warning `glass-not-drawn`. `glass-not-checked` means that a layer could not be expanded to look for it.

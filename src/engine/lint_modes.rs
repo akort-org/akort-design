@@ -5,12 +5,13 @@ use std::collections::BTreeSet;
 use crate::error::{DesignError, DesignResult};
 use crate::ir::binding::{BindingField, BindingKeyTarget, binding_key};
 use crate::ir::{
-    AkDesignDocument, LintIssue, LintSeverity, OccurrenceId, ResolvedBindings, ResolvedTokens,
-    ResolvedView, ThemeOverlay, VariableCollection, VariableValue, ViewportSpec,
+    AkDesignDocument, CapabilityDiagnostic, IgnoredKind, LintIssue, LintSeverity, OccurrenceId,
+    ResolvedBindings, ResolvedTokens, ResolvedView, ThemeOverlay, VariableCollection,
+    VariableValue, ViewportSpec,
 };
 use crate::limits::DesignLimits;
 use crate::linker::LinkedProject;
-use crate::lint::contrast::contrast_issues;
+use crate::lint::contrast::{ContrastByOccurrence, contrast_issues};
 use crate::lint::rules::make_issue;
 use crate::lint::{LintConfig, LintReport, LintScope, RULE_WCAG_CONTRAST, collect_findings};
 use crate::variables::resolve::{
@@ -33,6 +34,12 @@ pub(super) struct LintRequest<'a> {
     pub(super) config: &'a LintConfig,
     pub(super) scope: Option<&'a LintScope>,
     pub(super) limits: &'a DesignLimits,
+}
+
+/// What another mode shows.
+struct Judged {
+    contrast: ContrastByOccurrence,
+    diagnostics: Vec<CapabilityDiagnostic>,
 }
 
 /// How far a switched mode reaches into the view.
@@ -104,13 +111,7 @@ impl DesignEngine {
         let (doc, index) = (&linked.document, Some(&linked.source_index));
         let mut found = collect_findings(doc, view, index, config, scope);
         if config.is_rule_enabled(RULE_WCAG_CONTRAST) {
-            let base: Vec<LintIssue> = found
-                .issues
-                .iter()
-                .filter(|issue| issue.rule == RULE_WCAG_CONTRAST)
-                .cloned()
-                .collect();
-            let other = self.contrast_in_other_modes(request, view, &base)?;
+            let other = self.contrast_in_other_modes(request, view, &found.contrast)?;
             found.issues.extend(other);
         }
         Ok(found.into_report(doc, view, index))
@@ -120,7 +121,7 @@ impl DesignEngine {
         &self,
         request: &LintRequest<'_>,
         view: &mut ResolvedView,
-        base: &[LintIssue],
+        base: &ContrastByOccurrence,
     ) -> DesignResult<Vec<LintIssue>> {
         let doc = &request.linked.document;
         let pinned = request.overlay.map(|overlay| &overlay.active_modes);
@@ -132,6 +133,7 @@ impl DesignEngine {
         if !doc.collections.iter().any(|own| has_choice(&own)) {
             return Ok(found);
         }
+        let known: BTreeSet<(String, String)> = view.diagnostics.iter().map(what_it_says).collect();
         let reachable = reachable_collections(doc, request.overlay)?;
         // One collection moves at a time, so k collections of m modes cost k*(m-1) passes, not the m^k of a matrix.
         for (key, col) in doc.collections.iter().filter(has_choice) {
@@ -146,11 +148,22 @@ impl DesignEngine {
                 let mut overlay = request.overlay.cloned().unwrap_or_default();
                 overlay.active_modes.insert(key.clone(), mode);
                 match self.contrast_in_mode(request, view, &overlay) {
-                    Ok(issues) => {
-                        let is_new = |issue: &LintIssue| !base.contains(issue);
-                        found.extend(issues.into_iter().filter(is_new).map(|mut issue| {
-                            issue.message.push_str(&label);
-                            issue
+                    Ok(judged) => {
+                        for (occ, issues) in judged.contrast {
+                            // Copies of a text have equal issues, so only the same copy can repeat one.
+                            let before = base.get(&occ).map_or(&[][..], Vec::as_slice);
+                            let new = issues.into_iter().filter(|own| !before.contains(own));
+                            found.extend(new.map(|mut issue| {
+                                issue.message.push_str(&label);
+                                issue
+                            }));
+                        }
+                        let new = new_diagnostics(&judged.diagnostics, &known, request.scope);
+                        found.extend(new.into_iter().map(|(code, why)| {
+                            let message =
+                                format!("contrast judged with a fallback: {code}: {why}{label}");
+                            let severity = LintSeverity::Warning;
+                            make_issue(RULE_WCAG_CONTRAST, severity, None, doc, None, message, None)
                         }));
                     }
                     // The design is wrong in this mode only, which must not hide what the others show.
@@ -172,40 +185,88 @@ impl DesignEngine {
         Ok(found)
     }
 
-    /// The contrast issues of `view` under `overlay`.
+    /// What `view` shows under `overlay`.
     fn contrast_in_mode(
         &self,
         request: &LintRequest<'_>,
         view: &mut ResolvedView,
         overlay: &ThemeOverlay,
-    ) -> DesignResult<Vec<LintIssue>> {
+    ) -> DesignResult<Judged> {
         let doc = &request.linked.document;
         let judge = |view: &ResolvedView| {
             contrast_issues(doc, view, Some(&request.linked.source_index), request.scope)
         };
         #[cfg(test)]
         note_work(0);
-        let (tokens, bindings, _) =
+        let (tokens, bindings, diagnostics) =
             resolve_view_bindings_with_diagnostics(doc, &view.instances, Some(overlay))?;
         match reach(doc, view, &tokens, &bindings)? {
-            Reach::Nothing => Ok(Vec::new()),
-            Reach::Paint => {
-                let base_tokens = std::mem::replace(&mut view.tokens, tokens);
-                let base_bindings = std::mem::replace(&mut view.bindings, bindings);
-                let issues = judge(view);
-                view.tokens = base_tokens;
-                view.bindings = base_bindings;
-                Ok(issues)
-            }
+            Reach::Nothing => Ok(Judged {
+                contrast: ContrastByOccurrence::new(),
+                diagnostics,
+            }),
+            Reach::Paint => Ok(Judged {
+                contrast: with_mode_values(view, tokens, bindings, judge),
+                diagnostics,
+            }),
             Reach::Layout => {
                 #[cfg(test)]
                 note_work(1);
                 let (viewport, limits) = (request.viewport, request.limits);
-                self.resolve_linked_view_with_limits(doc, Some(overlay), viewport, limits)
-                    .map(|own| judge(&own))
+                let own =
+                    self.resolve_linked_view_with_limits(doc, Some(overlay), viewport, limits)?;
+                Ok(Judged {
+                    contrast: judge(&own),
+                    diagnostics: own.diagnostics,
+                })
             }
         }
     }
+}
+
+/// Runs `judge` while `view` holds the values of another mode, then puts its own back.
+fn with_mode_values<T>(
+    view: &mut ResolvedView,
+    mut tokens: ResolvedTokens,
+    mut bindings: ResolvedBindings,
+    judge: impl FnOnce(&ResolvedView) -> T,
+) -> T {
+    let mut modes = tokens.active_modes.clone();
+    let mut swap = |view: &mut ResolvedView| {
+        std::mem::swap(&mut view.active_modes, &mut modes);
+        std::mem::swap(&mut view.tokens, &mut tokens);
+        std::mem::swap(&mut view.bindings, &mut bindings);
+    };
+    swap(view);
+    let judged = judge(view);
+    swap(view);
+    judged
+}
+
+/// Code and message, which stay the same wherever a diagnostic repeats.
+fn what_it_says(diagnostic: &CapabilityDiagnostic) -> (String, String) {
+    (diagnostic.code.clone(), diagnostic.message.clone())
+}
+
+/// What `diagnostics` say about `scope` that the base view does not, once each.
+///
+/// Ignored input is left out, because it has lint rules of its own.
+fn new_diagnostics(
+    diagnostics: &[CapabilityDiagnostic],
+    known: &BTreeSet<(String, String)>,
+    scope: Option<&LintScope>,
+) -> BTreeSet<(String, String)> {
+    let is_covered = |own: &&CapabilityDiagnostic| {
+        scope.is_none_or(|scope| {
+            let node = own.node_id.as_deref();
+            node.is_some_and(|id| scope.covers(&OccurrenceId::new(id), id))
+        })
+    };
+    let own = diagnostics.iter().filter(is_covered);
+    own.filter(|own| IgnoredKind::from_code(&own.code).is_none())
+        .map(what_it_says)
+        .filter(|own| !known.contains(own))
+        .collect()
 }
 
 /// ` [mode Theme=dark]`, with names that `--mode` takes.

@@ -1,20 +1,23 @@
 //! Finds booleans whose shapes keep their size while the layer around them is resized.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::rc::Rc;
 
 use crate::ir::{
     AkDesignDocument, ConstraintAxis, Constraints, IgnoredInput, IgnoredKind, LayoutBox, NodeId,
     NodeKind, NodeRecord, OccurrenceId, ResolvedView,
 };
-use crate::layout::{ResolvedOccurrence, is_resized, resolve_occurrence, unresized_size};
+use crate::layout::{
+    ResolvedOccurrence, is_resized, operands_scale, resolve_occurrence, resolve_occurrence_node,
+    scale_operand, unresized_size,
+};
 
 use super::cache::is_auto_layout;
-use super::undrawn_glass::is_shown;
 
 /// How far the edges of a boolean may lie from those of its frame when it fills the frame.
 const FILL_TOLERANCE: f32 = 0.5;
 
-/// What is wrong with one boolean, over all the instances that show it.
+/// What is wrong with one boolean or operand, over all the instances that show it.
 #[derive(Default)]
 struct Finding {
     /// Horizontal and vertical.
@@ -25,6 +28,8 @@ struct Finding {
     stating: Option<String>,
     /// A text inside that keeps its font size in a resized boolean.
     text: Option<String>,
+    /// The resized boolean around this turned layer, which would have to skew it.
+    skewed_in: Option<String>,
 }
 
 /// Reports authored booleans in `view`, whose layout has to be computed already; imported ones stay quiet.
@@ -33,33 +38,19 @@ pub(super) fn report_unscaled_booleans<'a>(
     view: &ResolvedView,
     out: &mut IgnoredInput<'a>,
 ) {
-    let mut findings: BTreeMap<&NodeId, Finding> = BTreeMap::new();
+    let mut reporter = Reporter {
+        doc,
+        view,
+        parents: HashMap::new(),
+        findings: BTreeMap::new(),
+    };
     for (occ_id, layer) in &view.instances {
-        if layer.effective_node.kind != NodeKind::BooleanOperation {
-            continue;
-        }
-        let Some(source) = doc.nodes.get(&layer.source_node_id) else {
-            continue;
-        };
-        if out.is_imported(source) || !is_shown(doc, view, occ_id) {
-            continue;
-        }
-        let Some(boolean) = resolve_occurrence(doc, view, occ_id, &layer.source_node_id) else {
-            continue;
-        };
-        if let Some(found) = judge(doc, view, &boolean) {
-            let known = findings.entry(&source.id).or_default();
-            known.axes = [0, 1].map(|axis| known.axes[axis] || found.axes[axis]);
-            if known.resized.is_empty() {
-                known.resized = found.resized;
-            }
-            known.is_grouped |= found.is_grouped;
-            known.stating = known.stating.take().or(found.stating);
-            known.text = known.text.take().or(found.text);
+        if layer.effective_node.kind == NodeKind::BooleanOperation {
+            reporter.judge(occ_id, &layer.source_node_id);
         }
     }
-    for (id, finding) in findings {
-        if let Some(source) = doc.nodes.get(id) {
+    for (id, finding) in reporter.findings {
+        if let Some(source) = doc.nodes.get(&id).filter(|node| !out.is_imported(node)) {
             out.on_node(IgnoredKind::BooleanNotScaled, source, || {
                 finding.message(source)
             });
@@ -96,108 +87,223 @@ impl Finding {
                 "boolean `{name}` is resized, but its text `{text}` keeps its font size; use a vector instead to scale it"
             ));
         }
+        if let Some(boolean) = &self.skewed_in {
+            parts.push(format!(
+                "`{name}` is turned in boolean `{boolean}`, which is resized unevenly; that would skew it, so its shape is only approximated; resize the boolean by one factor, or draw the shape as a vector without a rotation"
+            ));
+        }
         parts.join("; ")
     }
 }
 
-fn judge(
-    doc: &AkDesignDocument,
-    view: &ResolvedView,
-    boolean: &ResolvedOccurrence<'_>,
-) -> Option<Finding> {
-    let node = boolean.node.as_ref();
-    let laid_out = view.layout.get(&boolean.occ_id)?;
-    let own = (laid_out.width, laid_out.height);
-    let size: [f32; 2] = unresized_size(doc, view, &boolean.occ_id, node, own).into();
-    let scaled = resized_axes(size, laid_out);
-    let mut finding = Finding::default();
-    if scaled != [false; 2] {
-        finding.text = find_operand(doc, view, boolean, &|operand| {
-            matches!(operand.kind, NodeKind::Text | NodeKind::TextPath)
-                && operand
-                    .text
-                    .as_ref()
-                    .is_some_and(|text| !text.content.trim().is_empty())
-        });
-    }
-    if let Some(frame) = Frame::around(doc, view, boolean) {
-        let constraints = axes_of(node.constraints);
-        for axis in [0, 1] {
-            if !frame.resized[axis] || scaled[axis] {
-                continue;
-            }
-            let stating = find_operand(doc, view, boolean, &|operand| {
-                let stated = axes_of(operand.constraints)[axis];
-                matches!(stated, ConstraintAxis::Scale | ConstraintAxis::Stretch)
-            });
-            let fills = constraints[axis] == ConstraintAxis::Min
-                && frame.offset[axis].abs() <= FILL_TOLERANCE
-                && (size[axis] - frame.size[axis]).abs() <= FILL_TOLERANCE;
-            if fills || stating.is_some() {
-                finding.axes[axis] = true;
-                finding.stating = finding.stating.take().or(stating);
-            }
-        }
-        if finding.axes != [false; 2] {
-            finding.resized = frame.name;
-            finding.is_grouped = frame.is_grouped;
-        }
-    }
-    (finding.axes != [false; 2] || finding.text.is_some()).then_some(finding)
-}
-
-/// The layer whose size the constraints of a boolean refer to.
-struct Frame {
+/// What a boolean has to know about a layer above it, resolved once for all its children.
+struct Parent<'v> {
+    is_shown: bool,
+    kind: NodeKind,
+    is_auto_layout: bool,
+    is_absolute: bool,
+    offset: [f32; 2],
     name: String,
     size: [f32; 2],
     resized: [bool; 2],
+    above: Option<&'v OccurrenceId>,
+}
+
+/// The layer whose size the constraints of a boolean refer to.
+struct Frame<'v> {
+    layer: Rc<Parent<'v>>,
     /// Where the boolean lies in it.
     offset: [f32; 2],
     is_grouped: bool,
 }
 
-impl Frame {
-    /// `None` inside another boolean, which scales its parts itself, and in the flow of an auto layout.
-    fn around(
-        doc: &AkDesignDocument,
-        view: &ResolvedView,
-        boolean: &ResolvedOccurrence<'_>,
-    ) -> Option<Self> {
-        let mut offset = [boolean.node.transform.m02, boolean.node.transform.m12];
-        let mut is_absolute = boolean.node.layout_positioning_absolute;
-        let mut is_grouped = false;
-        let mut below = &boolean.occ_id;
-        // The scene is a finite tree; the bound only guards against a malformed view.
-        for _ in 0..view.instances.len() {
-            let parent_id = view.instances.get(below)?.parent.as_ref()?;
-            let layer = view.instances.get(parent_id)?;
-            let parent = resolve_occurrence(doc, view, parent_id, &layer.source_node_id)?.node;
-            match parent.kind {
-                NodeKind::BooleanOperation => return None,
-                NodeKind::Group => {
-                    offset[0] += parent.transform.m02;
-                    offset[1] += parent.transform.m12;
-                    is_absolute = parent.layout_positioning_absolute;
-                    is_grouped = true;
-                    below = parent_id;
-                }
-                _ if is_auto_layout(&parent) && !is_absolute => return None,
-                _ => {
-                    let laid_out = view.layout.get(parent_id)?;
-                    let own = (laid_out.width, laid_out.height);
-                    let size: [f32; 2] = unresized_size(doc, view, parent_id, &parent, own).into();
-                    return Some(Self {
-                        name: name_of(parent_id, &parent),
-                        size,
-                        resized: resized_axes(size, laid_out),
-                        offset,
-                        is_grouped,
-                    });
-                }
+struct Reporter<'v> {
+    doc: &'v AkDesignDocument,
+    view: &'v ResolvedView,
+    parents: HashMap<&'v OccurrenceId, Option<Rc<Parent<'v>>>>,
+    findings: BTreeMap<NodeId, Finding>,
+}
+
+/// What the shapes inside a boolean say, by axis.
+#[derive(Default)]
+struct Operands {
+    stating: [Option<String>; 2],
+}
+
+impl<'v> Reporter<'v> {
+    fn judge(&mut self, occ_id: &'v OccurrenceId, source_id: &NodeId) {
+        let (doc, view) = (self.doc, self.view);
+        let above = view
+            .instances
+            .get(occ_id)
+            .and_then(|own| own.parent.as_ref());
+        let is_shown = above.is_none_or(|id| self.parent(id).is_none_or(|own| own.is_shown));
+        if !is_shown || self.is_in_boolean(above) {
+            return;
+        }
+        let Some(boolean) = resolve_occurrence(doc, view, occ_id, source_id) else {
+            return;
+        };
+        let node = boolean.node.as_ref();
+        let Some(laid_out) = view.layout.get(occ_id).filter(|_| is_visible(node)) else {
+            return;
+        };
+        let laid_out = [laid_out.width, laid_out.height];
+        let scale = operands_scale(doc, view, occ_id, node, laid_out, None);
+        let operands = self.walk(&boolean, scale);
+        let Some(frame) = self.frame_around(above, node) else {
+            return;
+        };
+        let constraints = axes_of(node.constraints);
+        let size = [node.width, node.height];
+        let mut found = Finding::default();
+        for (axis, stating) in operands.stating.into_iter().enumerate() {
+            if !frame.layer.resized[axis] || scale[axis] != 1.0 {
+                continue;
+            }
+            let fills = constraints[axis] == ConstraintAxis::Min
+                && frame.offset[axis].abs() <= FILL_TOLERANCE
+                && (size[axis] - frame.layer.size[axis]).abs() <= FILL_TOLERANCE;
+            if fills || stating.is_some() {
+                found.axes[axis] = true;
+                found.stating = found.stating.take().or(stating);
             }
         }
-        None
+        if found.axes == [false; 2] {
+            return;
+        }
+        let known = self.findings.entry(boolean.source_id).or_default();
+        known.axes = [0, 1].map(|axis| known.axes[axis] || found.axes[axis]);
+        if known.resized.is_empty() {
+            known.resized.clone_from(&frame.layer.name);
+        }
+        known.is_grouped |= frame.is_grouped;
+        known.stating = known.stating.take().or(found.stating);
     }
+
+    /// Visits every shape inside the outermost `boolean` once and notes the ones that cannot scale with it.
+    fn walk(&mut self, boolean: &ResolvedOccurrence<'_>, scale: [f32; 2]) -> Operands {
+        let (doc, view) = (self.doc, self.view);
+        let mut found = Operands::default();
+        let owner = (boolean.source_id.clone(), boolean.node.name.clone());
+        let mut stack = vec![(boolean.children.clone(), scale, Rc::new(owner))];
+        while let Some((children, scale, owner)) = stack.pop() {
+            for (occ_id, source_id) in children {
+                let Some(operand) = resolve_occurrence(doc, view, &occ_id, &source_id) else {
+                    continue;
+                };
+                let node = operand.node.as_ref();
+                if !is_visible(node) {
+                    continue;
+                }
+                for (stating, axis) in found.stating.iter_mut().zip(axes_of(node.constraints)) {
+                    if stating.is_none()
+                        && matches!(axis, ConstraintAxis::Scale | ConstraintAxis::Stretch)
+                    {
+                        *stating = Some(source_id.as_str().to_owned());
+                    }
+                }
+                let own = scale_operand(node, scale);
+                if matches!(node.kind, NodeKind::Text | NodeKind::TextPath) {
+                    let text = node.text.as_ref();
+                    let is_blank = text.is_none_or(|text| text.content.trim().is_empty());
+                    if scale != [1.0; 2] && !is_blank {
+                        let known = self.findings.entry(owner.0.clone()).or_default();
+                        known
+                            .text
+                            .get_or_insert_with(|| source_id.as_str().to_owned());
+                    }
+                    continue;
+                }
+                if own.is_skewed {
+                    let known = self.findings.entry(source_id.clone()).or_default();
+                    known.skewed_in.get_or_insert_with(|| owner.1.clone());
+                }
+                let owner = match node.kind {
+                    NodeKind::BooleanOperation => Rc::new((source_id.clone(), node.name.clone())),
+                    NodeKind::Group => Rc::clone(&owner),
+                    _ => continue,
+                };
+                let Some(laid_out) = view.layout.get(&occ_id) else {
+                    continue;
+                };
+                let laid_out = [laid_out.width, laid_out.height];
+                let inner = operands_scale(doc, view, &occ_id, node, laid_out, Some(own.scale));
+                stack.push((operand.children, inner, owner));
+            }
+        }
+        found
+    }
+
+    fn parent(&mut self, occ_id: &'v OccurrenceId) -> Option<Rc<Parent<'v>>> {
+        if let Some(known) = self.parents.get(occ_id) {
+            return known.clone();
+        }
+        // Also ends the walk in a malformed view that loops.
+        self.parents.insert(occ_id, None);
+        let (doc, view) = (self.doc, self.view);
+        let layer = view.instances.get(occ_id)?;
+        let node = resolve_occurrence_node(doc, view, occ_id, &layer.source_node_id)?;
+        let above = layer.parent.as_ref();
+        let is_above_shown = above.is_none_or(|id| self.parent(id).is_none_or(|own| own.is_shown));
+        let size: [f32; 2] = unresized_size(doc, view, occ_id, &node).into();
+        let laid_out = view.layout.get(occ_id);
+        let parent = Rc::new(Parent {
+            is_shown: is_above_shown && is_visible(&node),
+            kind: node.kind,
+            is_auto_layout: is_auto_layout(&node),
+            is_absolute: node.layout_positioning_absolute,
+            offset: [node.transform.m02, node.transform.m12],
+            name: name_of(occ_id, &node),
+            size,
+            resized: laid_out.map_or([false; 2], |laid_out| resized_axes(size, laid_out)),
+            above,
+        });
+        self.parents.insert(occ_id, Some(Rc::clone(&parent)));
+        Some(parent)
+    }
+
+    /// Whether the layer `above`, or one around the groups that start there, is a boolean.
+    fn is_in_boolean(&mut self, mut above: Option<&'v OccurrenceId>) -> bool {
+        while let Some(parent) = above.and_then(|id| self.parent(id)) {
+            match parent.kind {
+                NodeKind::BooleanOperation => return true,
+                NodeKind::Group => above = parent.above,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// `None` in the flow of an auto layout, where constraints do not count.
+    fn frame_around(
+        &mut self,
+        mut above: Option<&'v OccurrenceId>,
+        boolean: &NodeRecord,
+    ) -> Option<Frame<'v>> {
+        let mut offset = [boolean.transform.m02, boolean.transform.m12];
+        let mut is_absolute = boolean.layout_positioning_absolute;
+        let mut is_grouped = false;
+        loop {
+            let layer = self.parent(above?)?;
+            if layer.kind != NodeKind::Group {
+                let is_flow = layer.is_auto_layout && !is_absolute;
+                return (!is_flow).then_some(Frame {
+                    layer,
+                    offset,
+                    is_grouped,
+                });
+            }
+            offset = [0, 1].map(|axis| offset[axis] + layer.offset[axis]);
+            is_absolute = layer.is_absolute;
+            is_grouped = true;
+            above = layer.above;
+        }
+    }
+}
+
+fn is_visible(node: &NodeRecord) -> bool {
+    node.visible && node.opacity > 0.0
 }
 
 fn name_of(occ_id: &OccurrenceId, node: &NodeRecord) -> String {
@@ -217,34 +323,6 @@ fn resized_axes([w, h]: [f32; 2], laid_out: &LayoutBox) -> [bool; 2] {
         is_resized(w, laid_out.width),
         is_resized(h, laid_out.height),
     ]
-}
-
-/// The first visible shape inside `boolean`, at any depth, for which `matches` holds.
-fn find_operand(
-    doc: &AkDesignDocument,
-    view: &ResolvedView,
-    boolean: &ResolvedOccurrence<'_>,
-    matches: &dyn Fn(&NodeRecord) -> bool,
-) -> Option<String> {
-    let mut stack: Vec<_> = boolean.children.iter().rev().cloned().collect();
-    while let Some((occ_id, source_id)) = stack.pop() {
-        let Some(operand) = resolve_occurrence(doc, view, &occ_id, &source_id) else {
-            continue;
-        };
-        if !operand.node.visible {
-            continue;
-        }
-        if matches(&operand.node) {
-            return Some(source_id.as_str().to_owned());
-        }
-        if matches!(
-            operand.node.kind,
-            NodeKind::BooleanOperation | NodeKind::Group
-        ) {
-            stack.extend(operand.children.into_iter().rev());
-        }
-    }
-    None
 }
 
 #[cfg(test)]

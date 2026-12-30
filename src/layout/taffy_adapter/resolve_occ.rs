@@ -6,7 +6,6 @@ use crate::ir::{
     MAX_BLUR_RADIUS, NodeId, NodeKind, NodeRecord, OccurrenceId, OverrideValue, Paint, PaintKind,
     ResolvedStyleSnapshot, ResolvedView, SizingMode, Stroke, TextAutoResize, TextData, TextStyle,
 };
-use crate::layout::bounds::{build_local_transform2d, transformed_rect_aabb};
 use crate::scene::tree::is_stroke_style_key;
 
 use super::apply_bindings::{self, PaintAlphaMode, StyleAuthority};
@@ -642,6 +641,25 @@ fn materialize_with_alpha<'a>(
     apply_effective_auto_resize(out)
 }
 
+/// The node of [`resolve_occurrence`] without the list of its children, whose cost grows with their number.
+pub(crate) fn resolve_occurrence_node<'a>(
+    doc: &'a AkDesignDocument,
+    resolved: &'a ResolvedView,
+    occ_id: &OccurrenceId,
+    source_id: &NodeId,
+) -> Option<Cow<'a, NodeRecord>> {
+    let (stated, source_id) = match resolved.instances.get(occ_id) {
+        Some(inst) => (&inst.effective_node, &inst.source_node_id),
+        None => {
+            let raw_node = lookup_raw_node(doc, occ_id, source_id)?;
+            (raw_node, &raw_node.id)
+        }
+    };
+    let mode = PaintAlphaMode::VariableAlphaWins;
+    let node = materialize_with_alpha(stated, occ_id, Some(source_id), resolved, mode);
+    Some(limited(node).0)
+}
+
 pub fn resolve_occurrence<'a>(
     doc: &'a AkDesignDocument,
     resolved: &'a ResolvedView,
@@ -700,27 +718,14 @@ pub fn resolve_occurrence<'a>(
 
 /// The size at which the children of `node` were placed: that of the component for an instance, else its own.
 ///
-/// A boolean that states no size but is `laid_out` at one, as with `w=fill`, starts from the extent of its shapes.
+/// The operands of a boolean have rules of their own, in `boolean_scale`.
 pub(crate) fn unresized_size(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
     occ_id: &OccurrenceId,
     node: &NodeRecord,
-    laid_out: (f32, f32),
 ) -> (f32, f32) {
     let own = (node.width, node.height);
-    if node.kind == NodeKind::BooleanOperation {
-        let lacks_w = own.0 <= 0.0 && laid_out.0 > 0.0;
-        let lacks_h = own.1 <= 0.0 && laid_out.1 > 0.0;
-        if !(lacks_w || lacks_h) {
-            return own;
-        }
-        let extent = extent_of_children(doc, resolved, occ_id, node);
-        return (
-            if lacks_w { extent.0 } else { own.0 },
-            if lacks_h { extent.1 } else { own.1 },
-        );
-    }
     if node.kind != NodeKind::Instance {
         return own;
     }
@@ -744,32 +749,6 @@ pub(crate) fn unresized_size(
         stated(component.width, own.0),
         stated(component.height, own.1),
     )
-}
-
-/// How far the visible children of `node` reach to the right and down from its origin, as they are stated.
-fn extent_of_children(
-    doc: &AkDesignDocument,
-    resolved: &ResolvedView,
-    occ_id: &OccurrenceId,
-    node: &NodeRecord,
-) -> (f32, f32) {
-    let children = resolve_occurrence(doc, resolved, occ_id, &node.id)
-        .map_or_else(Vec::new, |own| own.children);
-    let mut extent = (0.0_f32, 0.0_f32);
-    for (child_occ, child_src) in &children {
-        let Some(child) = resolve_occurrence(doc, resolved, child_occ, child_src) else {
-            continue;
-        };
-        let child = child.node;
-        if !child.visible {
-            continue;
-        }
-        let (w, h) = (child.width, child.height);
-        let at = build_local_transform2d(child.transform.m02, child.transform.m12, w, h, &child);
-        let (_, _, right, bottom) = transformed_rect_aabb(at, 0.0, 0.0, w, h);
-        extent = (extent.0.max(right), extent.1.max(bottom));
-    }
-    extent
 }
 
 #[cfg(test)]

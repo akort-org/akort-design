@@ -1,15 +1,18 @@
 mod apply_bindings;
+mod boolean_scale;
 mod figma_flex;
 mod ratio;
 mod resolve_occ;
 mod style_map;
 mod transforms;
 
+pub(crate) use boolean_scale::{layout_may_resize, operands_scale, scale_operand};
 pub use resolve_occ::{
     ResolvedOccurrence, materialize_node_bindings, resolve_occurrence, resolve_root_occurrence,
 };
 pub(crate) use resolve_occ::{
-    allow_style_slot, binding_fallback_keys, matching_overrides, unresized_size,
+    allow_style_slot, binding_fallback_keys, matching_overrides, resolve_occurrence_node,
+    unresized_size,
 };
 pub use transforms::{compute_world_transforms, compute_world_transforms_with_limits};
 pub(crate) use transforms::{compute_world_transforms_of_roots, is_resized};
@@ -145,7 +148,7 @@ pub(crate) fn compute_layout_of_roots(
             forced_w: viewport_override.map(|(w, _)| w),
             forced_h: viewport_override.map(|(_, h)| h),
             ignore_min_max: viewport_override.is_some(),
-            in_boolean: false,
+            operand_scale: None,
             depth: 0,
         };
         let _ = ctx.layout_standalone_node(&root_occ.occ_id, &root_occ.source_id, placement)?;
@@ -164,8 +167,8 @@ struct NodePlacement {
     forced_w: Option<f32>,
     forced_h: Option<f32>,
     ignore_min_max: bool,
-    /// Whether a boolean combines this node, directly or through groups.
-    in_boolean: bool,
+    /// For an operand of a boolean, direct or in groups: the factors along its own axes.
+    operand_scale: Option<[f32; 2]>,
     depth: usize,
 }
 
@@ -176,8 +179,8 @@ struct ParentFrame {
     orig_h: f32,
     new_w: f32,
     new_h: f32,
-    /// Whether children scale with the frame whatever they state, as the parts of a boolean do.
-    scales_children: bool,
+    /// In a boolean, the factors by which children scale, whatever they state.
+    operand_scale: Option<[f32; 2]>,
     depth: usize,
 }
 
@@ -722,15 +725,14 @@ impl<'a> LayoutContext<'a> {
                 let bounds = self.extract_taffy_node(taffy, child_meta, world_ts, position)?;
                 child_render_bounds.push(bounds);
             }
-            let (orig_w, orig_h) =
-                unresized_size(self.doc, self.resolved, &meta.occ_id, node, (width, height));
+            let (orig_w, orig_h) = unresized_size(self.doc, self.resolved, &meta.occ_id, node);
             let parent_frame = ParentFrame {
                 world_ts,
                 orig_w,
                 orig_h,
                 new_w: width,
                 new_h: height,
-                scales_children: node.kind == NodeKind::BooleanOperation,
+                operand_scale: self.operands_scale(&meta.occ_id, node, [width, height], None),
                 depth: meta.depth + 1,
             };
             if !meta.manual_children.is_empty() {

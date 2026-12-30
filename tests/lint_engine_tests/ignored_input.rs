@@ -679,3 +679,22 @@ fn a_text_that_cannot_scale_in_a_resized_boolean_is_reported() {
         "{found}"
     );
 }
+
+#[test]
+fn a_turned_shape_that_would_be_skewed_in_a_boolean_is_reported() {
+    let source = |turn: &str, size: &str| {
+        let content = format!(
+            "boolean \"Cut\" id=\"cut\" op=subtract w=40 h=40 fill=#000000 constraints=[scale, scale] {{ rect \"r\" id=\"r\" w=40 h=40\n rect \"t\" id=\"t\" x=10 y=15 w=20 h=10 rotation={turn} }}"
+        );
+        resized(&content, size)
+    };
+    let found = only(&source("30", "w=80 h=40"), BOOLEAN, "t");
+    assert!(found.contains("`t` is turned in boolean `Cut`"), "{found}");
+    for (turn, size) in [
+        ("30", "w=80 h=80"),
+        ("90", "w=80 h=40"),
+        ("180", "w=80 h=40"),
+    ] {
+        assert_eq!(reported(&source(turn, size)), [], "{turn} {size}");
+    }
+}

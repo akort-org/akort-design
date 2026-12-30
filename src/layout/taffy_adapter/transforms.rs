@@ -4,6 +4,7 @@ use taffy::geometry::Size;
 use taffy::style::{AvailableSpace, Style};
 use taffy::{Baselines, LayoutInput, LayoutOutput, compute_leaf_layout};
 
+use super::boolean_scale::{operands_scale, scale_operand};
 use super::resolve_occ::{
     ResolvedOccurrence, resolve_occurrence, resolve_root_occurrence, unresized_size,
 };
@@ -202,16 +203,19 @@ impl<'a> LayoutContext<'a> {
             build_local_transform2d(placement.local_x, placement.local_y, width, height, node);
         let world_ts = compose_transform2d(placement.parent_world_ts, local_ts);
 
-        let (orig_w, orig_h) =
-            unresized_size(self.doc, self.resolved, occ_id, node, (width, height));
+        let (orig_w, orig_h) = unresized_size(self.doc, self.resolved, occ_id, node);
         let parent_frame = ParentFrame {
             world_ts,
             orig_w,
             orig_h,
             new_w: width,
             new_h: height,
-            scales_children: node.kind == NodeKind::BooleanOperation
-                || (placement.in_boolean && node.kind == NodeKind::Group),
+            operand_scale: self.operands_scale(
+                occ_id,
+                node,
+                [width, height],
+                placement.operand_scale,
+            ),
             depth: placement.depth + 1,
         };
         let child_render_bounds = self.layout_constrained_children(children, parent_frame)?;
@@ -231,6 +235,19 @@ impl<'a> LayoutContext<'a> {
         bx.normalize();
         self.layouts.insert(occ_id.clone(), bx);
         Ok((bx.render_x, bx.render_y, bx.render_width, bx.render_height))
+    }
+
+    /// The factors for the children of a boolean or of a group inside one; `None` for any other node.
+    pub(super) fn operands_scale(
+        &self,
+        occ_id: &OccurrenceId,
+        node: &NodeRecord,
+        laid_out: [f32; 2],
+        inherited: Option<[f32; 2]>,
+    ) -> Option<[f32; 2]> {
+        let is_boolean = node.kind == NodeKind::BooleanOperation;
+        (is_boolean || (inherited.is_some() && node.kind == NodeKind::Group))
+            .then(|| operands_scale(self.doc, self.resolved, occ_id, node, laid_out, inherited))
     }
 
     /// Figma stores a group as `MIN`; on an axis where all its visible children scale, the group scales too.
@@ -297,35 +314,33 @@ impl<'a> LayoutContext<'a> {
             if !child_node.visible {
                 continue;
             }
-            let mut eff_constraints = self.effective_constraints(&child_resolved, parent.depth)?;
-            if parent.scales_children && resized_h {
-                eff_constraints.horizontal = ConstraintAxis::Scale;
-            }
-            if parent.scales_children && resized_v {
-                eff_constraints.vertical = ConstraintAxis::Scale;
-            }
-            let (mut cx, mut cy, cw, ch) = apply_constraints(
-                sanitize_coord(child_node.transform.m02),
-                sanitize_coord(child_node.transform.m12),
-                sanitize_non_neg(child_node.width),
-                sanitize_non_neg(child_node.height),
-                parent.orig_w,
-                parent.orig_h,
-                parent.new_w,
-                parent.new_h,
-                eff_constraints,
-            );
-
-            let stretch_h = resized_h
-                && matches!(
-                    eff_constraints.horizontal,
-                    ConstraintAxis::Stretch | ConstraintAxis::Scale
-                );
-            let stretch_v = resized_v
-                && matches!(
-                    eff_constraints.vertical,
-                    ConstraintAxis::Stretch | ConstraintAxis::Scale
-                );
+            let ((mut cx, mut cy, cw, ch), [stretch_h, stretch_v], child_scale) =
+                if let Some(scale) = parent.operand_scale {
+                    let own = scale_operand(child_node, scale);
+                    let place = (own.x, own.y, own.width, own.height);
+                    (place, own.scale.map(|s| s != 1.0), Some(own.scale))
+                } else {
+                    let eff_constraints =
+                        self.effective_constraints(&child_resolved, parent.depth)?;
+                    let place = apply_constraints(
+                        sanitize_coord(child_node.transform.m02),
+                        sanitize_coord(child_node.transform.m12),
+                        sanitize_non_neg(child_node.width),
+                        sanitize_non_neg(child_node.height),
+                        parent.orig_w,
+                        parent.orig_h,
+                        parent.new_w,
+                        parent.new_h,
+                        eff_constraints,
+                    );
+                    let stretches =
+                        |axis| matches!(axis, ConstraintAxis::Stretch | ConstraintAxis::Scale);
+                    let stretch = [
+                        resized_h && stretches(eff_constraints.horizontal),
+                        resized_v && stretches(eff_constraints.vertical),
+                    ];
+                    (place, stretch, None)
+                };
 
             let (forced_w, forced_h) = if is_auto_layout(child_node) {
                 (
@@ -384,7 +399,7 @@ impl<'a> LayoutContext<'a> {
                     forced_w,
                     forced_h,
                     ignore_min_max: false,
-                    in_boolean: parent.scales_children,
+                    operand_scale: child_scale,
                     depth: parent.depth,
                 },
             )?;

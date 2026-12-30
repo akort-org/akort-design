@@ -110,6 +110,52 @@ fn shown(op: &str, attrs: &str, [sx, sy]: [u32; 2], shapes: &dyn Fn([u32; 2]) ->
     }
 }
 
+/// A quarter-turned rectangle, whose width runs along the height of the boolean, in a mirrored boolean too.
+fn turned([sx, sy]: [u32; 2]) -> String {
+    let [fx, fy] = [sx as i32, sy as i32];
+    let rect = |id: &str, turn: &str, cx: i32, cy: i32| {
+        format!(
+            "rect \"{id}\" id=\"{id}\" x={} y={} w={} h={} {turn}",
+            cx * fx - 10 * fy,
+            cy * fy - 5 * fx,
+            20 * fy,
+            10 * fx
+        )
+    };
+    format!(
+        "{}\nboolean \"In\" id=\"in\" op=union w={} h={} flip-x=true {{\n{}\n}}",
+        rect("o", "rotation=90", 10, 20),
+        40 * fx,
+        40 * fy,
+        rect("q", "rotation=-90", 15, 15)
+    )
+}
+
+fn tilted([sx, sy]: [u32; 2]) -> String {
+    format!(
+        "rect \"o\" id=\"o\" w={} h={}\nrect \"n\" id=\"n\" x={} y={} w={} h={} rotation=30",
+        40 * sx,
+        40 * sy,
+        10 * sx,
+        15 * sy,
+        20 * sx,
+        10 * sy
+    )
+}
+
+/// A nested boolean that states no size.
+fn sizeless([sx, sy]: [u32; 2]) -> String {
+    format!(
+        "rect \"o\" id=\"o\" w={} h={}\nboolean \"In\" id=\"in\" op=union x={} y={} {{\nrect \"p\" id=\"p\" w={} h={}\n}}",
+        40 * sx,
+        40 * sy,
+        10 * sx,
+        10 * sy,
+        20 * sx,
+        20 * sy
+    )
+}
+
 pub fn cases() -> Vec<Case> {
     let scale = "constraints=[scale, scale]";
     let mut cases = vec![
@@ -118,9 +164,26 @@ pub fn cases() -> Vec<Case> {
         shown("subtract", scale, [4, 2], &ring),
         shown("subtract", scale, [3, 4], &nested),
         shown("subtract", scale, [4, 3], &vector),
+        shown("union", scale, [4, 1], &turned),
+        shown("exclude", scale, [2, 3], &turned),
+        shown("subtract", scale, [4, 4], &tilted),
+        shown("subtract", scale, [2, 2], &sizeless),
+        shown("subtract", scale, [4, 3], &sizeless),
     ];
     for op in ["union", "subtract", "intersect", "exclude"] {
         cases.push(shown(op, scale, [4, 3], &apart));
+    }
+    for attrs in ["", "min-w=80 min-h=120"] {
+        let mut case = shown("subtract", attrs, [2, 3], &ring);
+        case.scaled = case.scaled.replace("w=80 h=120\n", "w=40 h=40\n");
+        if attrs.is_empty() {
+            let resized = "w=40 h=40 { override \"ring\" size=[80, 120] }\n";
+            case.scaled = case
+                .scaled
+                .replace("y=10 w=40 h=40\n", &format!("y=10 {resized}"));
+            case.name = "size override".to_owned();
+        }
+        cases.push(case);
     }
     let cell = |inner: String| {
         let row = "frame \"Row\" id=\"row\" w=160 h=40 layout=row";

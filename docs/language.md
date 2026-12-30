@@ -606,7 +606,7 @@ vector "Arrow" id="arrow" w=100 h=40 path="M 0 0 L 50 40 L 100 0" {
 `vertex <n>` counts from 0; `first` and `last` also work. Attributes: `cap` and `join` (same values as in `akort-design docs strokes`), and `radius`, at least 0. The `path` must be in the header. Use one row per vertex.
 
 ### Boolean operations
-`boolean "Ring" id="ring" op=subtract w=40 h=40 fill=#111827 { shapes }`. `op` is `union` (default), `subtract` (the first shape minus the later ones), `intersect`, or `exclude`. The result uses the fill and stroke of the `boolean` itself; those of the shapes inside aren't drawn. When the `boolean` is resized, by its [constraints](#constraints-pinning) or by `w=fill` (which starts from the extent of the shapes), its shapes scale in proportion, while corner radii, stroke weights, and font sizes stay.
+`boolean "Ring" id="ring" op=subtract w=40 h=40 fill=#111827 { shapes }`. `op` is `union` (default), `subtract` (the first shape minus the later ones), `intersect`, or `exclude`. The result uses the fill and stroke of the `boolean` itself; those of the shapes inside aren't drawn. When the `boolean` is resized, by its [constraints](#constraints-pinning) or by `w=fill` (which starts from the extent of the shapes), its shapes scale in proportion, while corner radii, stroke weights, and font sizes stay. An uneven resize only approximates shapes turned by other than quarter turns, and warns.
 
 ### Geometry written by import
 Import writes these attributes to reproduce a `.fig` exactly. Don't write them by hand, and delete them if you change `path`.

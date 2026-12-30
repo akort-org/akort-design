@@ -2,8 +2,8 @@
 
 use akort_design::engine::compute_invalidation_closure;
 use akort_design::ir::{
-    AutoLayout, ConstraintAxis, Constraints, LayoutMode, NodeId, NodeKind, NodeRecord,
-    PreservedFigData, SizingMode,
+    AutoLayout, ConstraintAxis, Constraints, InstanceOverride, LayoutMode, NodeId, NodeKind,
+    NodeRecord, OverrideValue, PreservedFigData, SizingMode,
 };
 use akort_design::split_io::compute_baseline_digests;
 
@@ -187,4 +187,115 @@ fn an_edit_that_resizes_a_boolean_invalidates_its_shapes_only() {
     let has = |id: &str| found.contains(&NodeId::new(id));
     assert!(has("bool") && has("leaf"), "{found:?}");
     assert!(has("grp") && !has("free"), "{found:?}");
+}
+
+#[test]
+fn a_quarter_turn_swaps_the_axes_of_an_operand() {
+    let scale = ConstraintAxis::Scale;
+    let mut comp = make_frame("comp", 0.0, 0.0, 40.0, 40.0, vec!["bool"]);
+    comp.kind = NodeKind::Component;
+    let mut leaf = make_rect("leaf", 10.0, 15.0, 20.0, 10.0);
+    leaf.rotation = 90.0;
+    let map = layout_expanded(&make_doc(
+        vec!["inst"],
+        vec![
+            instance_of_comp(0.0, 0.0, 160.0, 40.0),
+            comp,
+            stated(ring(), scale, scale),
+            leaf,
+        ],
+    ));
+    // Around the middle at (80, 20) it covers 40x20 of the boolean.
+    assert_box(&map, "inst/bool/leaf", (70.0, 0.0, 20.0, 40.0));
+}
+
+#[test]
+fn a_nested_boolean_without_a_size_passes_the_scale_on() {
+    let scale = ConstraintAxis::Scale;
+    let mut comp = make_frame("comp", 0.0, 0.0, 40.0, 40.0, vec!["bool"]);
+    comp.kind = NodeKind::Component;
+    let at = [0.0, 0.0, 40.0, 40.0];
+    let outer = container("bool", NodeKind::BooleanOperation, at, vec!["in"]);
+    let at = [5.0, 5.0, 0.0, 0.0];
+    let map = layout_expanded(&make_doc(
+        vec!["inst"],
+        vec![
+            instance_of_comp(0.0, 0.0, 80.0, 120.0),
+            comp,
+            stated(outer, scale, scale),
+            container("in", NodeKind::BooleanOperation, at, vec!["leaf"]),
+            make_rect("leaf", 2.0, 2.0, 20.0, 20.0),
+        ],
+    ));
+    assert_box(&map, "inst/bool/in/leaf", (14.0, 21.0, 40.0, 60.0));
+}
+
+#[test]
+fn a_size_override_and_a_size_limit_scale_the_shapes() {
+    let mut comp = make_frame("comp", 0.0, 0.0, 40.0, 40.0, vec!["bool"]);
+    comp.kind = NodeKind::Component;
+    let mut inst = instance_of_comp(0.0, 0.0, 40.0, 40.0);
+    inst.instance_overrides = vec![InstanceOverride {
+        target_path: "bool".to_owned(),
+        value: OverrideValue::Size {
+            width: 80.0,
+            height: 40.0,
+        },
+    }];
+    let leaf = make_rect("leaf", 10.0, 10.0, 20.0, 20.0);
+    let map = layout_expanded(&make_doc(vec!["inst"], vec![inst, comp, ring(), leaf]));
+    assert_box(&map, "inst/bool/leaf", (20.0, 10.0, 40.0, 20.0));
+
+    let mut limited = ring();
+    limited.min_width = Some(80.0);
+    limited.max_height = Some(20.0);
+    let map = shown(limited, ConstraintAxis::Min, 40.0, 40.0);
+    assert_box(&map, "inst/bool/leaf", (20.0, 5.0, 40.0, 10.0));
+}
+
+/// What an edit of the boolean itself invalidates in a document that was imported.
+fn invalidated_by_an_edit(boolean: NodeRecord, overrides: Vec<InstanceOverride>) -> Vec<String> {
+    let mut comp = make_frame("comp", 0.0, 0.0, 40.0, 40.0, vec!["bool"]);
+    comp.kind = NodeKind::Component;
+    let mut boolean = boolean;
+    boolean.parent = Some(NodeId::new("comp"));
+    let mut leaf = make_rect("leaf", 10.0, 10.0, 20.0, 20.0);
+    leaf.parent = Some(NodeId::new("bool"));
+    let mut inst = instance_of_comp(0.0, 0.0, 40.0, 40.0);
+    inst.instance_overrides = overrides;
+    let mut doc = make_doc(vec!["comp", "inst"], vec![inst, comp, boolean, leaf]);
+    let preserved = PreservedFigData {
+        baseline_node_digests: compute_baseline_digests(&doc).nodes,
+        ..PreservedFigData::default()
+    };
+    doc.preserved = Some(preserved.into());
+    let edited = doc.nodes.get_mut(&NodeId::new("bool")).expect("boolean");
+    edited.width = 50.0;
+    let found = compute_invalidation_closure(&doc, None, None).invalidated_nodes;
+    found.iter().map(|id| id.as_str().to_owned()).collect()
+}
+
+#[test]
+fn every_way_to_resize_a_boolean_invalidates_its_shapes() {
+    let has_leaf = |found: Vec<String>| found.iter().any(|id| id == "leaf");
+    let limits: [fn(&mut NodeRecord); 4] = [
+        |node| node.min_width = Some(80.0),
+        |node| node.max_width = Some(20.0),
+        |node| node.min_height = Some(80.0),
+        |node| node.max_height = Some(20.0),
+    ];
+    for limit in limits {
+        let mut limited = ring();
+        limit(&mut limited);
+        assert!(has_leaf(invalidated_by_an_edit(limited, Vec::new())));
+    }
+    let size = InstanceOverride {
+        target_path: "bool".to_owned(),
+        value: OverrideValue::Size {
+            width: 80.0,
+            height: 40.0,
+        },
+    };
+    assert!(has_leaf(invalidated_by_an_edit(ring(), vec![size])));
+    assert!(!has_leaf(invalidated_by_an_edit(ring(), Vec::new())));
 }

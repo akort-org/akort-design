@@ -7,10 +7,11 @@ use crate::ir::{
     ProjectLimitsConfig, ProjectManifest,
 };
 use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
+use crate::linker::scope::localize_modules;
 use crate::linker::single_file_sidecar_path;
 use crate::source_path::{SOURCE_EXT, is_source_path};
 use crate::split_io::{
-    TOKENS_MODULE, check_source_size_with_limit, disambiguate_filename,
+    TOKENS_MODULE, UniqueSourceIndex, check_source_size_with_limit, disambiguate_filename,
     serialize_fig_envelope_sidecar,
 };
 use crate::traits::DesignFormatter;
@@ -241,7 +242,7 @@ pub fn split_import_with_budget(
         modules,
         claimed: BTreeSet::new(),
         node_to_module: BTreeMap::new(),
-        source_to_module: BTreeMap::new(),
+        source_to_module: UniqueSourceIndex::default(),
     };
     extract_root_modules(
         &mut state,
@@ -385,21 +386,52 @@ pub fn split_import_with_budget(
 
     wire_module_uses(&mut modules, &node_to_module, &source_to_module, has_tokens);
 
-    let mut page_root_order: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for (rel_path, module) in &modules {
-        if module.kind == ModuleKind::Page
-            && let Some(page) = module.document.pages.first()
-            && !page.root_children.is_empty()
-        {
-            page_root_order.insert(
-                rel_path.clone(),
-                page.root_children
+    let raw_page_root_order: BTreeMap<String, Vec<String>> = modules
+        .iter()
+        .filter_map(|(rel_path, module)| {
+            if module.kind == ModuleKind::Page
+                && let Some(page) = module.document.pages.first()
+                && !page.root_children.is_empty()
+            {
+                Some((
+                    rel_path.clone(),
+                    page.root_children
+                        .iter()
+                        .map(|id| id.as_str().to_owned())
+                        .collect(),
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    let raw_child_order = child_order_around(doc, &promoted_section_components);
+    let localize_report = localize_modules(&mut modules);
+    let page_root_order: BTreeMap<String, Vec<String>> = raw_page_root_order
+        .into_iter()
+        .map(|(rel_path, items)| {
+            (
+                rel_path,
+                items
                     .iter()
-                    .map(|id| id.as_str().to_owned())
+                    .map(|id| localize_report.format_manifest_id(id))
                     .collect(),
-            );
-        }
-    }
+            )
+        })
+        .collect();
+    let child_order: BTreeMap<String, Vec<String>> = raw_child_order
+        .into_iter()
+        .map(|(parent_id, items)| {
+            (
+                localize_report.format_manifest_id(&parent_id),
+                items
+                    .iter()
+                    .map(|id| localize_report.format_manifest_id(id))
+                    .collect(),
+            )
+        })
+        .collect();
+    let diagnostics = localize_report.to_diagnostics();
 
     let planned_min_files = 1usize
         .saturating_add(modules.len())
@@ -422,7 +454,7 @@ pub fn split_import_with_budget(
         color_profile: Some(doc.color_profile),
         pages: page_paths.clone(),
         page_root_order,
-        child_order: child_order_around(doc, &promoted_section_components),
+        child_order,
         ..Default::default()
     };
     let manifest_toml = toml::to_string_pretty(&manifest)
@@ -553,7 +585,7 @@ pub fn split_import_with_budget(
             deletes: Vec::new(),
         },
         guard,
-        diagnostics: Vec::new(),
+        diagnostics,
     })
 }
 
@@ -561,7 +593,7 @@ struct SplitBuildState {
     modules: BTreeMap<String, ParsedModule>,
     claimed: BTreeSet<NodeId>,
     node_to_module: BTreeMap<NodeId, String>,
-    source_to_module: BTreeMap<String, String>,
+    source_to_module: UniqueSourceIndex,
 }
 
 fn extract_root_modules(

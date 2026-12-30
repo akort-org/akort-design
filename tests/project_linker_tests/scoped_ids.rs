@@ -847,3 +847,142 @@ artboard "Settings" id="header" w=390 h=844 {
         Some("Settings Card")
     );
 }
+
+#[test]
+fn component_root_and_variant_sibling_overrides_expand_with_scoped_ids() {
+    let dir = TempDir::new().expect("temp dir");
+    let fs = JailedFs::new(dir.path()).expect("jailed fs");
+    write_manifest(&fs, "");
+
+    let mut btn_set = make_node("btn-set", NodeKind::ComponentSet, "Button");
+    btn_set.children = vec![NodeId::new("var-default"), NodeId::new("var-hover")];
+    let mut var_default = make_node("var-default", NodeKind::Component, "State=Default");
+    var_default.parent = Some(NodeId::new("btn-set"));
+    var_default.children = vec![NodeId::new("label")];
+    let label_default = text_node("label", Some("var-default"), "Default");
+    let mut var_hover = make_node("var-hover", NodeKind::Component, "State=Hover");
+    var_hover.parent = Some(NodeId::new("btn-set"));
+    var_hover.children = vec![NodeId::new("title")];
+    let label_hover = text_node("title", Some("var-hover"), "Hover Default");
+    write_module(
+        &fs,
+        "components/button.akd",
+        &mod_with(
+            ModuleKind::Component,
+            vec![btn_set, var_default, label_default, var_hover, label_hover],
+            vec![],
+        ),
+    );
+
+    let mut card = make_node("header", NodeKind::Component, "Card");
+    card.fills = vec![Paint {
+        kind: PaintKind::Solid {
+            color: akort_design::ir::ColorRgba::from_hex("#ff0000").expect("red"),
+            token_ref: None,
+        },
+        ..Paint::default()
+    }];
+    card.children = vec![NodeId::new("title")];
+    write_module(
+        &fs,
+        "components/card.akd",
+        &mod_with(
+            ModuleKind::Component,
+            vec![card, text_node("title", Some("header"), "Card")],
+            vec![],
+        ),
+    );
+
+    let mut home = make_artboard("header", "Home");
+    home.children = vec![
+        NodeId::new("title"),
+        NodeId::new("btn-set-inst"),
+        NodeId::new("btn-var-inst"),
+        NodeId::new("card-inst"),
+    ];
+    let mut btn_set_inst = make_node("btn-set-inst", NodeKind::Instance, "BtnSetInst");
+    btn_set_inst.parent = Some(NodeId::new("header"));
+    btn_set_inst.component_id = Some(NodeId::new("btn.btn-set"));
+    btn_set_inst.instance_overrides = vec![
+        InstanceOverride {
+            target_path: "State".to_owned(),
+            value: OverrideValue::Property(PropertyValue::String("Hover".to_owned())),
+        },
+        InstanceOverride {
+            target_path: "title".to_owned(),
+            value: OverrideValue::Text("Hovered CTA".to_owned()),
+        },
+    ];
+    let mut btn_var_inst = make_node("btn-var-inst", NodeKind::Instance, "BtnVarInst");
+    btn_var_inst.parent = Some(NodeId::new("header"));
+    btn_var_inst.component_id = Some(NodeId::new("btn.var-default"));
+    btn_var_inst.instance_overrides = vec![
+        InstanceOverride {
+            target_path: "State".to_owned(),
+            value: OverrideValue::Property(PropertyValue::String("Hover".to_owned())),
+        },
+        InstanceOverride {
+            target_path: "title".to_owned(),
+            value: OverrideValue::Text("Sibling Variant Target".to_owned()),
+        },
+    ];
+    let mut card_inst = make_node("card-inst", NodeKind::Instance, "CardInst");
+    card_inst.parent = Some(NodeId::new("header"));
+    card_inst.component_id = Some(NodeId::new("card.header"));
+    card_inst.instance_overrides = vec![InstanceOverride {
+        target_path: "header".to_owned(),
+        value: OverrideValue::Fills(Vec::new()),
+    }];
+    write_module(
+        &fs,
+        "screens/home.akd",
+        &mod_with(
+            ModuleKind::Screen,
+            vec![
+                home,
+                text_node("title", Some("header"), "Home"),
+                btn_set_inst,
+                btn_var_inst,
+                card_inst,
+            ],
+            vec![
+                ("components/button.akd", "btn"),
+                ("components/card.akd", "card"),
+            ],
+        ),
+    );
+
+    let linked = link_project(
+        load_project_graph(&fs, &JsonMockParser, MANIFEST_FILE, ParseMode::Strict).expect("load"),
+    )
+    .expect("link");
+    validate_tree(&linked.document).expect("tree valid");
+    assert_eq!(
+        linked.document.nodes[&NodeId::new("btn-var-inst")].instance_overrides[1].target_path,
+        scoped_id("title", "components/button.akd").as_str()
+    );
+    assert_eq!(
+        linked.document.nodes[&NodeId::new("card-inst")].instance_overrides[0].target_path,
+        scoped_id("header", "components/card.akd").as_str()
+    );
+    let expanded =
+        expand_scene(&linked.document, &linked.document.pages[0].id).expect("expand scene");
+
+    let hover_title = expanded
+        .iter()
+        .find(|(occ, _)| {
+            occ.as_str().contains("btn-set-inst/")
+                && occ
+                    .as_str()
+                    .ends_with(scoped_id("title", "components/button.akd").as_str())
+        })
+        .and_then(|(_, inst)| inst.effective_node.text.as_ref())
+        .map(|t| t.content.as_str());
+    assert_eq!(hover_title, Some("Hovered CTA"));
+
+    let card_root_fills = expanded
+        .iter()
+        .find(|(occ, _)| occ.as_str().ends_with("card-inst"))
+        .map(|(_, inst)| inst.effective_node.fills.len());
+    assert_eq!(card_root_fills, Some(0));
+}

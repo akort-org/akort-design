@@ -32,6 +32,13 @@ pub(super) fn has_resolvable_address(index: &ScopeIndex<'_>, manifest: &ProjectM
         return true;
     }
     for parsed in index.modules.values() {
+        if parsed.document.pages.iter().any(|page| {
+            page.root_children
+                .iter()
+                .any(|id| index.is_known_address(id.as_str()))
+        }) {
+            return true;
+        }
         if parsed
             .document
             .code_connect
@@ -126,7 +133,8 @@ pub(super) fn rewrite_module(
             page.id = rename_own(&page.id);
         }
         for root_id in &mut page.root_children {
-            *root_id = rename_own(root_id);
+            *root_id =
+                resolve_general_ref(root_id.as_str(), Some(rel_path), "page root child", index)?;
         }
     }
 
@@ -486,6 +494,7 @@ impl<'a> InstanceOverrideContext<'a> {
 
         let mut cur_mod = self.comp_mod;
         let mut cur_root = self.comp_root;
+        let mut at_component_root = true;
         let mut active_swaps = self.path_swaps.clone();
         let mut prefix_so_far = String::new();
         let mut out_segments: Vec<String> = Vec::with_capacity(segments.len());
@@ -501,7 +510,9 @@ impl<'a> InstanceOverrideContext<'a> {
             }
             prefix_so_far.push_str(seg);
 
-            let Some(matched_id) = find_descendant_in_subtree(index, cur_mod, cur_root, seg) else {
+            let Some(matched_id) =
+                find_target_in_subtree(index, cur_mod, cur_root, seg, at_component_root)
+            else {
                 out_segments.push(seg.to_owned());
                 stepped = false;
                 continue;
@@ -557,11 +568,13 @@ impl<'a> InstanceOverrideContext<'a> {
                 if let Some((next_mod, next_root)) = next_target {
                     cur_mod = next_mod;
                     cur_root = next_root;
+                    at_component_root = true;
                 } else {
                     stepped = false;
                 }
             } else {
                 cur_root = matched_id;
+                at_component_root = false;
             }
         }
 
@@ -625,18 +638,45 @@ fn find_component_in_orig_module<'a>(
     comp_matches.next().is_none().then_some(first)
 }
 
-fn find_descendant_in_subtree<'a>(
+fn find_target_in_subtree<'a>(
     index: &ScopeIndex<'a>,
     mod_path: &str,
     root_id: &'a NodeId,
     seg: &str,
+    include_root_and_enclosing_set: bool,
 ) -> Option<&'a NodeId> {
     let module = index.modules.get(mod_path)?;
+    if let Some(found) =
+        find_in_module_subtree(module, root_id, seg, include_root_and_enclosing_set)
+    {
+        return Some(found);
+    }
+    if include_root_and_enclosing_set
+        && let Some(root_node) = module.document.nodes.get(root_id)
+        && let Some(parent_id) = root_node.parent.as_ref()
+        && let Some((set_key, set_node)) = module.document.nodes.get_key_value(parent_id)
+        && set_node.kind == NodeKind::ComponentSet
+    {
+        return find_in_module_subtree(module, set_key, seg, true);
+    }
+    None
+}
+
+fn find_in_module_subtree<'a>(
+    module: &'a ParsedModule,
+    root_id: &'a NodeId,
+    seg: &str,
+    include_root: bool,
+) -> Option<&'a NodeId> {
     let nodes = &module.document.nodes;
     let mut visited: BTreeSet<&'a NodeId> = BTreeSet::new();
     let mut queue: VecDeque<&'a NodeId> = VecDeque::new();
 
-    enqueue_children(module, root_id, &mut queue);
+    if include_root {
+        queue.push_back(root_id);
+    } else {
+        enqueue_children(module, root_id, &mut queue);
+    }
     while let Some(id) = queue.pop_front() {
         if !visited.insert(id) {
             continue;

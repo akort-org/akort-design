@@ -10,24 +10,28 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{
     AkDesignDocument, AssetStore, EditPlan, ModuleKind, NodeId, ParseMode, SlotDecl, SplitProject,
-    VariableCollection,
+    VariableCollection, local_id, split_scoped_id,
 };
 use crate::lang::parser::parse_source_with_limits;
 use crate::limits::{DesignLimits, RequestMemoryBudget};
+use crate::linker::scope::{localize_modules, scope_modules};
 use crate::scene::tree::SLOT_ANCHOR_OVERRIDE_PREFIX;
 use crate::source_path::SOURCE_EXT;
 use crate::split_io::split_import::{
     BudgetedEditPlan, ComponentPlaces, apply_promoted_components, child_order_around,
     is_top_level_on_page, validate_document_budgets_with_limits,
 };
-use crate::split_io::{TOKENS_MODULE, disambiguate_filename};
+use crate::split_io::{TOKENS_MODULE, UniqueSourceIndex, disambiguate_filename};
 use crate::traits::DesignFormatter;
 
 use self::page_tokens::PageTokens;
-use self::plan::{SyncBackPlanState, build_sync_back_edit_plan};
+use self::plan::{SyncBackPlanState, any_page_needs_root_order, build_sync_back_edit_plan};
 use self::rewrite::wire_sync_uses;
 use self::route::{SyncRouter, build_project_index, collect_used_stems, new_empty_module};
-use self::validate::{lookup_existing_module, validate_manifest_and_edited_pages};
+use self::validate::{
+    lookup_existing_module, validate_manifest_and_edited_pages,
+    validate_merged_modules_pre_localize, validate_per_module_source_ids,
+};
 
 pub use self::validate::validate_merged_modules;
 
@@ -121,19 +125,29 @@ pub fn sync_back_with_budget(
     let limits = &clamped;
     validate_document_budgets_with_limits(edited_doc, limits)?;
 
-    validate_manifest_and_edited_pages(edited_doc, project)?;
+    let scoped = scope_modules(
+        &project.modules,
+        &project.manifest,
+        project.preservation.as_deref(),
+    )?;
+    let working_modules = scoped.as_ref().map_or(&project.modules, |s| &s.modules);
+    let working_manifest = scoped.as_ref().map_or(&project.manifest, |s| &s.manifest);
 
-    let index = build_project_index(project);
-    let existing_module_paths: BTreeSet<String> = project.modules.keys().cloned().collect();
+    validate_manifest_and_edited_pages(edited_doc, working_manifest, working_modules)?;
+
+    let index = build_project_index(working_modules, project.preservation.as_deref());
+    let existing_module_paths: BTreeSet<String> = working_modules.keys().cloned().collect();
     let preservation_ref = (edited_doc.preserved.is_some() || project.preservation.is_some())
         .then(|| "preservation/fig-envelope.json".to_owned());
 
-    let used_screen_names = collect_used_stems("screens/", project, existing_digests);
-    let used_component_names = collect_used_stems("components/", project, existing_digests);
-    let mut used_page_names = collect_used_stems("pages/", project, existing_digests);
+    let used_screen_names = collect_used_stems("screens/", working_modules, existing_digests);
+    let used_component_names = collect_used_stems("components/", working_modules, existing_digests);
+    let mut used_page_names = collect_used_stems("pages/", working_modules, existing_digests);
 
     let mut original_slots: BTreeMap<NodeId, Vec<SlotDecl>> = BTreeMap::new();
-    for module in project.modules.values() {
+    let mut original_slots_by_file_local: BTreeMap<(String, String), Vec<SlotDecl>> =
+        BTreeMap::new();
+    for (rel_path, module) in working_modules {
         if module.kind == ModuleKind::Theme {
             continue;
         }
@@ -142,10 +156,14 @@ pub fn sync_back_with_budget(
                 .entry(owner_id.clone())
                 .or_default()
                 .extend(decls.iter().cloned());
+            original_slots_by_file_local
+                .entry((rel_path.clone(), local_id(owner_id).into_owned()))
+                .or_default()
+                .extend(decls.iter().cloned());
         }
     }
 
-    let mut updated_modules = project.modules.clone();
+    let mut updated_modules = working_modules.clone();
     for module in updated_modules.values_mut() {
         if module.kind == ModuleKind::Theme {
             continue;
@@ -168,6 +186,23 @@ pub fn sync_back_with_budget(
 
     for (idx, page) in edited_doc.pages.iter().enumerate() {
         let target_path = if let Some(path) = index.page_id_to_module.get(&page.id) {
+            path.clone()
+        } else if let Some((local, rel_path)) = split_scoped_id(page.id.as_str())
+            && let Some(path) = index
+                .page_file_local_to_module
+                .get(&(rel_path, local.into_owned()))
+        {
+            path.clone()
+        } else if let Some(file) = edited_doc
+            .provenance
+            .as_ref()
+            .and_then(|prov| prov.node_sources.get(&page.id))
+            .map(|span| span.file.as_str())
+            .filter(|file| !file.is_empty())
+            && let Some(path) = index
+                .page_file_local_to_module
+                .get(&(file.to_owned(), local_id(&page.id).into_owned()))
+        {
             path.clone()
         } else if let Some(path) = index.page_name_to_module.get(&page.name)
             && !claimed_page_modules.contains(path)
@@ -207,11 +242,16 @@ pub fn sync_back_with_budget(
                 .or_insert_with(|| target_path.clone());
         }
         if let Some(page_mod) = updated_modules.get_mut(&target_path) {
-            let old_pages = project.modules.get(&target_path);
+            let old_pages = working_modules.get(&target_path);
             let old_pages = old_pages.map_or(&[][..], |own| &own.document.pages);
             let authored = old_pages
                 .iter()
                 .find(|own| own.id == page.id)
+                .or_else(|| {
+                    old_pages
+                        .iter()
+                        .find(|own| local_id(&own.id) == local_id(&page.id))
+                })
                 .or_else(|| old_pages.iter().find(|own| own.name == page.name));
             let page = page_tokens.restore(page, authored, &mut diagnostics);
             page_mod.document.pages.push(page);
@@ -308,7 +348,7 @@ pub fn sync_back_with_budget(
         }
     }
 
-    let mut assigned_source_to_module: BTreeMap<String, String> = BTreeMap::new();
+    let mut assigned_source_to_module = UniqueSourceIndex::default();
     for (node_id, node) in &edited_doc.nodes {
         if let Some(path) = assigned_module.get(node_id)
             && let Some(module) = updated_modules.get_mut(path)
@@ -337,10 +377,30 @@ pub fn sync_back_with_budget(
             {
                 cloned.parent = None;
             }
-            let mut node_slots = original_slots.remove(node_id).unwrap_or_default();
+            let mut node_slots = original_slots
+                .remove(node_id)
+                .or_else(|| {
+                    original_slots_by_file_local
+                        .remove(&(path.clone(), local_id(node_id).into_owned()))
+                })
+                .unwrap_or_default();
             for decl in &mut node_slots {
-                decl.default_children
-                    .retain(|cid| cloned.children.contains(cid));
+                decl.default_children = decl
+                    .default_children
+                    .iter()
+                    .filter_map(|cid| {
+                        if cloned.children.contains(cid) {
+                            Some(cid.clone())
+                        } else {
+                            let target_local = local_id(cid);
+                            cloned
+                                .children
+                                .iter()
+                                .find(|child| local_id(child) == target_local)
+                                .cloned()
+                        }
+                    })
+                    .collect();
             }
             for slot_name in anchor_slot_names {
                 if !node_slots.iter().any(|d| d.name == slot_name) {
@@ -493,7 +553,55 @@ pub fn sync_back_with_budget(
         &assigned_source_to_module,
     );
 
-    validate_merged_modules(&updated_modules)?;
+    validate_merged_modules_pre_localize(&updated_modules)?;
+
+    new_page_paths.retain(|p| !deleted_paths.contains(p));
+    let needs_root_order = any_page_needs_root_order(&updated_modules, &new_page_paths);
+    let mut raw_page_root_order: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for rel_path in &new_page_paths {
+        if let Some(module) = updated_modules.get(rel_path)
+            && let Some(page) = module.document.pages.first()
+            && !page.root_children.is_empty()
+        {
+            raw_page_root_order.insert(
+                rel_path.clone(),
+                page.root_children
+                    .iter()
+                    .map(|id| id.as_str().to_owned())
+                    .collect(),
+            );
+        }
+    }
+    let raw_child_order = child_order_around(edited_doc, &promoted_section_components);
+
+    let localize_report = localize_modules(&mut updated_modules);
+    diagnostics.extend(localize_report.to_diagnostics());
+    validate_per_module_source_ids(&updated_modules)?;
+
+    let new_page_root_order: BTreeMap<String, Vec<String>> = raw_page_root_order
+        .into_iter()
+        .map(|(rel_path, items)| {
+            (
+                rel_path,
+                items
+                    .iter()
+                    .map(|id| localize_report.format_manifest_id(id))
+                    .collect(),
+            )
+        })
+        .collect();
+    let child_order: BTreeMap<String, Vec<String>> = raw_child_order
+        .into_iter()
+        .map(|(parent_id, items)| {
+            (
+                localize_report.format_manifest_id(&parent_id),
+                items
+                    .iter()
+                    .map(|id| localize_report.format_manifest_id(id))
+                    .collect(),
+            )
+        })
+        .collect();
 
     build_sync_back_edit_plan(
         edited_doc,
@@ -506,7 +614,9 @@ pub fn sync_back_with_budget(
             existing_module_paths: &existing_module_paths,
             deleted_paths: &deleted_paths,
             new_page_paths,
-            child_order: child_order_around(edited_doc, &promoted_section_components),
+            new_page_root_order,
+            needs_root_order,
+            child_order,
             diagnostics,
         },
         limits,

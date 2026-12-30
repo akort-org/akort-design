@@ -4,8 +4,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{
-    AkDesignDocument, ModuleKind, NodeId, NodeRecord, ParsedModule, SourceId, SplitProject,
-    WireGuid,
+    AkDesignDocument, ModuleKind, NodeId, NodeRecord, ParsedModule, PreservedFigData, SourceId,
+    WireGuid, local_id,
 };
 use crate::linker::strip_collection_prefix;
 use crate::source_path::{SOURCE_EXT, strip_source_ext};
@@ -16,9 +16,11 @@ use crate::vcs::token_refs::ref_base;
 
 pub(super) struct ProjectIndex {
     pub node_id_to_module: BTreeMap<NodeId, String>,
-    pub source_id_to_module: BTreeMap<SourceId, String>,
+    pub unique_source_id_to_module: BTreeMap<SourceId, String>,
+    pub file_local_to_module: BTreeMap<(String, String), String>,
     pub wire_guid_to_module: BTreeMap<WireGuid, String>,
     pub page_id_to_module: BTreeMap<NodeId, String>,
+    pub page_file_local_to_module: BTreeMap<(String, String), String>,
     pub page_name_to_module: BTreeMap<String, String>,
     pub collection_to_module: BTreeMap<String, String>,
     pub style_to_module: BTreeMap<String, String>,
@@ -145,20 +147,26 @@ impl SyncRouter<'_> {
     }
 }
 
-pub(super) fn build_project_index(project: &SplitProject) -> ProjectIndex {
+pub(super) fn build_project_index(
+    modules: &BTreeMap<String, ParsedModule>,
+    preservation: Option<&PreservedFigData>,
+) -> ProjectIndex {
     let mut index = ProjectIndex {
         node_id_to_module: BTreeMap::new(),
-        source_id_to_module: BTreeMap::new(),
+        unique_source_id_to_module: BTreeMap::new(),
+        file_local_to_module: BTreeMap::new(),
         wire_guid_to_module: BTreeMap::new(),
         page_id_to_module: BTreeMap::new(),
+        page_file_local_to_module: BTreeMap::new(),
         page_name_to_module: BTreeMap::new(),
         collection_to_module: BTreeMap::new(),
         style_to_module: BTreeMap::new(),
         token_modules: Vec::new(),
         page_modules: Vec::new(),
     };
+    let mut source_id_candidates: BTreeMap<SourceId, Option<String>> = BTreeMap::new();
 
-    for (rel_path, module) in &project.modules {
+    for (rel_path, module) in modules {
         if module.kind == ModuleKind::Token || rel_path.starts_with("tokens/") {
             index.token_modules.push(rel_path.clone());
         }
@@ -169,6 +177,10 @@ pub(super) fn build_project_index(project: &SplitProject) -> ProjectIndex {
             index
                 .page_id_to_module
                 .entry(page.id.clone())
+                .or_insert_with(|| rel_path.clone());
+            index
+                .page_file_local_to_module
+                .entry((rel_path.clone(), local_id(&page.id).into_owned()))
                 .or_insert_with(|| rel_path.clone());
             if !page.name.is_empty() {
                 index
@@ -182,11 +194,23 @@ pub(super) fn build_project_index(project: &SplitProject) -> ProjectIndex {
                 .node_id_to_module
                 .entry(node_id.clone())
                 .or_insert_with(|| rel_path.clone());
+            index
+                .file_local_to_module
+                .entry((rel_path.clone(), local_id(node_id).into_owned()))
+                .or_insert_with(|| rel_path.clone());
             if let Some(sid) = &node.source_id {
                 index
-                    .source_id_to_module
-                    .entry(sid.clone())
+                    .file_local_to_module
+                    .entry((rel_path.clone(), sid.as_str().to_owned()))
                     .or_insert_with(|| rel_path.clone());
+                match source_id_candidates.entry(sid.clone()) {
+                    Entry::Vacant(e) => {
+                        e.insert(Some(rel_path.clone()));
+                    }
+                    Entry::Occupied(mut e) => {
+                        *e.get_mut() = None;
+                    }
+                }
             }
             if let Some(wg) = node.wire_guid {
                 index
@@ -194,11 +218,7 @@ pub(super) fn build_project_index(project: &SplitProject) -> ProjectIndex {
                     .entry(wg)
                     .or_insert_with(|| rel_path.clone());
             }
-            if let Some(wg) = project
-                .preservation
-                .as_deref()
-                .and_then(|p| p.source_to_wire.get(node_id).copied())
-            {
+            if let Some(wg) = preservation.and_then(|p| p.source_to_wire.get(node_id).copied()) {
                 index
                     .wire_guid_to_module
                     .entry(wg)
@@ -219,16 +239,20 @@ pub(super) fn build_project_index(project: &SplitProject) -> ProjectIndex {
         }
     }
 
+    index.unique_source_id_to_module = source_id_candidates
+        .into_iter()
+        .filter_map(|(sid, path)| path.map(|p| (sid, p)))
+        .collect();
     index
 }
 
 pub(super) fn collect_used_stems(
     prefix: &str,
-    project: &SplitProject,
+    modules: &BTreeMap<String, ParsedModule>,
     existing_digests: &BTreeMap<String, FileDigest>,
 ) -> BTreeSet<String> {
     let mut used = BTreeSet::new();
-    for path in project.modules.keys().chain(existing_digests.keys()) {
+    for path in modules.keys().chain(existing_digests.keys()) {
         if let Some(rest) = path.strip_prefix(prefix)
             && let Some(stem) = strip_source_ext(rest)
             && !stem.contains('/')

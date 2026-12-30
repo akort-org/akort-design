@@ -8,7 +8,8 @@ use crate::split_io::token_refs::{
     edit_node_token_refs, edit_page_token_refs, edit_ref_base, page_token_refs,
 };
 use crate::split_io::{
-    TOKENS_MODULE, is_tokens_module, module_alias_from_path, node_uses_tokens_or_styles,
+    TOKENS_MODULE, UniqueSourceIndex, is_tokens_module, module_alias_from_path,
+    node_uses_tokens_or_styles,
 };
 
 pub(crate) const SYMBOL_ONLY_PAGE_ALIAS_PREFIX: &str = "ref_";
@@ -89,7 +90,7 @@ fn qualify_node_tokens_and_styles(
 pub(crate) fn wire_module_uses(
     modules: &mut BTreeMap<String, ParsedModule>,
     node_to_module: &BTreeMap<NodeId, String>,
-    source_to_module: &BTreeMap<String, String>,
+    source_to_module: &UniqueSourceIndex,
     has_tokens: bool,
 ) {
     let component_name_to_module = build_component_name_index(modules);
@@ -262,26 +263,36 @@ pub(crate) fn wire_module_uses(
 pub(crate) fn build_component_name_index(
     modules: &BTreeMap<String, ParsedModule>,
 ) -> BTreeMap<String, String> {
-    let mut index = BTreeMap::new();
+    let mut index: BTreeMap<String, Option<String>> = BTreeMap::new();
     for (rel_path, module) in modules {
         for node in module.document.nodes.values() {
             if matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet)
                 && !node.name.is_empty()
             {
-                index
-                    .entry(node.name.clone())
-                    .or_insert_with(|| rel_path.clone());
+                match index.get_mut(&node.name) {
+                    None => {
+                        index.insert(node.name.clone(), Some(rel_path.clone()));
+                    }
+                    Some(slot) => {
+                        if slot.as_deref().is_some_and(|existing| existing != rel_path) {
+                            *slot = None;
+                        }
+                    }
+                }
             }
         }
     }
     index
+        .into_iter()
+        .filter_map(|(name, path)| path.map(|p| (name, p)))
+        .collect()
 }
 
 pub(crate) fn resolve_component_target_module(
     comp_id: &NodeId,
     owner: &ParsedModule,
     node_to_module: &BTreeMap<NodeId, String>,
-    source_to_module: &BTreeMap<String, String>,
+    source_to_module: &UniqueSourceIndex,
     component_name_to_module: &BTreeMap<String, String>,
 ) -> Option<(String, String)> {
     if let Some(path) = node_to_module.get(comp_id) {

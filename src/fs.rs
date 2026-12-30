@@ -589,6 +589,7 @@ impl WorkspaceFs for JailedFs {
     }
 
     fn read_bytes(&self, rel_path: &str, max_bytes: usize) -> DesignResult<Vec<u8>> {
+        let _span = crate::perf::span(crate::perf::Stage::FileRead);
         let (fd, st) = self.open_regular_file(rel_path)?;
         let size = validated_file_size(rel_path, &st)?;
         if size > max_bytes as u64 {
@@ -648,6 +649,7 @@ impl WorkspaceFs for JailedFs {
     }
 
     fn read_bytes_fixed_cap(&self, rel_path: &str, cap: usize) -> DesignResult<Vec<u8>> {
+        let _span = crate::perf::span(crate::perf::Stage::FileRead);
         let (fd, st) = self.open_regular_file(rel_path)?;
         let size = validated_file_size(rel_path, &st)?;
         if size > cap as u64 {

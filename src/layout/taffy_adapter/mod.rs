@@ -90,6 +90,7 @@ pub(crate) fn compute_layout_of_roots(
     limits: &DesignLimits,
     stale: &BTreeSet<NodeId>,
 ) -> DesignResult<BTreeMap<OccurrenceId, LayoutBox>> {
+    let _span = crate::perf::span(crate::perf::Stage::TaffyLayout);
     let max_ast_depth = limits.clamped_to_hard_ceilings().max_ast_depth;
     let page = doc
         .pages

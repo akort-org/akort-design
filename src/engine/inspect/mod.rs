@@ -63,11 +63,7 @@ impl DesignEngine {
         node_id: Option<&str>,
         req: &InspectRequest,
     ) -> DesignResult<InspectReport> {
-        self.profiled("inspect_at", || {
-            let report = self.inspect_at_inner(file, node_id, req)?;
-            record_list_cache_outcome(report.list_cache);
-            Ok(report)
-        })
+        self.profiled("inspect_at", || self.inspect_at_inner(file, node_id, req))
     }
 
     fn inspect_at_inner(
@@ -84,6 +80,7 @@ impl DesignEngine {
             assets,
             budget,
         } = self.draw(file, node_id, &req.render, None, true)?;
+        record_list_cache_outcome(result.list_cache);
 
         // Step 2: sample `rgba`, cut and encode `context`, then release the composite picture and PNG.
         let crate::engine::RenderResult {
@@ -293,6 +290,10 @@ impl DesignEngine {
 
         drop(list);
         drop(held_png_reservations);
+        crate::perf::count(
+            crate::perf::Counter::PeakRequestBytes,
+            budget.peak_bytes() as u64,
+        );
 
         Ok(InspectReport {
             file: file.to_owned(),

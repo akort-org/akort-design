@@ -131,6 +131,7 @@ pub(super) fn import_fig_inner(
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
 ) -> DesignResult<(AkDesignDocument, AssetStore)> {
+    let _span = crate::perf::span(crate::perf::Stage::KiwiDecode);
     let purpose = match scope {
         Some(_) => ImportPurpose::RenderOnly,
         None => ImportPurpose::Editable,

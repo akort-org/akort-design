@@ -183,6 +183,7 @@ pub fn link_project_with_limits(
     graph: ProjectGraph,
     limits: &DesignLimits,
 ) -> DesignResult<LinkedProject> {
+    let _span = crate::perf::span(crate::perf::Stage::LinkGraph);
     let limits = limits.clamped_to_hard_ceilings();
     let mut alias_tables: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
     for (rel_path, module) in &graph.modules {

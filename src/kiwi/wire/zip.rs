@@ -100,6 +100,7 @@ pub fn read_zip_archive_with_limits(
     budget: &RequestMemoryBudget,
     limits: &DesignLimits,
 ) -> DesignResult<(BTreeMap<String, Vec<u8>>, MemoryReservation)> {
+    let _span = crate::perf::span(crate::perf::Stage::FigZipOpen);
     if bytes.len() > limits.max_fig_input_bytes {
         return Err(DesignError::LimitExceeded {
             limit: "MAX_FIG_INPUT_BYTES",

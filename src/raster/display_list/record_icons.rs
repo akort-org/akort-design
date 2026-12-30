@@ -155,6 +155,7 @@ pub(crate) fn icon_usvg_options() -> usvg::Options<'static> {
 fn icon_font_database() -> Arc<fontdb::Database> {
     static DATABASE: OnceLock<Arc<fontdb::Database>> = OnceLock::new();
     let shared = DATABASE.get_or_init(|| {
+        let _span = crate::perf::span(crate::perf::Stage::FontDbInit);
         let mut db = fontdb::Database::new();
         for bytes in [INTER_FONT_TTF, JETBRAINS_MONO_FONT_TTF] {
             db.load_font_source(fontdb::Source::Binary(Arc::new(bytes)));

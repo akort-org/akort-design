@@ -288,6 +288,7 @@ impl FileSection {
 
     /// Whole-file SHA-256 in STREAM_CHUNK_BYTES chunks.
     pub fn digest(&self) -> DesignResult<FileDigest> {
+        let _span = crate::perf::span(crate::perf::Stage::FileRead);
         self.digest_chunks(|_, _| ())
     }
 

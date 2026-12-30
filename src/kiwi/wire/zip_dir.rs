@@ -574,6 +574,7 @@ impl ZipDirectory {
         budget: &RequestMemoryBudget,
         limits: &DesignLimits,
     ) -> DesignResult<Self> {
+        let _span = crate::perf::span(crate::perf::Stage::FigZipOpen);
         let end = EndRecord::read(file, budget)?;
         let max_entries = limits.max_zip_entries as u64;
         require_within(end.entry_count, max_entries, "MAX_ZIP_ENTRIES")?;

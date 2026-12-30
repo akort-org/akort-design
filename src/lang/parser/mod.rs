@@ -78,6 +78,7 @@ pub(super) fn parse_source_inner(
     limits: &DesignLimits,
     with_syntax: bool,
 ) -> DesignResult<(ParsedModule, Option<ModuleSyntax>)> {
+    let _span = crate::perf::span(crate::perf::Stage::AkdParse);
     let limits = limits.clamped_to_hard_ceilings();
     let tokens = lex_with_limits(source, file, &limits)?;
     let reserved_literals: BTreeSet<String> = tokens

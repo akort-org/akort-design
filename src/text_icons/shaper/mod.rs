@@ -58,6 +58,7 @@ impl Default for CosmicTextShaper {
 
 impl CosmicTextShaper {
     pub fn new() -> Self {
+        let _span = crate::perf::span(crate::perf::Stage::FontDbInit);
         let embedded_bytes = embedded_font_bytes_len();
         Self {
             state: Mutex::new(ShaperState::from_db(
@@ -85,6 +86,7 @@ impl CosmicTextShaper {
         if extra_dirs.is_empty() && env_dirs.is_none() {
             return Self::new();
         }
+        let _span = crate::perf::span(crate::perf::Stage::FontDbInit);
         let mut db = build_embedded_db();
         let fonts = FontDirs::load_with_extra(extra_dirs, env_dirs.as_deref(), &mut db);
         let bytes = embedded_font_bytes_len() + fonts.loaded_bytes;
@@ -132,6 +134,7 @@ impl CosmicTextShaper {
     }
 
     pub fn new_with_budget(budget: RequestMemoryBudget) -> DesignResult<Self> {
+        let _span = crate::perf::span(crate::perf::Stage::FontDbInit);
         let embedded_bytes = embedded_font_bytes_len();
         let reservation = budget.try_reserve(embedded_bytes)?;
         let db = build_embedded_db();
@@ -151,6 +154,7 @@ impl CosmicTextShaper {
 
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_system_fonts() -> Self {
+        let _span = crate::perf::span(crate::perf::Stage::FontDbInit);
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
         db.load_font_data(INTER_FONT_TTF.to_vec());
@@ -174,6 +178,7 @@ impl CosmicTextShaper {
     }
 
     pub fn from_font_bytes_only(fonts: Vec<Vec<u8>>) -> Self {
+        let _span = crate::perf::span(crate::perf::Stage::FontDbInit);
         let (db, retained_bytes, hasher) = build_db_from_font_bytes(fonts);
         Self {
             state: Mutex::new(ShaperState::from_db(
@@ -193,6 +198,7 @@ impl CosmicTextShaper {
         fonts: Vec<Vec<u8>>,
         budget: RequestMemoryBudget,
     ) -> DesignResult<Self> {
+        let _span = crate::perf::span(crate::perf::Stage::FontDbInit);
         let mut total_bytes = 0usize;
         for bytes in &fonts {
             total_bytes =
@@ -234,6 +240,7 @@ impl CosmicTextShaper {
             .state
             .lock()
             .map_err(|_| DesignError::Internal("text shaper mutex poisoned".to_owned()))?;
+        let _span = crate::perf::span(crate::perf::Stage::FontDbInit);
         let byte_len = bytes.len();
         let next_generation = state.next_font_generation()?;
         let reservation = match state.budget.clone() {
@@ -288,6 +295,7 @@ impl CosmicTextShaper {
             .state
             .lock()
             .map_err(|_| DesignError::Internal("text shaper mutex poisoned".to_owned()))?;
+        let _span = crate::perf::span(crate::perf::Stage::TextShape);
         shape_with_state(&mut state, text, max_width, max_height, budget)
     }
 
@@ -339,6 +347,7 @@ impl TextShaper for CosmicTextShaper {
             .state
             .lock()
             .map_err(|_| DesignError::Internal("text shaper mutex poisoned".to_owned()))?;
+        let _span = crate::perf::span(crate::perf::Stage::TextShape);
         let budget = state.budget.clone().unwrap_or_default();
         let shaped = shape_lines(&mut state, text, max_width, max_height, &budget, None)?;
         Ok(shaped.metrics)
@@ -354,6 +363,7 @@ impl TextShaper for CosmicTextShaper {
             .state
             .lock()
             .map_err(|_| DesignError::Internal("text shaper mutex poisoned".to_owned()))?;
+        let _span = crate::perf::span(crate::perf::Stage::TextShape);
         let budget = state.budget.clone().unwrap_or_default();
         shape_with_state(&mut state, text, max_width, max_height, &budget)
     }

@@ -184,6 +184,7 @@ pub fn export_svg_with_budget(
     icons: &dyn IconResolver,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<SvgExportOutput> {
+    let _span = crate::perf::span(crate::perf::Stage::SvgEmit);
     if let Some(page) = doc.pages.iter().find(|p| &p.id == node_id) {
         return export_page_svg(doc, page, resolved, assets, shaper, icons, budget);
     }
@@ -221,6 +222,10 @@ pub fn export_svg_with_budget(
 
     let diagnostics = ctx.diagnostics.into_vec();
     let (svg, res) = assemble_svg_document(width, height, ctx.defs, body, budget)?;
+    crate::perf::count(
+        crate::perf::Counter::PeakRequestBytes,
+        budget.peak_bytes() as u64,
+    );
     Ok(SvgExportOutput {
         svg,
         diagnostics,
@@ -282,6 +287,10 @@ fn export_page_svg(
 
     let diagnostics = ctx.diagnostics.into_vec();
     let (svg, res) = assemble_svg_document(width, height, ctx.defs, body, budget)?;
+    crate::perf::count(
+        crate::perf::Counter::PeakRequestBytes,
+        budget.peak_bytes() as u64,
+    );
     Ok(SvgExportOutput {
         svg,
         diagnostics,

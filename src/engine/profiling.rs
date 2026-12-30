@@ -77,6 +77,10 @@ impl DesignEngine {
 }
 
 #[cfg(test)]
+#[path = "profiling_stage_tests.rs"]
+mod stage_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::{ListCacheMode, ListCacheStatus, RenderRequest};

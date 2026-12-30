@@ -266,6 +266,7 @@ impl DesignEngine {
         peeked: &PeekedManifestSnapshot,
         budget_cap: usize,
     ) -> Result<([u8; 32], FontState), CapabilityDiagnostic> {
+        let _span = crate::perf::span(crate::perf::Stage::CacheKeyHash);
         if has_test_override() {
             return Err(cache_unavailable_diag("noise test override is active"));
         }
@@ -410,13 +411,14 @@ impl DesignEngine {
             emoji: self.emoji_source(req).clone(),
             font_dirs: self.config.font_dirs.clone(),
         };
-        let (mut decode_corrupt, mut decode_limit) = (None, None);
+        let (mut decode_corrupt, mut decode_limit, mut list_commands) = (None, None, 0u64);
         let drawn = render_frame(
             head.frame,
             &opts,
             &assets,
             || {
-                hit.entry.list(&opts.budget).map_err(|err| match err {
+                let _span = crate::perf::span(crate::perf::Stage::CacheDlRead);
+                let list = hit.entry.list(&opts.budget).map_err(|err| match err {
                     ListDecodeError::Limit(e) => {
                         decode_limit = Some(e);
                         DesignError::Render("cached display-list decode exceeded budget".to_owned())
@@ -425,7 +427,9 @@ impl DesignEngine {
                         decode_corrupt = Some(other.to_string());
                         DesignError::Codec(other.to_string())
                     }
-                })
+                })?;
+                list_commands = list.commands.len() as u64;
+                Ok(list)
             },
             &|| head.halo_pad,
         )
@@ -467,6 +471,7 @@ impl DesignEngine {
         );
         extend_diagnostics_dedup(&mut output.diagnostics, head.load_diagnostics.clone());
 
+        crate::perf::count(crate::perf::Counter::DisplayListCommands, list_commands);
         let artifact = head.artifact.clone();
         Ok(Drawn {
             result: RenderResult {

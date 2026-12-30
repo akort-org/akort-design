@@ -92,6 +92,10 @@ impl DrawnFrame {
     pub(crate) fn into_output(self, budget: &RequestMemoryBudget) -> DesignResult<RasterOutput> {
         let (png_bytes, png_res) = encode_rgba_png_deterministic_budgeted(&self.image, budget)?;
         let png_sha256 = hex::encode(Sha256::digest(&png_bytes));
+        crate::perf::count(
+            crate::perf::Counter::PeakRequestBytes,
+            budget.peak_bytes() as u64,
+        );
         Ok(RasterOutput {
             image: self.image,
             png_bytes,
@@ -361,11 +365,19 @@ impl Rasterizer<'_> {
             })
         };
         let record_and_show = || {
-            let Some(tap) = tap else {
-                return record(None).map(|(list, _)| list);
+            let _span = crate::perf::span(crate::perf::Stage::DisplayListRecord);
+            let list = match tap {
+                None => record(None)?.0,
+                Some(tap) => {
+                    let (list, _) = record(Some(&*tap))?;
+                    tap.recorded(head, &list, halo_pad(), outside());
+                    list
+                }
             };
-            let (list, _) = record(Some(&*tap))?;
-            tap.recorded(head, &list, halo_pad(), outside());
+            crate::perf::count(
+                crate::perf::Counter::DisplayListCommands,
+                list.commands.len() as u64,
+            );
             Ok(list)
         };
         render_frame(head, opts, self.assets, record_and_show, &halo_pad)

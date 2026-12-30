@@ -190,6 +190,7 @@ pub fn encode_rgba_png_deterministic_budgeted(
     rgba: &RgbaImage,
     budget: &RequestMemoryBudget,
 ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+    let _span = crate::perf::span(crate::perf::Stage::PngEncode);
     const STREAM_CHUNK: usize = 32 * 1024;
     const FLATE2_WRITER_BUF_BYTES: usize = 32 * 1024;
     const PNG_COMPRESSOR_SCRATCH_BYTES: usize = 512 * 1024;

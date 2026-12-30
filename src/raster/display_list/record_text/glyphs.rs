@@ -204,6 +204,7 @@ pub(super) fn outline_run_glyphs(
     face: &FontFaceData,
     run: &ShapedGlyphRun,
 ) -> Result<Vec<Option<PathData>>, String> {
+    let _span = crate::perf::span(crate::perf::Stage::GlyphOutline);
     let face_index = if face.face_index != 0 {
         face.face_index
     } else {
@@ -593,6 +594,15 @@ pub(super) fn record_preserved_glyphs(
     let mut emoji_cache = EmojiCache::new();
     let mut styled_glyphs = Vec::new();
     let mut layers = DecorationLayers::default();
+    let outline_span = (crate::perf::is_active()
+        && if glyphs.is_empty() {
+            glyph_blobs.iter().any(|&b| !ctx.has_cached_glyph_blob(b))
+        } else {
+            glyphs
+                .iter()
+                .any(|g| !ctx.has_cached_glyph_blob(g.commands_blob))
+        })
+    .then(|| crate::perf::span(crate::perf::Stage::GlyphOutline));
 
     for (idx, glyph) in glyphs.iter().enumerate() {
         let has_pos = glyph.position_x.is_some() || glyph.position_y.is_some();
@@ -725,6 +735,7 @@ pub(super) fn record_preserved_glyphs(
             }
         }
     }
+    drop(outline_span);
     // Glyphs that are all blank are complete; only unreadable ones have to be shaped again.
     if drawn == 0 && unreadable {
         return Ok(false);

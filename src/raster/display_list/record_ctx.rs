@@ -624,6 +624,10 @@ impl<'a> RecordContext<'a> {
         Ok(self.retained_font(face_id))
     }
 
+    pub(crate) fn has_cached_glyph_blob(&self, blob_idx: u32) -> bool {
+        self.glyph_blob_index_cache.contains_key(&blob_idx)
+    }
+
     pub(crate) fn decode_and_cache_glyph_blob(
         &mut self,
         preserved: &PreservedFigData,

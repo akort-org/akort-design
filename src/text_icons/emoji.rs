@@ -295,6 +295,7 @@ impl EmojiFonts {
     }
 
     fn load(key: &EmojiCacheKey, budget: &RequestMemoryBudget) -> DesignResult<Self> {
+        let _span = crate::perf::span(crate::perf::Stage::FontDbInit);
         match &key.source {
             EmojiSource::FontFile(path) => Self::from_font_file(path, budget),
             EmojiSource::Auto | EmojiSource::Apple | EmojiSource::Noto => {

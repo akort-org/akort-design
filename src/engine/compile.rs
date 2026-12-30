@@ -165,13 +165,18 @@ impl DesignEngine {
         self.tx.with_read_lock(|| {
             let peeked = self.peek_manifest_under_fence()?;
             let effective_budget = Self::effective_budget(budget, &peeked.effective_limits);
-            self.compile_fig_artifact_with_peeked(
+            let compiled = self.compile_fig_artifact_with_peeked(
                 file,
                 overlay,
                 viewport,
                 &effective_budget,
                 &peeked,
-            )
+            )?;
+            crate::perf::count(
+                crate::perf::Counter::PeakRequestBytes,
+                effective_budget.peak_bytes() as u64,
+            );
+            Ok(compiled)
         })
     }
 

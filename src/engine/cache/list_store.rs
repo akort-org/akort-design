@@ -127,6 +127,7 @@ pub(crate) fn lookup_list_entry_with(
     program_identity: Result<[u8; 32], String>,
     emoji_fingerprint: impl FnOnce() -> DesignResult<String>,
 ) -> LookupOutcome {
+    let _span = crate::perf::span(crate::perf::Stage::CacheDlRead);
     if has_test_override() {
         return LookupOutcome::Unavailable(cache_unavailable_diag("noise test override is active"));
     }
@@ -284,6 +285,7 @@ pub(crate) fn store_list_entry_with(
     target_bytes: u64,
     now_nanos: i128,
 ) -> StoreOutcome {
+    let _span = crate::perf::span(crate::perf::Stage::CacheDlWrite);
     if has_test_override() {
         return StoreOutcome::Unavailable(cache_unavailable_diag("noise test override is active"));
     }

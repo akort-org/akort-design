@@ -13,6 +13,8 @@ pub mod contrast;
 pub mod dedup;
 pub mod rules;
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ir::{AkDesignDocument, LintIssue, LintSeverity, ProjectSourceIndex, ResolvedView};
@@ -29,7 +31,7 @@ pub use dedup::{
     is_valid_kebab_name, lint_duplicates, to_kebab_case,
 };
 pub use rules::{
-    ALL_RULE_IDS, LintConfig, LintPreset, OPENPENCIL_RULE_IDS, OverlapAnalysis,
+    ALL_RULE_IDS, LintConfig, LintPreset, OPENPENCIL_RULE_IDS, OverlapAnalysis, OverlapGroup,
     RULE_CONSISTENT_RADIUS, RULE_CONSISTENT_SPACING, RULE_CONSISTENT_TYPOGRAPHY,
     RULE_GRADIENT_INTERPOLATION_NOT_DRAWN, RULE_MAX_NESTING_DEPTH, RULE_MIN_TEXT_SIZE,
     RULE_NO_DETACHED_OPACITY, RULE_NO_DUPLICATE_SUBTREE, RULE_NO_EMPTY_FRAMES,
@@ -55,6 +57,9 @@ pub struct LintReport {
     pub warning_count: usize,
     /// Number of issues with [`LintSeverity::Info`].
     pub info_count: usize,
+    /// Overlapping pairs by authored parent, for text output only; the pairs are all in `issues`.
+    #[serde(skip)]
+    pub overlap_groups: Vec<OverlapGroup>,
 }
 
 impl LintReport {
@@ -104,7 +109,15 @@ pub fn lint_view(
             .then_with(|| a.fix_hint.cmp(&b.fix_hint))
     });
 
-    let issues = merge_repeats(issues);
+    let merged = merge_repeats(issues);
+    let index: BTreeMap<&str, usize> = merged
+        .iter()
+        .enumerate()
+        .filter(|(_, (issue, _))| issue.rule == RULE_NO_OVERLAPPING_SIBLINGS)
+        .map(|(at, (issue, _))| (issue.message.as_str(), at))
+        .collect();
+    let overlap_groups = rules::overlap_groups(doc, resolved, source_index, &overlaps, &index);
+    let issues: Vec<LintIssue> = merged.into_iter().map(with_count).collect();
 
     let mut error_count = 0usize;
     let mut warning_count = 0usize;
@@ -123,11 +136,12 @@ pub fn lint_view(
         error_count,
         warning_count,
         info_count,
+        overlap_groups,
     }
 }
 
-/// Reports what every occurrence of one authored node repeats once, with the count in the message.
-fn merge_repeats(sorted: Vec<LintIssue>) -> Vec<LintIssue> {
+/// Counts what every occurrence of one authored node repeats.
+fn merge_repeats(sorted: Vec<LintIssue>) -> Vec<(LintIssue, usize)> {
     let mut merged: Vec<(LintIssue, usize)> = Vec::with_capacity(sorted.len());
     for issue in sorted {
         match merged.last_mut() {
@@ -135,11 +149,12 @@ fn merge_repeats(sorted: Vec<LintIssue>) -> Vec<LintIssue> {
             _ => merged.push((issue, 1)),
         }
     }
-    let with_count = |(mut issue, count): (LintIssue, usize)| {
-        if count > 1 {
-            issue.message.push_str(&format!(" ({count} occurrences)"));
-        }
-        issue
-    };
-    merged.into_iter().map(with_count).collect()
+    merged
+}
+
+fn with_count((mut issue, count): (LintIssue, usize)) -> LintIssue {
+    if count > 1 {
+        issue.message.push_str(&format!(" ({count} occurrences)"));
+    }
+    issue
 }

@@ -60,7 +60,7 @@ akort-design check card.akd
 | `--lossless` | Allow things that imports may contain but strict authoring forbids, such as missing ids. |
 | `--font-dir DIR` | See [Fonts and emoji](#fonts-and-emoji). |
 
-- After the totals, `check` lists every finding about correctness in full, then counts the [style hints](#lint) per rule with a few examples. `lint --all` lists them all.
+- After the totals, `check` lists the findings about correctness, then counts the [style hints](#lint) per rule with a few examples. Three or more overlapping pairs under one parent take one line. `lint --all` lists everything.
 - Warnings alone exit with 0. Errors, including lint errors such as `wcag-contrast`, exit with 1 or 3.
 - Unknown icon names and malformed path data are errors. With `--lossless`, they are only warnings on nodes with a `.fig` id such as `1:2`.
 - Overrides, `bind` fields, and tokens that have no effect are also errors. In content imported from a `.fig`, you get one warning per kind instead.
@@ -168,7 +168,7 @@ akort-design fmt card.akd
 
 ### lint
 
-List the lint findings: first those about correctness, in full, then a summary of the style hints.
+List the lint findings: first those about correctness, then a summary of the style hints.
 
 ```bash
 akort-design lint card.akd --preset recommended
@@ -177,7 +177,7 @@ akort-design lint card.akd --preset recommended
 | Flag | Meaning |
 | --- | --- |
 | `--preset` | `all` (default); `recommended`: everything except `no-hidden-layers`; `strict`: treats warnings as errors; `accessibility` or `a11y`: only contrast, text size, touch target, and zero size |
-| `--all` | List every style hint instead of a summary. |
+| `--all` | List every overlapping pair and style hint instead of a summary. |
 | `--fix` | Apply safe fixes to the source files. Can't be combined with matrix flags. |
 | `--font-dir DIR` | See [Fonts and emoji](#fonts-and-emoji). |
 | Theme, viewport, matrix flags | See [Theme and viewport flags](#theme-and-viewport-flags). |
@@ -185,6 +185,7 @@ akort-design lint card.akd --preset recommended
 - Style hints come from `pixel-perfect`, `consistent-spacing`, `consistent-radius`, and `consistent-typography`. They are warnings like any other: they count in the totals, and `--preset strict` turns them into errors, which are always listed in full. `--json` always contains every finding.
 - Style hints are about values you wrote. Hugged, filled, and scaled sizes, positions set by auto-layout, pills and circles, and an inner radius equal to the outer radius minus the inset aren't reported.
 - A value is reported once, on the node that states it. If components repeat it, the message ends with the number of occurrences. Overlapping siblings are reported once per pair of nodes in the same way; `overlaps` in `--json` has each occurrence.
+- If one parent has three or more overlapping pairs, the text output shows one line for them, with two examples. A note says when the overlap check reached its limit; the overlap counts are then minimums.
 - `--fix` covers `pixel-perfect`, `consistent-spacing`, `consistent-radius`, `consistent-typography`, `no-hardcoded-colors`, and `no-detached-opacity`. Fix other findings, and values set in an instance override, by hand.
 - Exits with 1 if there are any errors.
 - `--json`: `{issues[{rule, severity, node_id, file, line, message, fix_hint}], overlaps, error_count, warning_count, info_count}`; with `--fix` `{file, ops_count, plan, commit}`.

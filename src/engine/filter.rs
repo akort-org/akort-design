@@ -419,6 +419,8 @@ pub(super) fn filter_lint_report(
             .as_deref()
             .is_some_and(|nid| lint_keys.contains(nid))
     });
+    // Their positions point into the unfiltered issues.
+    report.overlap_groups.clear();
     filter_overlap_analysis(&mut report.overlaps, overlap_keys);
 
     let mut errors = 0usize;

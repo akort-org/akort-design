@@ -103,3 +103,63 @@ fn json_and_a_clean_file_have_no_summary() {
     let clean = run_akort_ok(&["--root", root, "check", "clean.akdesign"]).stdout;
     assert_eq!(clean, "OK `clean.akdesign`: 0 errors, 0 warnings, 0 info\n");
 }
+
+/// `count` stacked layers in a component that two instances show, so that every pair overlaps.
+fn stacked(count: usize) -> String {
+    let layers: String = (0..count)
+        .map(|at| {
+            format!(
+                "    rect \"Layer {at} of art\" id=\"cover.l{at}\" x=0 y=0 w=40 h=40 fill=#000000\n"
+            )
+        })
+        .collect();
+    format!(
+        "design \"D\" version=1 {{\n  component \"Cover\" id=\"cover\" x=0 y=0 w=40 h=40 {{\n{layers}  }}\n  artboard \"Screen\" id=\"screen\" x=0 y=100 w=200 h=100 fill=#ffffff {{\n    instance \"A\" id=\"use.a\" component=\"cover\" x=0 y=0\n    instance \"B\" id=\"use.b\" component=\"cover\" x=60 y=0\n  }}\n}}\n"
+    )
+}
+
+#[test]
+fn crowded_overlaps_are_one_line_per_parent_in_text_only() {
+    let dir = TempDir::new().expect("tempdir");
+    write_file(dir.path(), "d.akdesign", stacked(4).as_bytes());
+    let root = dir.path().to_str().expect("UTF-8 root");
+    let run = |args: &[&str]| run_akort_ok(&[&["--root", root], args].concat()).stdout;
+    let group = "[no-overlapping-siblings] Warning: 4 children of `Cover` overlap (6 pairs) (d.akdesign:2)\n";
+    for command in ["check", "lint"] {
+        let text = run(&[command, "d.akdesign"]);
+        assert!(text.contains(group), "{text}");
+        assert_eq!(text.matches("Siblings `").count(), 2, "{text}");
+        assert!(text.contains(" --all` to list every overlap"), "{text}");
+        assert!(!text.contains("Note:"), "{text}");
+    }
+    let all = run(&["lint", "d.akdesign", "--all"]);
+    assert_eq!(all.matches("Warning: Siblings `").count(), 6, "{all}");
+    assert!(!all.contains("children of"), "{all}");
+
+    let json = run(&["--json", "lint", "d.akdesign"]);
+    let report: Value = serde_json::from_str(&json).expect("JSON");
+    let issues = report["issues"].as_array().expect("issues");
+    let pairs = issues
+        .iter()
+        .filter(|issue| issue["rule"] == "no-overlapping-siblings");
+    assert_eq!(pairs.count(), 6);
+    assert_eq!(report["warning_count"], issues.len());
+    assert!(report.get("overlap_groups").is_none(), "{json}");
+}
+
+#[test]
+fn a_cut_overlap_check_says_that_its_counts_are_minimums() {
+    let dir = TempDir::new().expect("tempdir");
+    write_file(dir.path(), "d.akdesign", stacked(40).as_bytes());
+    let root = dir.path().to_str().expect("UTF-8 root");
+    for args in [
+        &["check", "d.akdesign"][..],
+        &["lint", "d.akdesign"],
+        &["lint", "d.akdesign", "--all"],
+    ] {
+        let text = run_akort_ok(&[&["--root", root], args].concat()).stdout;
+        let note = "Note: the overlap check stopped at its limit (500 reports)";
+        assert_eq!(text.matches(note).count(), 1, "{text}");
+        assert!(text.contains("counts are minimums"), "{text}");
+    }
+}

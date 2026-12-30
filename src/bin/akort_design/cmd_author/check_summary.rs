@@ -2,35 +2,88 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use akort_design::ir::{LintIssue, LintSeverity};
-use akort_design::lint::is_style_rule;
+use akort_design::lint::{LintReport, OverlapGroup, is_style_rule};
 
 use crate::args::ParsedCmd;
 use crate::io_util::shell_quote;
 
-const EXAMPLES_PER_RULE: usize = 2;
+/// Examples under a line that stands for several findings.
+const EXAMPLES: usize = 2;
+/// Overlapping pairs under one parent from which one line stands for all of them.
+const GROUPED_PAIRS: usize = 3;
 
-/// Correctness findings in full, then the style hints: per rule, or one by one with `show_all`.
-pub(super) fn findings_report(issues: &[LintIssue], show_all: bool, all_command: &str) -> String {
+/// Correctness findings with crowded overlaps grouped, then the style hints per rule; `show_all` lists all one by one.
+pub(super) fn findings_report(report: &LintReport, show_all: bool, all_command: &str) -> String {
     // A style finding that fails the run, as with `--preset strict`, is never only counted.
-    let (hints, findings): (Vec<&LintIssue>, Vec<&LintIssue>) = issues
-        .iter()
-        .partition(|issue| is_style_rule(&issue.rule) && issue.severity != LintSeverity::Error);
+    let is_hint =
+        |issue: &LintIssue| is_style_rule(&issue.rule) && issue.severity != LintSeverity::Error;
+    let crowded = report.overlap_groups.iter();
+    let crowded = crowded.filter(|group| !show_all && group.issues.len() >= GROUPED_PAIRS);
+    let group_of: BTreeMap<usize, &OverlapGroup> = crowded
+        .flat_map(|group| group.issues.iter().map(move |&at| (at, group)))
+        .collect();
     let mut out = String::new();
-    for issue in findings {
-        write_issue(&mut out, issue);
+    for (at, issue) in report.issues.iter().enumerate() {
+        match group_of.get(&at) {
+            Some(group) if group.issues[0] == at => write_group(&mut out, report, group),
+            Some(_) => {}
+            None if is_hint(issue) => {}
+            None => write_issue(&mut out, issue),
+        }
     }
-    if hints.is_empty() {
-        return out;
+    if report.overlaps.truncated {
+        let _ = writeln!(
+            out,
+            "Note: the overlap check stopped at its limit ({} reports), so the overlap and overflow counts are minimums",
+            report.overlaps.reports.len()
+        );
     }
+    let hints: Vec<&LintIssue> = report.issues.iter().filter(|i| is_hint(i)).collect();
     if show_all {
         for issue in hints {
             write_issue(&mut out, issue);
         }
         return out;
     }
+    write_hints(&mut out, &hints);
+    let hidden = match (group_of.is_empty(), hints.is_empty()) {
+        (true, true) => return out,
+        (true, false) => "style hint",
+        (false, true) => "overlap",
+        (false, false) => "overlap and style hint",
+    };
+    let _ = writeln!(out, "Run `{all_command}` to list every {hidden}");
+    out
+}
 
+fn write_group(out: &mut String, report: &LintReport, group: &OverlapGroup) {
+    let pairs: Vec<&LintIssue> = group.issues.iter().map(|&at| &report.issues[at]).collect();
+    let _ = writeln!(
+        out,
+        "[{}] {:?}: {} children of `{}` overlap ({} pairs){}",
+        pairs[0].rule,
+        pairs[0].severity,
+        group.children,
+        group.parent,
+        pairs.len(),
+        location(group.file.as_deref(), group.line)
+    );
+    for pair in pairs.iter().take(EXAMPLES) {
+        write_example(out, pair);
+    }
+}
+
+fn write_example(out: &mut String, issue: &LintIssue) {
+    let place = location(issue.file.as_deref(), issue.line);
+    let _ = writeln!(out, "         {}{place}", issue.message);
+}
+
+fn write_hints(out: &mut String, hints: &[&LintIssue]) {
+    if hints.is_empty() {
+        return;
+    }
     let mut by_rule: BTreeMap<&str, Vec<&LintIssue>> = BTreeMap::new();
-    for issue in &hints {
+    for issue in hints {
         by_rule.entry(&issue.rule).or_default().push(issue);
     }
     let mut rules: Vec<(&str, Vec<&LintIssue>)> = by_rule.into_iter().collect();
@@ -39,12 +92,10 @@ pub(super) fn findings_report(issues: &[LintIssue], show_all: bool, all_command:
     let _ = writeln!(out, "Style hints: {}", hints.len());
     for (rule, issues) in rules {
         let _ = writeln!(out, "  {:>5}  {rule}", issues.len());
-        for issue in issues.iter().take(EXAMPLES_PER_RULE) {
-            let _ = writeln!(out, "         {}{}", issue.message, location(issue));
+        for issue in issues.iter().take(EXAMPLES) {
+            write_example(out, issue);
         }
     }
-    let _ = writeln!(out, "Run `{all_command}` to list every style hint");
-    out
 }
 
 fn write_issue(out: &mut String, issue: &LintIssue) {
@@ -54,12 +105,12 @@ fn write_issue(out: &mut String, issue: &LintIssue) {
         issue.rule,
         issue.severity,
         issue.message,
-        location(issue)
+        location(issue.file.as_deref(), issue.line)
     );
 }
 
-fn location(issue: &LintIssue) -> String {
-    match (&issue.file, issue.line) {
+fn location(file: Option<&str>, line: Option<u32>) -> String {
+    match (file, line) {
         (Some(file), Some(line)) => format!(" ({file}:{line})"),
         (Some(file), None) => format!(" ({file})"),
         _ => String::new(),
@@ -119,8 +170,16 @@ mod tests {
     }
 
     fn report(issues: &[LintIssue], show_all: bool) -> Vec<String> {
-        let report = findings_report(issues, show_all, "LINT");
-        report.lines().map(|line| line.trim().to_owned()).collect()
+        let report = LintReport {
+            issues: issues.to_vec(),
+            ..LintReport::default()
+        };
+        lines(&report, show_all)
+    }
+
+    fn lines(report: &LintReport, show_all: bool) -> Vec<String> {
+        let text = findings_report(report, show_all, "LINT");
+        text.lines().map(|line| line.trim().to_owned()).collect()
     }
 
     fn mixed() -> Vec<LintIssue> {
@@ -159,6 +218,59 @@ mod tests {
         assert_eq!(lines.len(), 6);
         assert_eq!(lines[0], "[some-new-rule] Warning: real (a.akd:3)");
         assert_eq!(lines[4], "[consistent-radius] Warning: r3 (a.akd:3)");
+    }
+
+    /// A real finding, then `pairs` overlaps under one parent.
+    fn overlapping(pairs: usize) -> LintReport {
+        let warning = LintSeverity::Warning;
+        let mut issues = vec![issue("some-new-rule", warning, "real")];
+        let pair = |at| issue("no-overlapping-siblings", warning, &format!("pair {at}"));
+        issues.extend((0..pairs).map(pair));
+        LintReport {
+            overlap_groups: vec![OverlapGroup {
+                parent: "Cover".to_owned(),
+                file: Some("c.akd".to_owned()),
+                line: Some(7),
+                children: 3,
+                issues: (1..=pairs).collect(),
+            }],
+            issues,
+            ..LintReport::default()
+        }
+    }
+
+    #[test]
+    fn three_overlapping_pairs_of_a_parent_are_one_line() {
+        assert_eq!(
+            lines(&overlapping(3), false),
+            [
+                "[some-new-rule] Warning: real (a.akd:3)",
+                "[no-overlapping-siblings] Warning: 3 children of `Cover` overlap (3 pairs) (c.akd:7)",
+                "pair 0 (a.akd:3)",
+                "pair 1 (a.akd:3)",
+                "Run `LINT` to list every overlap",
+            ]
+        );
+        let two = lines(&overlapping(2), false);
+        assert_eq!(two.len(), 3, "{two:?}");
+        assert!(two[1..].iter().all(|line| line.contains("Warning: pair")));
+        let all = lines(&overlapping(3), true);
+        assert_eq!(all.len(), 4, "{all:?}");
+        assert!(all[1..].iter().all(|line| line.contains("Warning: pair")));
+    }
+
+    #[test]
+    fn a_truncated_overlap_check_is_announced_in_both_forms() {
+        let mut report = overlapping(3);
+        for show_all in [false, true] {
+            report.overlaps.truncated = false;
+            let complete = lines(&report, show_all);
+            assert!(!complete.iter().any(|line| line.starts_with("Note:")));
+            report.overlaps.truncated = true;
+            let cut = lines(&report, show_all);
+            assert_eq!(cut.len(), complete.len() + 1, "{cut:?}");
+            assert!(cut.iter().any(|line| line.contains("counts are minimums")));
+        }
     }
 
     #[test]

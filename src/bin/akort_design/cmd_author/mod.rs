@@ -106,7 +106,7 @@ fn run_check(cmd: &ParsedCmd) -> DesignResult<u8> {
             r.lint.warning_count, r.lint.info_count
         );
         let lint = lint_command(cmd, None);
-        print!("{}", findings_report(&r.lint.issues, false, &lint));
+        print!("{}", findings_report(&r.lint, false, &lint));
     }
     Ok(0)
 }
@@ -413,7 +413,7 @@ fn run_lint(cmd: &ParsedCmd) -> DesignResult<u8> {
         print_json(&r)?;
     } else {
         let command = lint_command(cmd, cmd.opt("--preset"));
-        print!("{}", findings_report(&r.issues, cmd.has("--all"), &command));
+        print!("{}", findings_report(&r, cmd.has("--all"), &command));
         println!(
             "Lint `{rel}`: {} error(s), {} warning(s), {} info",
             r.error_count, r.warning_count, r.info_count

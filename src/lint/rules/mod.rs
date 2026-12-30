@@ -22,9 +22,11 @@ use crate::limits::{MAX_OVERLAP_CHECKS, MAX_OVERLAP_REPORTS};
 
 pub(crate) use checks::run_rules;
 pub(crate) use ignored_input::ignored_input_issues;
+pub(crate) use overlap::overlap_groups;
 use overlap::sibling_overlap_issues;
 pub use overlap::{
-    OverlapAnalysis, detect_overlaps, detect_overlaps_scoped, detect_overlaps_scoped_with_limits,
+    OverlapAnalysis, OverlapGroup, detect_overlaps, detect_overlaps_scoped,
+    detect_overlaps_scoped_with_limits,
 };
 pub use style::{STYLE_RULE_IDS, is_style_rule};
 pub(crate) use style::{StyleChecker, StyleFix};

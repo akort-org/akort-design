@@ -9,7 +9,9 @@ use crate::ir::{
 };
 use crate::limits::DesignLimits;
 
-use super::{LintConfig, RULE_NO_OVERLAPPING_SIBLINGS, RULE_NO_PARENT_OVERFLOW, make_issue};
+use super::{
+    LintConfig, RULE_NO_OVERLAPPING_SIBLINGS, RULE_NO_PARENT_OVERFLOW, make_issue, node_location,
+};
 
 /// Sibling overlap and parent-overflow findings produced by [`detect_overlaps`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -340,15 +342,15 @@ pub fn detect_overlaps_scoped_with_limits(
     analysis
 }
 
-/// One issue per overlap; those of one authored pair are equal, so that the report merges and counts them.
-pub(super) fn sibling_overlap_issues(
-    doc: &AkDesignDocument,
-    resolved: &ResolvedView,
-    source_index: Option<&ProjectSourceIndex>,
-    config: &LintConfig,
-    overlaps: &OverlapAnalysis,
-) -> Vec<LintIssue> {
-    let mut pairs: BTreeMap<[Option<&NodeId>; 3], Vec<&OverlapReport>> = BTreeMap::new();
+/// The authored parent, then the two authored nodes in order.
+type AuthoredPair<'a> = [Option<&'a NodeId>; 3];
+
+/// The sibling overlaps of every authored pair.
+fn sibling_pairs<'a>(
+    resolved: &'a ResolvedView,
+    overlaps: &'a OverlapAnalysis,
+) -> BTreeMap<AuthoredPair<'a>, Vec<&'a OverlapReport>> {
+    let mut pairs: BTreeMap<AuthoredPair<'a>, Vec<&'a OverlapReport>> = BTreeMap::new();
     let reports = overlaps.reports.iter();
     for report in reports.filter(|report| report.kind == "sibling-overlap") {
         let a = resolved.instances.get(&report.a);
@@ -368,32 +370,93 @@ pub(super) fn sibling_overlap_issues(
             .or_default()
             .push(report);
     }
+    pairs
+}
 
+fn pair_message(reports: &[&OverlapReport]) -> String {
+    let areas = reports.iter().map(|report| report.intersection_area);
+    let largest = areas.clone().fold(0.0_f32, f32::max);
+    let smallest = areas.fold(f32::INFINITY, f32::min);
+    let up_to = if largest - smallest > 0.05 {
+        "up to "
+    } else {
+        ""
+    };
+    format!(
+        "Siblings `{}` and `{}` overlap by {up_to}{largest:.1}px²",
+        reports[0].a, reports[0].b
+    )
+}
+
+/// One issue per overlap; those of one authored pair are equal, so that the report merges and counts them.
+pub(super) fn sibling_overlap_issues(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    source_index: Option<&ProjectSourceIndex>,
+    config: &LintConfig,
+    overlaps: &OverlapAnalysis,
+) -> Vec<LintIssue> {
     let mut issues = Vec::with_capacity(overlaps.reports.len());
-    for reports in pairs.values() {
-        let areas = reports.iter().map(|report| report.intersection_area);
-        let largest = areas.clone().fold(0.0_f32, f32::max);
-        let smallest = areas.fold(f32::INFINITY, f32::min);
-        let up_to = if largest - smallest > 0.05 {
-            "up to "
-        } else {
-            ""
-        };
-        let first = reports[0];
-        let node = resolved.instances.get(&first.a);
+    for reports in sibling_pairs(resolved, overlaps).values() {
+        let node = resolved.instances.get(&reports[0].a);
         let issue = make_issue(
             RULE_NO_OVERLAPPING_SIBLINGS,
             config.effective_severity(LintSeverity::Warning),
             node.map(|inst| &inst.source_node_id),
             doc,
             source_index,
-            format!(
-                "Siblings `{}` and `{}` overlap by {up_to}{largest:.1}px²",
-                first.a, first.b
-            ),
+            pair_message(reports),
             Some("Adjust positions or enable auto-layout spacing to separate siblings".to_owned()),
         );
         issues.extend(std::iter::repeat_n(issue, reports.len()));
     }
     issues
+}
+
+/// The overlapping pairs under one authored parent, for reports that summarize them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlapGroup {
+    /// Name of the authored parent.
+    pub parent: String,
+    /// File of the authored parent.
+    pub file: Option<String>,
+    /// Line of the authored parent.
+    pub line: Option<u32>,
+    /// Number of authored children that overlap a sibling.
+    pub children: usize,
+    /// Positions of the issues of the pairs in [`crate::lint::LintReport::issues`].
+    pub issues: Vec<usize>,
+}
+
+/// Groups the overlap issues by authored parent; `index` finds the issue of a pair by its message without a count.
+pub(crate) fn overlap_groups(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    source_index: Option<&ProjectSourceIndex>,
+    overlaps: &OverlapAnalysis,
+    index: &BTreeMap<&str, usize>,
+) -> Vec<OverlapGroup> {
+    let mut parents: BTreeMap<&NodeId, (BTreeSet<Option<&NodeId>>, Vec<usize>)> = BTreeMap::new();
+    for ([parent, a, b], reports) in sibling_pairs(resolved, overlaps) {
+        if let Some(parent) = parent
+            && let Some(&issue) = index.get(pair_message(&reports).as_str())
+        {
+            let (children, issues) = parents.entry(parent).or_default();
+            children.extend([a, b]);
+            issues.push(issue);
+        }
+    }
+    let group = |(id, (children, mut issues)): (&NodeId, (BTreeSet<_>, Vec<usize>))| {
+        issues.sort_unstable();
+        let (file, line) = node_location(doc, id, source_index);
+        let name = doc.nodes.get(id).map(|node| node.name.clone());
+        OverlapGroup {
+            parent: name.unwrap_or_else(|| id.as_str().to_owned()),
+            file,
+            line,
+            children: children.len(),
+            issues,
+        }
+    };
+    parents.into_iter().map(group).collect()
 }

@@ -267,3 +267,85 @@ fn a_mask_cuts_the_layers_behind_it() {
     let covered = ["layer `Curtain` covers it"];
     assert_fails(&[text("#000000"), cut([0, 0, 200, 60])], &covered);
 }
+
+/// A round window whose top left corner is cut off up to about (58, 58) from its own corner.
+fn round_window(children: &str) -> String {
+    format!(
+        "frame \"Window\" id=\"window\" x=0 y=0 w=200 h=200 radius=100 clip=true {{\n{children}\n}}"
+    )
+}
+
+/// A round mask of the same outline before `children`.
+fn round_mask(kind: &str, children: &str) -> String {
+    let mask = rect(
+        "Stencil",
+        [0, 0, 200, 200],
+        &format!("radius=100 fill=#000000 mask={kind}"),
+    );
+    format!("frame \"Cut\" id=\"cut\" x=0 y=0 w=200 h=200 {{\n{mask}\n{children}\n}}")
+}
+
+#[test]
+fn text_in_the_cut_off_corner_of_a_clip_or_a_mask_is_not_judged() {
+    let corner = text_at(2, 2, "#ffffff").replace("Readable text", "Ab");
+    let corner = corner.replace("w=92", "w=17");
+    assert_passes(&[round_window(&corner)]);
+    assert_passes(&[round_mask("alpha", &corner)]);
+    assert_passes(&[round_mask("vector", &corner)]);
+    let turned = "frame \"Window\" id=\"window\" x=100 y=50 w=100 h=100 rotation=45 clip=true {\n}";
+    let beside = turned.replace("{\n}", &format!("{{\n{}\n}}", text_at(-90, -40, "#ffffff")));
+    assert_passes(&[beside]);
+}
+
+#[test]
+fn partly_clipped_text_is_judged_on_what_shows() {
+    let edge = |color: &str| text_at(20, 20, color);
+    for cut in [round_window, |inner: &str| round_mask("alpha", inner)] {
+        assert_fails(&[cut(&edge("#ffffff"))], &["bg #ffffff"]);
+        assert_passes(&[cut(&edge("#000000"))]);
+    }
+    // Only the dark fill of the window lies behind the letters that show.
+    let dark = |inner: &str| round_window(inner).replace("clip=true", "clip=true fill=#111111");
+    assert_passes(&[dark(&edge("#ffffff"))]);
+    assert_fails(&[dark(&edge("#222222"))], &["bg #111111"]);
+}
+
+#[test]
+fn a_mask_without_a_plain_outline_never_makes_an_error() {
+    let star = "star \"Stencil\" id=\"stencil\" x=0 y=0 w=200 h=60 fill=#000000 mask=alpha";
+    let cut = group(
+        "Cut",
+        "",
+        &format!("{star}\n{}", text_at(20, 20, "#ffffff")),
+    );
+    assert_undetermined(&[cut], &["mask", "layer `Stencil`"]);
+}
+
+#[test]
+fn a_translucent_layer_that_causes_the_failure_is_named() {
+    let hint = |found: &[LintIssue]| found[0].fix_hint.clone().unwrap_or_default();
+    let veil = rect("Veil", COVER, "fill=#000000cc");
+    let faint = rect("Tint", COVER, "fill=#00000008");
+    let nested = group("Overlay", "", &veil.replace("x=20 y=20", "x=0 y=0"));
+    for above in [
+        vec![veil.clone()],
+        vec![nested],
+        vec![
+            faint.clone(),
+            veil.clone(),
+            faint.clone().replace("Tint", "Top").replace("tint", "top"),
+        ],
+    ] {
+        let found = on_white(&[vec![text("#000000")], above].concat());
+        assert_issue(&found, LintSeverity::Error, &["layer `Veil`"]);
+        assert!(hint(&found).contains("move `Veil` away"), "{found:?}");
+    }
+    // Light grey on white fails without the tint as well.
+    let found = on_white(&[text("#dddddd"), faint]);
+    assert_issue(&found, LintSeverity::Error, &["bg #"]);
+    assert!(!found[0].message.contains("layer"), "{found:?}");
+    assert!(hint(&found).starts_with("Adjust foreground"), "{found:?}");
+    // The group that fades the text is no layer above it.
+    let faded = group("Faded", "opacity=0.3", &text_at(20, 20, "#000000"));
+    assert!(hint(&on_white(&[faded])).starts_with("Adjust foreground"));
+}

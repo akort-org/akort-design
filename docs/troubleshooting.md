@@ -189,7 +189,7 @@ validation error: [wcag-contrast] Text node `low` contrast ratio 1.16:1 is below
 
 The text doesn't stand out enough from its background, which fails `check`. Pick a darker or lighter color; `lint --fix` can't do this for you. `render` still works.
 
-The rule looks at everything painted below and above the text, not only its parents. If the message ends with ``: layer `Curtain` covers it``, that layer lies on top of the text and hides it: reorder the layers or move one of them.
+The rule looks at everything painted below and above the text, not only its parents. If the message ends with ``: layer `Curtain` covers it``, that layer lies on top of the text and hides it: reorder the layers or move one of them. A translucent layer that alone makes the text fail is named the same way, as ``layer `Veil` lies over it and lowers the contrast``.
 
 An issue of severity `Info` that says `contrast not determined` neither passes nor fails. The message names the reason, such as an image, a mixed gradient, a blend mode, or a background blur, and the layer. Check that text by eye, or put an opaque solid between it and the layer.
 

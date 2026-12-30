@@ -1,9 +1,10 @@
-//! Composites the layers over one uniform rectangle, once with the text and once without it.
+//! Composites the layers over one uniform area, once with the text and once without it.
 
 use std::rc::Rc;
 
 use crate::ir::ColorRgba;
 
+use super::area::Area;
 use super::shape::{Coverage, Edges, Shape};
 use super::{composite_over, scale_alpha};
 
@@ -192,7 +193,7 @@ fn stack(
 }
 
 /// Paints `items` in order onto every one of `outcomes`.
-pub(super) fn compose(items: &[Item], cell: Edges, mut outcomes: Vec<Outcome>) -> Vec<Outcome> {
+pub(super) fn compose(items: &[Item], area: &Area, mut outcomes: Vec<Outcome>) -> Vec<Outcome> {
     for item in items {
         outcomes = match item {
             Item::Paint { source, layer } => {
@@ -217,16 +218,16 @@ pub(super) fn compose(items: &[Item], cell: Edges, mut outcomes: Vec<Outcome>) -
                     .collect()
             }
             Item::Group(group) => {
-                let coverage = group.cover.coverage(cell);
+                let coverage = group.cover.coverage(area);
                 if coverage == Coverage::None {
                     continue;
                 }
                 let is_plain = group.opacity >= 1.0 && group.spoiled.is_none();
                 if is_plain && coverage == Coverage::Full {
-                    compose(&group.items, cell, outcomes)
+                    compose(&group.items, area, outcomes)
                 } else {
                     let empty = vec![Outcome::base(TRANSPARENT, None)];
-                    let mut above = compose(&group.items, cell, empty);
+                    let mut above = compose(&group.items, area, empty);
                     if let Some(reason) = group.spoiled {
                         let layer = Some(group.layer);
                         above
@@ -240,6 +241,40 @@ pub(super) fn compose(items: &[Item], cell: Edges, mut outcomes: Vec<Outcome>) -
         };
     }
     outcomes
+}
+
+/// Adds the layers painted onto the text to `above`, lowest first, without those in `chain`, which hold the text.
+pub(super) fn collect_above(items: &[Item], chain: &[usize], above: &mut Option<Vec<usize>>) {
+    for item in items {
+        match item {
+            Item::Ink(_) => *above = Some(Vec::new()),
+            Item::Group(group) => collect_above(&group.items, chain, above),
+            Item::Paint { layer, .. } => {
+                if let Some(above) = above
+                    && !chain.contains(layer)
+                    && !above.contains(layer)
+                {
+                    above.push(*layer);
+                }
+            }
+        }
+    }
+}
+
+/// The items without what the `dropped` layers paint onto the text.
+pub(super) fn without(items: &[Item], dropped: &[usize], is_above: &mut bool) -> Vec<Item> {
+    let kept = items.iter().filter_map(|item| match item {
+        Item::Ink(_) => {
+            *is_above = true;
+            Some(item.clone())
+        }
+        Item::Paint { layer, .. } => (!*is_above || !dropped.contains(layer)).then(|| item.clone()),
+        Item::Group(group) => Some(Item::Group(Group {
+            items: without(&group.items, dropped, is_above),
+            ..group.clone()
+        })),
+    });
+    kept.collect()
 }
 
 /// Collects the sides of every layer that may part `area` into several colours.

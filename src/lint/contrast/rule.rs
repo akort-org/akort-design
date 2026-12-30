@@ -11,11 +11,12 @@ use crate::layout::resolve_occurrence;
 use crate::lint::rules::{RULE_WCAG_CONTRAST, has_uncovered_text, make_issue, run_covers_text};
 use crate::raster::display_list::record_text::ink_bounds::text_ink_bounds;
 
-use super::compose::{Cause, Group, Item, Outcome, collect_cuts, compose};
+use super::area::Area;
+use super::compose::{Cause, Group, Item, Outcome, collect_above, collect_cuts, compose, without};
 use super::ink::InkArea;
 use super::look::{SLIVER, ink_item};
 use super::scene::{Scene, composited, masked};
-use super::shape::{Edges, Shape, intersect, is_disjoint, is_upright, world_edges};
+use super::shape::{Edges, Shape, intersect, is_upright, world_edges};
 use super::{
     OPAQUE_WHITE, collect_ancestors_and_backdrop, contrast_ratio, has_unknown_backdrop,
     has_visible_ancestor_chain, is_large_text, required_contrast_ratio, resolve_run_foreground,
@@ -36,9 +37,9 @@ pub(crate) struct ContrastRule<'a> {
     scene: OnceCell<Scene<'a>>,
 }
 
-/// One rectangle of the text with a single colour below every point of it, or the colours it may have.
+/// One part of the text with a single colour below every point of it, or the colours it may have.
 struct Cell {
-    edges: Edges,
+    area: Area,
     outcomes: Vec<Outcome>,
 }
 
@@ -47,6 +48,12 @@ struct Ground {
     cells: Vec<Cell>,
     /// Where letters are sure to stand.
     sure: Option<Edges>,
+    /// A mask over the text whose outline is not known, so that the text may not show.
+    vague_mask: Option<usize>,
+    items: Vec<Item>,
+    base: Outcome,
+    /// The text and the layers around it.
+    chain: Vec<usize>,
 }
 
 /// One colour of a text, with what it takes to pass.
@@ -63,6 +70,8 @@ struct Failure {
     bg: ColorRgba,
     /// The layer that hides the text, and whether it hides all of it.
     hidden_by: Option<(usize, bool)>,
+    /// The translucent layer above the text without which it would pass.
+    dimmed_by: Option<usize>,
 }
 
 enum Verdict {
@@ -76,11 +85,12 @@ impl Ground {
         let ratio = |outcome: &Outcome| contrast_ratio(outcome.fg[ink], outcome.bg);
         let fails = |outcome: &Outcome| outcome.unknown.is_none() && ratio(outcome) < threshold;
         let is_sure = |cell: &Cell| {
-            let [left, top, right, bottom] = intersect(self.sure.unwrap_or_default(), cell.edges);
+            let edges = cell.area.bounds();
+            let [left, top, right, bottom] = intersect(self.sure.unwrap_or_default(), edges);
             is_whole
                 && cell.outcomes.len() == 1
-                && right - left >= SLIVER.min(cell.edges[2] - cell.edges[0])
-                && bottom - top >= SLIVER.min(cell.edges[3] - cell.edges[1])
+                && right - left >= SLIVER.min(edges[2] - edges[0])
+                && bottom - top >= SLIVER.min(edges[3] - edges[1])
         };
         let all = || self.cells.iter().flat_map(|cell| &cell.outcomes);
         let all_fail = all().all(fails);
@@ -91,6 +101,12 @@ impl Ground {
             .flat_map(|cell| &cell.outcomes)
             .filter(|outcome| fails(outcome))
             .min_by(|a, b| ratio(a).total_cmp(&ratio(b)));
+        if let Some(layer) = self.vague_mask.filter(|_| worst.is_some()) {
+            return Verdict::Unknown(Cause {
+                reason: "mask",
+                layer: Some(layer),
+            });
+        }
         if let Some(worst) = worst {
             let is_all = all().all(|outcome| outcome.hidden_by.is_some());
             return Verdict::Fail(Failure {
@@ -98,6 +114,7 @@ impl Ground {
                 fg: worst.fg[ink],
                 bg: worst.bg,
                 hidden_by: worst.hidden_by.map(|layer| (layer, is_all)),
+                dimmed_by: None,
             });
         }
         if let Some(cause) = all().find_map(|outcome| outcome.unknown) {
@@ -111,6 +128,43 @@ impl Ground {
                     layer: outcome.left_open_by.or(outcome.hidden_by).or(outcome.top),
                 })
             })
+    }
+
+    /// The layer above the text that turns a pass into a failure; `None` if the text fails without any of them.
+    fn dimming_layer(&self, ink: usize, threshold: f64, is_whole: bool) -> Option<usize> {
+        let mut above = None;
+        collect_above(&self.items, &self.chain, &mut above);
+        let above = above?;
+        let judge = |shown: usize| {
+            let items = without(&self.items, &above[shown..], &mut false);
+            let cells = self.cells.iter().map(|cell| Cell {
+                area: cell.area.clone(),
+                outcomes: compose(&items, &cell.area, vec![self.base.clone()]),
+            });
+            let ground = Self {
+                cells: cells.collect(),
+                sure: self.sure,
+                vague_mask: None,
+                items: Vec::new(),
+                base: self.base.clone(),
+                chain: Vec::new(),
+            };
+            ground.judge(ink, threshold, is_whole)
+        };
+        if !matches!(judge(0), Verdict::Pass) {
+            return None;
+        }
+        // With `passes` layers it does not fail, with `fails` layers it does.
+        let (mut passes, mut fails) = (0, above.len());
+        while fails - passes > 1 {
+            let middle = usize::midpoint(passes, fails);
+            if matches!(judge(middle), Verdict::Fail(_)) {
+                fails = middle;
+            } else {
+                passes = middle;
+            }
+        }
+        above.get(passes).copied()
     }
 }
 
@@ -186,7 +240,10 @@ impl<'a> ContrastRule<'a> {
             let threshold = required_contrast_ratio(part.font_size, part.weight);
             match ground.judge(ink, threshold, is_whole) {
                 Verdict::Pass => {}
-                Verdict::Fail(failure) => {
+                Verdict::Fail(mut failure) => {
+                    if failure.hidden_by.is_none() {
+                        failure.dimmed_by = ground.dimming_layer(ink, threshold, is_whole);
+                    }
                     let (message, hint) = self.failure(&node.name, part, &failure);
                     report(LintSeverity::Error, message, Some(hint));
                 }
@@ -226,19 +283,19 @@ impl<'a> ContrastRule<'a> {
             failure.fg.to_hex_string(),
             failure.bg.to_hex_string()
         );
-        let Some((layer, is_all)) = failure.hidden_by else {
-            let hint = format!(
-                "Adjust foreground or background {target} to achieve at least {threshold:.1}:1 contrast"
-            );
-            return (message, hint);
+        let (layer, effect) = match (failure.hidden_by, failure.dimmed_by) {
+            (Some((layer, true)), _) => (layer, "covers it"),
+            (Some((layer, false)), _) => (layer, "covers part of it"),
+            (None, Some(layer)) => (layer, "lies over it and lowers the contrast"),
+            (None, None) => {
+                let hint = format!(
+                    "Adjust foreground or background {target} to achieve at least {threshold:.1}:1 contrast"
+                );
+                return (message, hint);
+            }
         };
         let cover = self.scene().name(layer);
-        let extent = if is_all {
-            "covers it"
-        } else {
-            "covers part of it"
-        };
-        let _ = write!(message, ": layer `{cover}` {extent}");
+        let _ = write!(message, ": layer `{cover}` {effect}");
         (
             message,
             format!("Move the text above `{cover}`, or move `{cover}` away from it"),
@@ -306,29 +363,38 @@ impl<'a> ContrastRule<'a> {
             .ink(occ_id, inst, at)
             .ok_or_else(|| lost("the text has no content"))?;
         let place = scene.place(at);
-        let mut area = world_edges(place.world, ink.outer);
-        let mut sure = is_upright(place.world).then(|| world_edges(place.world, ink.sure));
-        if inst.effective_node.kind == NodeKind::TextPath {
-            area = world_edges(place.world, [0.0, 0.0, place.size[0], place.size[1]]);
-            sure = None;
-        }
+        let [w, h] = place.size;
+        let is_on_path = inst.effective_node.kind == NodeKind::TextPath;
+        let outer = if is_on_path {
+            [0.0, 0.0, w, h]
+        } else {
+            ink.outer
+        };
+        let Some(mut area) = Area::of_box(place.world, outer) else {
+            return Ok(None);
+        };
+        let has_sure = !is_on_path && is_upright(place.world);
+        let sure = has_sure.then(|| world_edges(place.world, ink.sure));
 
         let chain: Vec<usize> = std::iter::successors(Some(at), |&at| scene.parent(at)).collect();
+        let mut vague_mask = None;
         // Without layout nothing says which siblings touch the text, so only its ancestors count.
         if place.has_box {
             for &layer in &chain {
                 let clip = (layer != at)
                     .then(|| scene.look(layer).clip.as_ref())
                     .flatten();
-                let mask = scene.mask_over(layer).map(|mask| scene.look(mask));
-                let mask = mask.and_then(|look| look.mask.as_ref());
-                for edges in clip.into_iter().chain(mask).filter_map(Shape::bounds) {
-                    area = intersect(area, edges);
-                    sure = sure.map(|sure| intersect(sure, edges));
+                let over = scene.mask_over(layer);
+                let mask = over.and_then(|mask| scene.look(mask).mask.as_ref());
+                if matches!(mask, Some(Shape::Vague(_))) {
+                    vague_mask = over;
                 }
-            }
-            if is_disjoint(area, area) {
-                return Ok(None);
+                for shape in clip.into_iter().chain(mask) {
+                    let Some(shown) = area.within_shape(shape) else {
+                        return Ok(None);
+                    };
+                    area = shown;
+                }
             }
         }
 
@@ -361,7 +427,7 @@ impl<'a> ContrastRule<'a> {
                 look.mask = look.mask.map(|_| Shape::Everywhere);
                 items = vec![masked(items, mask, &look)];
             }
-            let [mut below, above] = scene.around(layer, area);
+            let [mut below, above] = scene.around(layer, area.bounds());
             below.append(&mut items);
             below.extend(above);
             items = below;
@@ -371,22 +437,30 @@ impl<'a> ContrastRule<'a> {
         let is_unplaced = has_unknown_backdrop(occ_id, self.doc, self.resolved);
         let unknown = is_unplaced.then(|| lost(UNPLACED));
         let base = Outcome::base(page.unwrap_or(OPAQUE_WHITE), unknown);
-        let cells = cells(&items, area)
+        let cells = cells(&items, &area)
             .ok_or_else(|| lost("too many layers touch the text"))?
             .into_iter()
-            .map(|edges| Cell {
-                edges,
-                outcomes: compose(&items, edges, vec![base.clone()]),
+            .map(|area| Cell {
+                outcomes: compose(&items, &area, vec![base.clone()]),
+                area,
             })
             .collect();
-        Ok(Some(Ground { cells, sure }))
+        Ok(Some(Ground {
+            cells,
+            sure,
+            vague_mask,
+            items,
+            base,
+            chain,
+        }))
     }
 }
 
 /// Cuts `area` along the sides of the layers; `None` for too many of them.
-fn cells(items: &[Item], area: Edges) -> Option<Vec<Edges>> {
-    let (mut xs, mut ys) = (vec![area[0], area[2]], vec![area[1], area[3]]);
-    collect_cuts(items, area, &mut xs, &mut ys);
+fn cells(items: &[Item], area: &Area) -> Option<Vec<Area>> {
+    let bounds = area.bounds();
+    let (mut xs, mut ys) = (vec![bounds[0], bounds[2]], vec![bounds[1], bounds[3]]);
+    collect_cuts(items, bounds, &mut xs, &mut ys);
     for sides in [&mut xs, &mut ys] {
         sides.sort_by(f32::total_cmp);
         sides.dedup_by(|a, b| (*a - *b).abs() < 0.01);
@@ -394,15 +468,19 @@ fn cells(items: &[Item], area: Edges) -> Option<Vec<Edges>> {
     if (xs.len() - 1) * (ys.len() - 1) > MAX_CELLS {
         return None;
     }
-    let mut cells: Vec<Edges> = Vec::new();
+    let mut cells: Vec<Area> = Vec::new();
     for y in ys.windows(2) {
-        cells.extend(xs.windows(2).map(|x| [x[0], y[0], x[1], y[1]]));
+        let row = xs.windows(2).map(|x| [x[0], y[0], x[1], y[1]]);
+        cells.extend(row.filter_map(|edges| area.within_edges(edges)));
     }
-    let is_wide = |cell: &Edges| cell[2] - cell[0] >= SLIVER && cell[3] - cell[1] >= SLIVER;
+    let is_wide = |cell: &Area| {
+        let [left, top, right, bottom] = cell.bounds();
+        right - left >= SLIVER && bottom - top >= SLIVER
+    };
     if cells.iter().any(is_wide) {
         cells.retain(is_wide);
     } else if cells.is_empty() {
-        cells.push(area);
+        cells.push(area.clone());
     }
     Some(cells)
 }

@@ -7,6 +7,7 @@ use crate::ir::{
 };
 use crate::layout::{materialize_node_bindings, resolve_occurrence};
 
+mod area;
 mod compose;
 mod ink;
 mod look;

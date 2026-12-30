@@ -10,9 +10,13 @@ use crate::ir::{
 };
 use crate::kiwi::schema_table::KiwiValue;
 
+use super::shadow_tokens::shadow_color;
 use super::{documentation, guides};
 
 mod unlevelled;
+
+/// Texts below this level state the colour of a shadow without its variable.
+const SHADOW_TOKEN_LEVEL: u32 = 14;
 
 pub(super) use unlevelled::RelatedProps;
 
@@ -47,7 +51,7 @@ pub(super) fn completed(
     {
         own.stroke_look.get_or_insert_default().stroke_seed = Some(seed);
     }
-    if level < 12 {
+    if level < SHADOW_TOKEN_LEVEL {
         complete_effects(&mut own.effects, &stored.effects, level);
     }
     if level < 7
@@ -116,7 +120,7 @@ pub(super) fn completed_style<'s>(
     names: &BTreeMap<WireGuid, String>,
     level: u32,
 ) -> Cow<'s, SharedStyle> {
-    let Some(raw) = raw.filter(|_| level < 12) else {
+    let Some(raw) = raw.filter(|_| level < SHADOW_TOKEN_LEVEL) else {
         return Cow::Borrowed(own);
     };
     let mut all = own.clone();
@@ -130,9 +134,7 @@ pub(super) fn completed_style<'s>(
     for (own, stored) in all.paints.iter_mut().zip(&stored.paints) {
         complete_paint(own, stored, level);
     }
-    if level < 12 {
-        complete_effects(&mut all.effects, &stored.effects, level);
-    }
+    complete_effects(&mut all.effects, &stored.effects, level);
     if let Some(own) = all.text_style.as_mut().filter(|_| level < 1) {
         unlevelled::complete_style(own, &stored.text);
     }
@@ -141,8 +143,12 @@ pub(super) fn completed_style<'s>(
 
 fn complete_effects(own: &mut [Effect], stored: &[Effect], level: u32) {
     for (own, stored) in own.iter_mut().zip(stored) {
-        if says_less(&own.kind, &stored.kind, level) {
+        if level < 12 && says_less(&own.kind, &stored.kind, level) {
             own.kind.clone_from(&stored.kind);
+        }
+        // Another colour was written over the one of the variable.
+        if own.color_token.is_none() && shadow_color(&own.kind) == shadow_color(&stored.kind) {
+            own.color_token.clone_from(&stored.color_token);
         }
     }
 }

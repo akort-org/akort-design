@@ -706,7 +706,9 @@ pub(super) fn emit_internal_canvas_resources(
                 paints: paints
                     .map(|paint| paint_from_kiwi(paint, schema, names, images))
                     .collect(),
-                effects: effects.map(|own| effect_from_kiwi(own, schema)).collect(),
+                effects: effects
+                    .map(|own| effect_from_kiwi(own, schema, names))
+                    .collect(),
             }
         };
         let names = ctx.var_guid_to_token;
@@ -820,7 +822,7 @@ pub(super) fn emit_internal_canvas_resources(
             let ke: Vec<KiwiValue> = style
                 .effects
                 .iter()
-                .map(|e| effect_to_kiwi(e, schema))
+                .map(|e| effect_to_kiwi(e, schema, ctx.resolve_var_guid))
                 .collect::<DesignResult<_>>()?;
             s_nc.insert("effects".to_owned(), KiwiValue::Array(ke));
         }

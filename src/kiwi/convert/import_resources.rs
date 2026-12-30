@@ -16,7 +16,6 @@ use super::blob_table::{CaptureMode, capture_preserved_fields, push_budgeted_vec
 use super::documentation::{from_style, usage_from_kiwi};
 use super::guides::{UNREADABLE, UNREADABLE_MESSAGE, layout_guides};
 use super::import_pass::{ImportPurpose, capture_thumbnails};
-use super::opacity_units;
 use super::paints::{effect_for, paint_from_kiwi};
 use super::scene_headers::NodeDecoder;
 use super::text::text_style_from_nc;
@@ -24,6 +23,7 @@ use super::unsaid;
 use super::utf::guid_from_kiwi;
 use super::variables::import_variable_value;
 use super::wire_names::{NamedRecord, unique_names};
+use super::{faded_colors, opacity_units};
 
 /// Code and message of the diagnostic that says why a variable was left out.
 type Removal = (&'static str, &'static str);
@@ -198,7 +198,7 @@ pub(super) struct ImportResources {
     variable_slices: Vec<(WireGuid, WireNodeSlice)>,
     style_slices: Vec<(WireGuid, WireNodeSlice)>,
     diagnostics: ImportDiagnostics,
-    /// See [`opacity_units::is_plain_form`].
+    /// See [`opacity_units::is_plain_form`] and [`faded_colors::is_plain_form`].
     pub(super) plain_forms: BTreeSet<opacity_units::VarKey>,
 }
 
@@ -557,7 +557,7 @@ impl ImportResources {
                 .and_then(KiwiValue::as_str)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-            if opacity_units::is_plain_form(&nc) {
+            if opacity_units::is_plain_form(&nc) || faded_colors::is_plain_form(&nc) {
                 self.plain_forms
                     .insert((col_name.clone(), var_name.clone()));
             }
@@ -642,7 +642,7 @@ impl ImportResources {
                 .and_then(KiwiValue::as_array)
                 .map(|arr| {
                     arr.iter()
-                        .map(|e| effect_for(e, ctx.schema, self.purpose))
+                        .map(|e| effect_for(e, ctx.schema, &self.names.tokens, self.purpose))
                         .collect()
                 })
                 .unwrap_or_default();

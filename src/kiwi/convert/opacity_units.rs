@@ -23,7 +23,7 @@ pub(super) type VarKey = (String, String);
 
 const NAME_SUFFIX: &str = "-opacity-percent";
 
-fn token_of(key: &VarKey) -> String {
+pub(super) fn token_of(key: &VarKey) -> String {
     format!("{}/{}", key.0, key.1)
 }
 
@@ -37,7 +37,7 @@ fn percent_of(fraction: f32) -> f32 {
     normalize_f32(percent.clamp(f32::MIN, f32::MAX))
 }
 
-fn variable<'d>(doc: &'d AkDesignDocument, key: &VarKey) -> Option<&'d VariableDef> {
+pub(super) fn variable<'d>(doc: &'d AkDesignDocument, key: &VarKey) -> Option<&'d VariableDef> {
     doc.collections.get(&key.0)?.variables.get(&key.1)
 }
 
@@ -199,6 +199,11 @@ const FORM_FIELDS: [&str; 11] = [
 
 /// Whether a stored variable holds nothing that a percent form lacks; what its values say is not looked at.
 pub(super) fn is_plain_form(record: &KiwiValue) -> bool {
+    is_plain_record(record, NAME_SUFFIX, "floatValue")
+}
+
+/// Whether the record of a variable that an export named with `marker` holds no more than that export wrote.
+pub(super) fn is_plain_record(record: &KiwiValue, marker: &str, value_field: &str) -> bool {
     let only = |value: &KiwiValue, known: &[&str]| {
         let fields = value.as_object();
         fields.is_some_and(|fields| fields.keys().all(|key| known.contains(&key.as_str())))
@@ -208,13 +213,13 @@ pub(super) fn is_plain_form(record: &KiwiValue) -> bool {
         only(entry, &["modeID", "variableData"])
             && data.is_some_and(|data| {
                 only(data, &["dataType", "resolvedDataType", "value"])
-                    && data.field("value").is_some_and(|value| {
-                        only(value, &["floatValue"]) || only(value, &["alias"])
-                    })
+                    && data
+                        .field("value")
+                        .is_some_and(|value| only(value, &[value_field]) || only(value, &["alias"]))
             })
     };
     let name = record.field("name").and_then(KiwiValue::as_str);
-    name.is_some_and(|name| name.contains(NAME_SUFFIX))
+    name.is_some_and(|name| name.contains(marker))
         && only(record, &FORM_FIELDS)
         && record.field("symbolDescription") == record.field("description")
         && rows_of(record.field("variableDataValues"), "entries")

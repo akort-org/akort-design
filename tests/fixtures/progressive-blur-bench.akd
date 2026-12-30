@@ -1,0 +1,399 @@
+// 400x300 progressive blur boxes: layer and background, four radii, three axes.
+design "Progressive blur bench" version=1 {
+  artboard "layer-v8" id="layer-v8" x=0 y=0 w=400 h=300 fill=#f8fafc clip=true {
+    frame "Box" id="layer-v8.box" x=0 y=0 w=400 h=300 {
+      blur 8 start-radius=0 start=[0.5, 0] end=[0.5, 1]
+      fill linear(#fde68a 0, #93c5fd 1)
+      rect "R0" id="layer-v8.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+      rect "R1" id="layer-v8.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+      rect "R2" id="layer-v8.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+      rect "R3" id="layer-v8.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+      rect "R4" id="layer-v8.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+      rect "R5" id="layer-v8.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+      rect "R6" id="layer-v8.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+      rect "R7" id="layer-v8.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+      rect "R8" id="layer-v8.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+      rect "R9" id="layer-v8.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+      rect "R10" id="layer-v8.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+      rect "R11" id="layer-v8.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    }
+  }
+  artboard "layer-h8" id="layer-h8" x=600 y=0 w=400 h=300 fill=#f8fafc clip=true {
+    frame "Box" id="layer-h8.box" x=0 y=0 w=400 h=300 {
+      blur 8 start-radius=0 start=[0, 0.5] end=[1, 0.5]
+      fill linear(#fde68a 0, #93c5fd 1)
+      rect "R0" id="layer-h8.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+      rect "R1" id="layer-h8.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+      rect "R2" id="layer-h8.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+      rect "R3" id="layer-h8.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+      rect "R4" id="layer-h8.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+      rect "R5" id="layer-h8.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+      rect "R6" id="layer-h8.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+      rect "R7" id="layer-h8.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+      rect "R8" id="layer-h8.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+      rect "R9" id="layer-h8.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+      rect "R10" id="layer-h8.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+      rect "R11" id="layer-h8.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    }
+  }
+  artboard "layer-d8" id="layer-d8" x=1200 y=0 w=400 h=300 fill=#f8fafc clip=true {
+    frame "Box" id="layer-d8.box" x=0 y=0 w=400 h=300 {
+      blur 8 start-radius=0 start=[0, 0] end=[1, 1]
+      fill linear(#fde68a 0, #93c5fd 1)
+      rect "R0" id="layer-d8.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+      rect "R1" id="layer-d8.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+      rect "R2" id="layer-d8.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+      rect "R3" id="layer-d8.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+      rect "R4" id="layer-d8.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+      rect "R5" id="layer-d8.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+      rect "R6" id="layer-d8.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+      rect "R7" id="layer-d8.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+      rect "R8" id="layer-d8.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+      rect "R9" id="layer-d8.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+      rect "R10" id="layer-d8.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+      rect "R11" id="layer-d8.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    }
+  }
+  artboard "layer-v40" id="layer-v40" x=1800 y=0 w=400 h=300 fill=#f8fafc clip=true {
+    frame "Box" id="layer-v40.box" x=0 y=0 w=400 h=300 {
+      blur 40 start-radius=0 start=[0.5, 0] end=[0.5, 1]
+      fill linear(#fde68a 0, #93c5fd 1)
+      rect "R0" id="layer-v40.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+      rect "R1" id="layer-v40.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+      rect "R2" id="layer-v40.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+      rect "R3" id="layer-v40.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+      rect "R4" id="layer-v40.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+      rect "R5" id="layer-v40.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+      rect "R6" id="layer-v40.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+      rect "R7" id="layer-v40.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+      rect "R8" id="layer-v40.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+      rect "R9" id="layer-v40.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+      rect "R10" id="layer-v40.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+      rect "R11" id="layer-v40.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    }
+  }
+  artboard "layer-h40" id="layer-h40" x=2400 y=0 w=400 h=300 fill=#f8fafc clip=true {
+    frame "Box" id="layer-h40.box" x=0 y=0 w=400 h=300 {
+      blur 40 start-radius=0 start=[0, 0.5] end=[1, 0.5]
+      fill linear(#fde68a 0, #93c5fd 1)
+      rect "R0" id="layer-h40.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+      rect "R1" id="layer-h40.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+      rect "R2" id="layer-h40.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+      rect "R3" id="layer-h40.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+      rect "R4" id="layer-h40.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+      rect "R5" id="layer-h40.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+      rect "R6" id="layer-h40.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+      rect "R7" id="layer-h40.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+      rect "R8" id="layer-h40.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+      rect "R9" id="layer-h40.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+      rect "R10" id="layer-h40.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+      rect "R11" id="layer-h40.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    }
+  }
+  artboard "layer-d40" id="layer-d40" x=3000 y=0 w=400 h=300 fill=#f8fafc clip=true {
+    frame "Box" id="layer-d40.box" x=0 y=0 w=400 h=300 {
+      blur 40 start-radius=0 start=[0, 0] end=[1, 1]
+      fill linear(#fde68a 0, #93c5fd 1)
+      rect "R0" id="layer-d40.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+      rect "R1" id="layer-d40.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+      rect "R2" id="layer-d40.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+      rect "R3" id="layer-d40.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+      rect "R4" id="layer-d40.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+      rect "R5" id="layer-d40.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+      rect "R6" id="layer-d40.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+      rect "R7" id="layer-d40.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+      rect "R8" id="layer-d40.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+      rect "R9" id="layer-d40.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+      rect "R10" id="layer-d40.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+      rect "R11" id="layer-d40.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    }
+  }
+  artboard "layer-v100" id="layer-v100" x=0 y=500 w=400 h=300 fill=#f8fafc clip=true {
+    frame "Box" id="layer-v100.box" x=0 y=0 w=400 h=300 {
+      blur 100 start-radius=0 start=[0.5, 0] end=[0.5, 1]
+      fill linear(#fde68a 0, #93c5fd 1)
+      rect "R0" id="layer-v100.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+      rect "R1" id="layer-v100.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+      rect "R2" id="layer-v100.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+      rect "R3" id="layer-v100.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+      rect "R4" id="layer-v100.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+      rect "R5" id="layer-v100.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+      rect "R6" id="layer-v100.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+      rect "R7" id="layer-v100.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+      rect "R8" id="layer-v100.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+      rect "R9" id="layer-v100.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+      rect "R10" id="layer-v100.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+      rect "R11" id="layer-v100.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    }
+  }
+  artboard "layer-h100" id="layer-h100" x=600 y=500 w=400 h=300 fill=#f8fafc clip=true {
+    frame "Box" id="layer-h100.box" x=0 y=0 w=400 h=300 {
+      blur 100 start-radius=0 start=[0, 0.5] end=[1, 0.5]
+      fill linear(#fde68a 0, #93c5fd 1)
+      rect "R0" id="layer-h100.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+      rect "R1" id="layer-h100.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+      rect "R2" id="layer-h100.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+      rect "R3" id="layer-h100.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+      rect "R4" id="layer-h100.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+      rect "R5" id="layer-h100.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+      rect "R6" id="layer-h100.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+      rect "R7" id="layer-h100.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+      rect "R8" id="layer-h100.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+      rect "R9" id="layer-h100.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+      rect "R10" id="layer-h100.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+      rect "R11" id="layer-h100.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    }
+  }
+  artboard "layer-d100" id="layer-d100" x=1200 y=500 w=400 h=300 fill=#f8fafc clip=true {
+    frame "Box" id="layer-d100.box" x=0 y=0 w=400 h=300 {
+      blur 100 start-radius=0 start=[0, 0] end=[1, 1]
+      fill linear(#fde68a 0, #93c5fd 1)
+      rect "R0" id="layer-d100.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+      rect "R1" id="layer-d100.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+      rect "R2" id="layer-d100.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+      rect "R3" id="layer-d100.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+      rect "R4" id="layer-d100.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+      rect "R5" id="layer-d100.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+      rect "R6" id="layer-d100.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+      rect "R7" id="layer-d100.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+      rect "R8" id="layer-d100.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+      rect "R9" id="layer-d100.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+      rect "R10" id="layer-d100.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+      rect "R11" id="layer-d100.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    }
+  }
+  artboard "layer-v300" id="layer-v300" x=1800 y=500 w=400 h=300 fill=#f8fafc clip=true {
+    frame "Box" id="layer-v300.box" x=0 y=0 w=400 h=300 {
+      blur 300 start-radius=0 start=[0.5, 0] end=[0.5, 1]
+      fill linear(#fde68a 0, #93c5fd 1)
+      rect "R0" id="layer-v300.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+      rect "R1" id="layer-v300.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+      rect "R2" id="layer-v300.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+      rect "R3" id="layer-v300.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+      rect "R4" id="layer-v300.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+      rect "R5" id="layer-v300.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+      rect "R6" id="layer-v300.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+      rect "R7" id="layer-v300.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+      rect "R8" id="layer-v300.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+      rect "R9" id="layer-v300.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+      rect "R10" id="layer-v300.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+      rect "R11" id="layer-v300.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    }
+  }
+  artboard "layer-h300" id="layer-h300" x=2400 y=500 w=400 h=300 fill=#f8fafc clip=true {
+    frame "Box" id="layer-h300.box" x=0 y=0 w=400 h=300 {
+      blur 300 start-radius=0 start=[0, 0.5] end=[1, 0.5]
+      fill linear(#fde68a 0, #93c5fd 1)
+      rect "R0" id="layer-h300.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+      rect "R1" id="layer-h300.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+      rect "R2" id="layer-h300.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+      rect "R3" id="layer-h300.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+      rect "R4" id="layer-h300.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+      rect "R5" id="layer-h300.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+      rect "R6" id="layer-h300.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+      rect "R7" id="layer-h300.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+      rect "R8" id="layer-h300.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+      rect "R9" id="layer-h300.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+      rect "R10" id="layer-h300.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+      rect "R11" id="layer-h300.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    }
+  }
+  artboard "layer-d300" id="layer-d300" x=3000 y=500 w=400 h=300 fill=#f8fafc clip=true {
+    frame "Box" id="layer-d300.box" x=0 y=0 w=400 h=300 {
+      blur 300 start-radius=0 start=[0, 0] end=[1, 1]
+      fill linear(#fde68a 0, #93c5fd 1)
+      rect "R0" id="layer-d300.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+      rect "R1" id="layer-d300.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+      rect "R2" id="layer-d300.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+      rect "R3" id="layer-d300.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+      rect "R4" id="layer-d300.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+      rect "R5" id="layer-d300.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+      rect "R6" id="layer-d300.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+      rect "R7" id="layer-d300.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+      rect "R8" id="layer-d300.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+      rect "R9" id="layer-d300.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+      rect "R10" id="layer-d300.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+      rect "R11" id="layer-d300.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    }
+  }
+  artboard "bg-v8" id="bg-v8" x=0 y=1000 w=400 h=300 fill=#f8fafc clip=true {
+    rect "R0" id="bg-v8.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+    rect "R1" id="bg-v8.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+    rect "R2" id="bg-v8.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+    rect "R3" id="bg-v8.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+    rect "R4" id="bg-v8.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+    rect "R5" id="bg-v8.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+    rect "R6" id="bg-v8.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+    rect "R7" id="bg-v8.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+    rect "R8" id="bg-v8.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+    rect "R9" id="bg-v8.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+    rect "R10" id="bg-v8.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+    rect "R11" id="bg-v8.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    rect "Glass" id="bg-v8.box" x=0 y=0 w=400 h=300 fill=#ffffff33 { backdrop-blur 8 start-radius=0 start=[0.5, 0] end=[0.5, 1] }
+  }
+  artboard "bg-h8" id="bg-h8" x=600 y=1000 w=400 h=300 fill=#f8fafc clip=true {
+    rect "R0" id="bg-h8.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+    rect "R1" id="bg-h8.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+    rect "R2" id="bg-h8.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+    rect "R3" id="bg-h8.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+    rect "R4" id="bg-h8.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+    rect "R5" id="bg-h8.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+    rect "R6" id="bg-h8.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+    rect "R7" id="bg-h8.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+    rect "R8" id="bg-h8.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+    rect "R9" id="bg-h8.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+    rect "R10" id="bg-h8.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+    rect "R11" id="bg-h8.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    rect "Glass" id="bg-h8.box" x=0 y=0 w=400 h=300 fill=#ffffff33 { backdrop-blur 8 start-radius=0 start=[0, 0.5] end=[1, 0.5] }
+  }
+  artboard "bg-d8" id="bg-d8" x=1200 y=1000 w=400 h=300 fill=#f8fafc clip=true {
+    rect "R0" id="bg-d8.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+    rect "R1" id="bg-d8.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+    rect "R2" id="bg-d8.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+    rect "R3" id="bg-d8.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+    rect "R4" id="bg-d8.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+    rect "R5" id="bg-d8.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+    rect "R6" id="bg-d8.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+    rect "R7" id="bg-d8.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+    rect "R8" id="bg-d8.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+    rect "R9" id="bg-d8.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+    rect "R10" id="bg-d8.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+    rect "R11" id="bg-d8.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    rect "Glass" id="bg-d8.box" x=0 y=0 w=400 h=300 fill=#ffffff33 { backdrop-blur 8 start-radius=0 start=[0, 0] end=[1, 1] }
+  }
+  artboard "bg-v40" id="bg-v40" x=1800 y=1000 w=400 h=300 fill=#f8fafc clip=true {
+    rect "R0" id="bg-v40.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+    rect "R1" id="bg-v40.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+    rect "R2" id="bg-v40.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+    rect "R3" id="bg-v40.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+    rect "R4" id="bg-v40.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+    rect "R5" id="bg-v40.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+    rect "R6" id="bg-v40.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+    rect "R7" id="bg-v40.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+    rect "R8" id="bg-v40.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+    rect "R9" id="bg-v40.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+    rect "R10" id="bg-v40.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+    rect "R11" id="bg-v40.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    rect "Glass" id="bg-v40.box" x=0 y=0 w=400 h=300 fill=#ffffff33 { backdrop-blur 40 start-radius=0 start=[0.5, 0] end=[0.5, 1] }
+  }
+  artboard "bg-h40" id="bg-h40" x=2400 y=1000 w=400 h=300 fill=#f8fafc clip=true {
+    rect "R0" id="bg-h40.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+    rect "R1" id="bg-h40.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+    rect "R2" id="bg-h40.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+    rect "R3" id="bg-h40.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+    rect "R4" id="bg-h40.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+    rect "R5" id="bg-h40.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+    rect "R6" id="bg-h40.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+    rect "R7" id="bg-h40.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+    rect "R8" id="bg-h40.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+    rect "R9" id="bg-h40.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+    rect "R10" id="bg-h40.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+    rect "R11" id="bg-h40.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    rect "Glass" id="bg-h40.box" x=0 y=0 w=400 h=300 fill=#ffffff33 { backdrop-blur 40 start-radius=0 start=[0, 0.5] end=[1, 0.5] }
+  }
+  artboard "bg-d40" id="bg-d40" x=3000 y=1000 w=400 h=300 fill=#f8fafc clip=true {
+    rect "R0" id="bg-d40.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+    rect "R1" id="bg-d40.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+    rect "R2" id="bg-d40.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+    rect "R3" id="bg-d40.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+    rect "R4" id="bg-d40.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+    rect "R5" id="bg-d40.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+    rect "R6" id="bg-d40.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+    rect "R7" id="bg-d40.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+    rect "R8" id="bg-d40.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+    rect "R9" id="bg-d40.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+    rect "R10" id="bg-d40.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+    rect "R11" id="bg-d40.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    rect "Glass" id="bg-d40.box" x=0 y=0 w=400 h=300 fill=#ffffff33 { backdrop-blur 40 start-radius=0 start=[0, 0] end=[1, 1] }
+  }
+  artboard "bg-v100" id="bg-v100" x=0 y=1500 w=400 h=300 fill=#f8fafc clip=true {
+    rect "R0" id="bg-v100.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+    rect "R1" id="bg-v100.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+    rect "R2" id="bg-v100.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+    rect "R3" id="bg-v100.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+    rect "R4" id="bg-v100.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+    rect "R5" id="bg-v100.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+    rect "R6" id="bg-v100.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+    rect "R7" id="bg-v100.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+    rect "R8" id="bg-v100.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+    rect "R9" id="bg-v100.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+    rect "R10" id="bg-v100.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+    rect "R11" id="bg-v100.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    rect "Glass" id="bg-v100.box" x=0 y=0 w=400 h=300 fill=#ffffff33 { backdrop-blur 100 start-radius=0 start=[0.5, 0] end=[0.5, 1] }
+  }
+  artboard "bg-h100" id="bg-h100" x=600 y=1500 w=400 h=300 fill=#f8fafc clip=true {
+    rect "R0" id="bg-h100.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+    rect "R1" id="bg-h100.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+    rect "R2" id="bg-h100.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+    rect "R3" id="bg-h100.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+    rect "R4" id="bg-h100.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+    rect "R5" id="bg-h100.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+    rect "R6" id="bg-h100.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+    rect "R7" id="bg-h100.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+    rect "R8" id="bg-h100.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+    rect "R9" id="bg-h100.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+    rect "R10" id="bg-h100.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+    rect "R11" id="bg-h100.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    rect "Glass" id="bg-h100.box" x=0 y=0 w=400 h=300 fill=#ffffff33 { backdrop-blur 100 start-radius=0 start=[0, 0.5] end=[1, 0.5] }
+  }
+  artboard "bg-d100" id="bg-d100" x=1200 y=1500 w=400 h=300 fill=#f8fafc clip=true {
+    rect "R0" id="bg-d100.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+    rect "R1" id="bg-d100.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+    rect "R2" id="bg-d100.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+    rect "R3" id="bg-d100.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+    rect "R4" id="bg-d100.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+    rect "R5" id="bg-d100.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+    rect "R6" id="bg-d100.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+    rect "R7" id="bg-d100.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+    rect "R8" id="bg-d100.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+    rect "R9" id="bg-d100.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+    rect "R10" id="bg-d100.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+    rect "R11" id="bg-d100.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    rect "Glass" id="bg-d100.box" x=0 y=0 w=400 h=300 fill=#ffffff33 { backdrop-blur 100 start-radius=0 start=[0, 0] end=[1, 1] }
+  }
+  artboard "bg-v300" id="bg-v300" x=1800 y=1500 w=400 h=300 fill=#f8fafc clip=true {
+    rect "R0" id="bg-v300.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+    rect "R1" id="bg-v300.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+    rect "R2" id="bg-v300.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+    rect "R3" id="bg-v300.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+    rect "R4" id="bg-v300.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+    rect "R5" id="bg-v300.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+    rect "R6" id="bg-v300.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+    rect "R7" id="bg-v300.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+    rect "R8" id="bg-v300.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+    rect "R9" id="bg-v300.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+    rect "R10" id="bg-v300.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+    rect "R11" id="bg-v300.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    rect "Glass" id="bg-v300.box" x=0 y=0 w=400 h=300 fill=#ffffff33 { backdrop-blur 300 start-radius=0 start=[0.5, 0] end=[0.5, 1] }
+  }
+  artboard "bg-h300" id="bg-h300" x=2400 y=1500 w=400 h=300 fill=#f8fafc clip=true {
+    rect "R0" id="bg-h300.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+    rect "R1" id="bg-h300.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+    rect "R2" id="bg-h300.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+    rect "R3" id="bg-h300.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+    rect "R4" id="bg-h300.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+    rect "R5" id="bg-h300.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+    rect "R6" id="bg-h300.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+    rect "R7" id="bg-h300.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+    rect "R8" id="bg-h300.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+    rect "R9" id="bg-h300.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+    rect "R10" id="bg-h300.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+    rect "R11" id="bg-h300.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    rect "Glass" id="bg-h300.box" x=0 y=0 w=400 h=300 fill=#ffffff33 { backdrop-blur 300 start-radius=0 start=[0, 0.5] end=[1, 0.5] }
+  }
+  artboard "bg-d300" id="bg-d300" x=3000 y=1500 w=400 h=300 fill=#f8fafc clip=true {
+    rect "R0" id="bg-d300.r0" x=5 y=10 w=18 h=40 radius=0 fill=#ef4444
+    rect "R1" id="bg-d300.r1" x=38 y=57 w=20 h=53 radius=1 fill=#f59e0b
+    rect "R2" id="bg-d300.r2" x=71 y=104 w=22 h=66 radius=2 fill=#10b981
+    rect "R3" id="bg-d300.r3" x=104 y=151 w=24 h=79 radius=3 fill=#3b82f6
+    rect "R4" id="bg-d300.r4" x=137 y=198 w=26 h=92 radius=4 fill=#8b5cf6
+    rect "R5" id="bg-d300.r5" x=170 y=45 w=28 h=45 radius=5 fill=#111827
+    rect "R6" id="bg-d300.r6" x=203 y=92 w=30 h=58 radius=6 fill=#ef4444
+    rect "R7" id="bg-d300.r7" x=236 y=139 w=32 h=71 radius=7 fill=#f59e0b
+    rect "R8" id="bg-d300.r8" x=269 y=186 w=34 h=84 radius=8 fill=#10b981
+    rect "R9" id="bg-d300.r9" x=302 y=33 w=36 h=97 radius=9 fill=#3b82f6
+    rect "R10" id="bg-d300.r10" x=335 y=80 w=38 h=50 radius=10 fill=#8b5cf6
+    rect "R11" id="bg-d300.r11" x=368 y=127 w=40 h=63 radius=11 fill=#111827
+    rect "Glass" id="bg-d300.box" x=0 y=0 w=400 h=300 fill=#ffffff33 { backdrop-blur 300 start-radius=0 start=[0, 0] end=[1, 1] }
+  }
+}

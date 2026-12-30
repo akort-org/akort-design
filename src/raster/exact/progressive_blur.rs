@@ -6,19 +6,16 @@ use super::lattice::{CanvasStep, Lattice, PictureAxis, PicturePart, SHARE_ONE, T
 use super::{PASS_COUNT, SAMPLE_OFFSETS_SIXTEENTHS};
 use crate::ir::BlurKernel;
 
-mod blur;
-pub use blur::{
-    blur_bg_cells, blur_layer_cells, blur_pass_bg, blur_pass_bg_into, blur_pass_layer,
-    blur_pass_layer_into, evaluate_texel, sample_cells,
-};
+mod evaluate;
+mod passes;
+mod plan;
+#[cfg(test)]
+mod reference;
+mod rows;
 
-/// Exact byte size of the 2D nonzero prefix-sum scratch table used by `blur_pass_layer_into`.
-pub fn prefix_sum_bytes(size: [usize; 2]) -> Option<usize> {
-    size[0]
-        .checked_add(1)?
-        .checked_mul(size[1].checked_add(1)?)?
-        .checked_mul(size_of::<u32>())
-}
+pub use evaluate::{SeenCells, SharpPicture, TexelBuffers};
+pub use passes::{blur_stage_into, for_row_chunks};
+pub use plan::{BlurPlan, BoxLimits, MAX_BLUR_WORKERS};
 
 /// Exact heap byte size of two `PictureAxis` step and part vectors.
 pub fn axes_bytes(axes: &[PictureAxis; 2]) -> Option<usize> {
@@ -182,7 +179,19 @@ pub const GAUSSIAN_LUT: [f32; 129] = [
 ];
 
 /// Exact mirror of `div_exact` in `exact.wgsl` so CPU and GPU agree to 0 ULP on positive quotients.
+#[inline]
 pub fn div_exact(n: f32, d: f32) -> f32 {
+    let quotient = n / d;
+    // Two 24-bit numbers never have a quotient halfway between two others, so IEEE division rounds it the same way.
+    let is_plain = n.is_normal() && d.is_normal() && quotient.is_finite();
+    if is_plain && n > 0.0 && d > 0.0 && quotient > f32::MIN_POSITIVE {
+        return quotient;
+    }
+    div_exact_by_bits(n, d)
+}
+
+/// `div_exact` step by step, as WGSL has it.
+fn div_exact_by_bits(n: f32, d: f32) -> f32 {
     if n <= 0.0 || d <= 0.0 {
         return 0.0;
     }
@@ -215,7 +224,7 @@ pub fn div_exact(n: f32, d: f32) -> f32 {
 pub fn gaussian_weight(u: f32) -> f32 {
     let clamped = u.clamp(0.0, 1.0);
     let pos = clamped * 128.0;
-    let idx = (pos.floor() as usize).min(127);
+    let idx = (pos as i32 as usize).min(127);
     let frac = pos - idx as f32;
     let a = GAUSSIAN_LUT[idx];
     let b = GAUSSIAN_LUT[idx + 1];
@@ -467,6 +476,12 @@ impl ProgressiveAxis {
         [0, 1].map(|axis| PictureAxis::with_reach(lattice, axis, seen[axis].clone(), self.reach))
     }
 
+    /// Cell radius at a place along the gradient, 0 at its start and 1 at its end.
+    #[inline]
+    pub fn radius_of(&self, along: f32) -> f32 {
+        (self.r_start_cells + self.r_delta_cells * along.clamp(0.0, 1.0)).min(MAX_CELL_RADIUS)
+    }
+
     /// Local cell radius `r = R_c(px, py) / h` in f64.
     pub fn radius_at(&self, px: f64, py: f64) -> f64 {
         let t = ((px - self.start[0]) * self.proj[0] + (py - self.start[1]) * self.proj[1])
@@ -668,9 +683,7 @@ impl ProgressiveTable {
     /// Local cell radius at table cell `(cx, cy)` in `pass`, identical to WGSL.
     #[inline]
     pub fn radius_at_cell(&self, axis: &ProgressiveAxis, cx: usize, cy: usize, pass: usize) -> f32 {
-        let t = (self.col_u[cx][pass] + self.row_u[cy][pass]).clamp(0.0, 1.0);
-        let r = axis.r_start_cells + axis.r_delta_cells * t;
-        r.min(MAX_CELL_RADIUS)
+        axis.radius_of(self.col_u[cx][pass] + self.row_u[cy][pass])
     }
 
     /// Conservative max raw texel loads and shader-weighted submission ops per shaded cell-sample across `rect` (`[x, y, w, h]`) and all MSAA samples.
@@ -877,3 +890,7 @@ impl ProgressiveSharpGrid {
 #[cfg(test)]
 #[path = "progressive_blur/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "progressive_blur/reference_tests.rs"]
+mod reference_tests;

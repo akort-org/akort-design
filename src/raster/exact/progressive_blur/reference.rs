@@ -1,12 +1,12 @@
-//! Variable-radius directional blur passes and texel evaluation for progressive blur.
+//! The passes of the progressive blur cell by cell, as WGSL has them; tests hold the row version against them.
 
 use super::super::lattice::{CanvasStep, PictureAxis, SHARE_ONE};
 use super::super::sampler::sampled;
 use super::super::store::store;
 use super::super::{FigmaRounding, PASS_COUNT};
 use super::{
-    LEVEL_SLACK, MAX_CELL_RADIUS, MAX_TAPS, ProgressiveAxis, ProgressiveSharpGrid,
-    ProgressiveTable, div_exact, gaussian_weight, sharp_blend_weight, sharp_tile_clamp_offset,
+    LEVEL_SLACK, MAX_TAPS, ProgressiveAxis, ProgressiveSharpGrid, ProgressiveTable,
+    div_exact_by_bits, gaussian_weight, sharp_blend_weight, sharp_tile_clamp_offset,
 };
 use crate::ir::BlurKernel;
 
@@ -76,13 +76,13 @@ fn divided_store(acc: [f32; 4], wsum: f32) -> [u8; 4] {
     }
     acc.map(|sum| {
         let part = (sum * LEVEL_SLACK).min(wsum);
-        store(div_exact(part, wsum))
+        store(div_exact_by_bits(part, wsum))
     })
 }
 
 /// One directional pass of variable-radius progressive layer blur into caller-owned `dst` and prefix-sum `nz`.
 #[allow(clippy::too_many_arguments)]
-pub fn blur_pass_layer_into(
+pub(super) fn blur_pass_layer_into(
     src: &[[u8; 4]],
     dst: &mut [[u8; 4]],
     nz: &mut [u32],
@@ -163,7 +163,7 @@ pub fn blur_pass_layer_into(
             }
             let center = src[dst_idx].map(|b| lut[usize::from(b)]);
             let (w0, inv_r) = if is_gaussian {
-                (1.0_f32, div_exact(1.0, r))
+                (1.0_f32, div_exact_by_bits(1.0, r))
             } else {
                 (r, 0.0)
             };
@@ -237,42 +237,9 @@ pub fn blur_pass_layer_into(
     }
 }
 
-/// One directional pass of variable-radius progressive layer blur (premul RGBA, zero outside tile).
-pub fn blur_pass_layer(
-    src: &[[u8; 4]],
-    axis: &ProgressiveAxis,
-    table: &ProgressiveTable,
-    pass_stage: usize,
-    pass: usize,
-    mode: FigmaRounding,
-) -> Vec<[u8; 4]> {
-    let [width, height] = table.size;
-    let mut out = vec![[0_u8; 4]; width * height];
-    let mut nz = vec![0_u32; (height + 1) * (width + 1)];
-    blur_pass_layer_into(src, &mut out, &mut nz, axis, table, pass_stage, pass, mode);
-    out
-}
-
-/// Both directional passes of progressive layer blur (`Pass 1` perpendicular, `Pass 2` parallel).
-pub fn blur_layer_cells(
-    src: &[[u8; 4]],
-    axis: &ProgressiveAxis,
-    table: &ProgressiveTable,
-    pass: usize,
-    mode: FigmaRounding,
-) -> Vec<[u8; 4]> {
-    let [width, height] = table.size;
-    let mut p1 = vec![[0_u8; 4]; width * height];
-    let mut out = vec![[0_u8; 4]; width * height];
-    let mut nz = vec![0_u32; (height + 1) * (width + 1)];
-    blur_pass_layer_into(src, &mut p1, &mut nz, axis, table, 0, pass, mode);
-    blur_pass_layer_into(&p1, &mut out, &mut nz, axis, table, 1, pass, mode);
-    out
-}
-
 /// One directional pass of variable-radius boxed progressive background blur into caller-owned `dst`.
 #[allow(clippy::too_many_arguments)]
-pub fn blur_pass_bg_into(
+pub(super) fn blur_pass_bg_into(
     src: &[[u8; 4]],
     dst: &mut [[u8; 4]],
     axis: &ProgressiveAxis,
@@ -321,7 +288,7 @@ pub fn blur_pass_bg_into(
             }
             let max_j = ((r.ceil() as i32) - 1).min(MAX_TAPS as i32);
             let (w0, inv_r) = if is_gaussian {
-                (1.0_f32, div_exact(1.0, r))
+                (1.0_f32, div_exact_by_bits(1.0, r))
             } else {
                 (r, 0.0)
             };
@@ -406,42 +373,9 @@ pub fn blur_pass_bg_into(
     }
 }
 
-/// One directional pass of variable-radius boxed progressive background blur.
-pub fn blur_pass_bg(
-    src: &[[u8; 4]],
-    axis: &ProgressiveAxis,
-    table: &ProgressiveTable,
-    limits: &[Vec<[[i32; 2]; PASS_COUNT]>; 2],
-    pass_stage: usize,
-    pass: usize,
-    mode: FigmaRounding,
-) -> Vec<[u8; 4]> {
-    let [width, height] = table.size;
-    let mut out = vec![[0_u8; 4]; width * height];
-    blur_pass_bg_into(src, &mut out, axis, table, limits, pass_stage, pass, mode);
-    out
-}
-
-/// Both directional passes of boxed progressive background blur.
-pub fn blur_bg_cells(
-    src: &[[u8; 4]],
-    axis: &ProgressiveAxis,
-    table: &ProgressiveTable,
-    limits: &[Vec<[[i32; 2]; PASS_COUNT]>; 2],
-    pass: usize,
-    mode: FigmaRounding,
-) -> Vec<[u8; 4]> {
-    let [width, height] = table.size;
-    let mut p1 = vec![[0_u8; 4]; width * height];
-    let mut out = vec![[0_u8; 4]; width * height];
-    blur_pass_bg_into(src, &mut p1, axis, table, limits, 0, pass, mode);
-    blur_pass_bg_into(&p1, &mut out, axis, table, limits, 1, pass, mode);
-    out
-}
-
 /// Evaluates one blurred cell step (identical to `PictureCells::evaluate`).
 #[inline]
-pub fn sample_cells(
+fn sample_cells(
     cells: &[[u8; 4]],
     stride: usize,
     [x, y]: [&CanvasStep; 2],
@@ -464,7 +398,7 @@ pub fn sample_cells(
 
 /// Evaluates one canvas texel `(col, row)` in `pass`, blending with the 1:1 sharp surface when its tile is sharp-enabled.
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate_texel(
+pub(super) fn evaluate_texel(
     cells: &[[u8; 4]],
     stride: usize,
     axis: &ProgressiveAxis,
@@ -508,8 +442,7 @@ pub fn evaluate_texel(
                 sampled(parts, mode)
             });
             let vb = sample_cells(cells, stride, [&sx_steps[sx], &sy_steps[sy]], pass, mode);
-            let t = (ux[sx] + uy[sy]).clamp(0.0, 1.0);
-            let r = (axis.r_start_cells + axis.r_delta_cells * t).min(MAX_CELL_RADIUS);
+            let r = axis.radius_of(ux[sx] + uy[sy]);
             let w = sharp_blend_weight(r);
             let inv_w = 1.0 - w;
             for ch in 0..4 {

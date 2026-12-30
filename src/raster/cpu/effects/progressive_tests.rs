@@ -92,7 +92,7 @@ fn wide_progressive_layer_charges_every_live_buffer() {
         .unwrap();
     assert!(
         generous.peak_bytes() > 12 * 1024 * 1024,
-        "expected peak > 12 MiB for cells+p1+nz, got {}",
+        "expected peak > 12 MiB for the cells of both stages, the row buffers and the layer, got {}",
         generous.peak_bytes()
     );
     assert_eq!(generous.current_bytes(), 0);

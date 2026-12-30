@@ -27,8 +27,8 @@ pub fn unit_color(sampled: u32, mode: FigmaRounding) -> f32 {
 pub(super) fn half_float(sampled: u32) -> u32 {
     // As an f32 these two quotients lie on a tie, which goes up.
     let sampled = sampled + u32::from(sampled == 65_455 || sampled == 65_519);
-    let unit = 1 << (sampled.max(1024).ilog2() - 10);
-    (sampled + unit / 2) / unit * unit
+    let dropped = sampled.max(1024).ilog2() - 10;
+    ((sampled + (1 << dropped >> 1)) >> dropped) << dropped
 }
 
 /// `f32(sampled / 65535)` from exact products, as the first terms of the series in 1/65536.

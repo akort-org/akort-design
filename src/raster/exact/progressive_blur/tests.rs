@@ -1,5 +1,21 @@
+use super::reference::evaluate_texel;
 use super::*;
 use crate::ir::FigmaRounding;
+
+/// Both stages over the whole table, as the renderer runs them.
+fn blur_cells(
+    src: &[[u8; 4]],
+    axis: &ProgressiveAxis,
+    table: &ProgressiveTable,
+    limits: Option<&BoxLimits>,
+    mode: FigmaRounding,
+) -> Vec<[u8; 4]> {
+    let plan = BlurPlan::new(axis, table, limits, None);
+    let (mut across, mut out) = (vec![[0; 4]; src.len()], vec![[0; 4]; src.len()]);
+    blur_stage_into(src, &mut across, axis, table, &plan, limits, (0, 0), mode);
+    blur_stage_into(&across, &mut out, axis, table, &plan, limits, (1, 0), mode);
+    out
+}
 
 #[test]
 fn lattice_m_matches_oracle3_eval_all_table() {
@@ -166,14 +182,14 @@ fn layer_blur_matches_eval_all_upright_and_slanted() {
         }
     }
     let (axis, table) = synthetic_table([1.0, 0.0], [0.0, 1.0]);
-    let out = blur_layer_cells(&src, &axis, &table, 0, FigmaRounding::Plugin);
+    let out = blur_cells(&src, &axis, &table, None, FigmaRounding::Plugin);
     let row = |y: usize| -> Vec<u8> { (4..12).map(|x| out[y * 16 + x][3]).collect() };
     assert_eq!(row(2), [0, 0, 0, 9, 246, 255, 255, 255]);
     assert_eq!(row(8), [0, 0, 21, 80, 175, 233, 255, 255]);
     assert_eq!(row(14), [2, 14, 39, 76, 126, 164, 188, 201]);
 
     let (axis_s, table_s) = synthetic_table([-0.8, 0.6], [0.6, 0.8]);
-    let out_s = blur_layer_cells(&src, &axis_s, &table_s, 0, FigmaRounding::Plugin);
+    let out_s = blur_cells(&src, &axis_s, &table_s, None, FigmaRounding::Plugin);
     let got_s: Vec<u8> = (4..12).map(|x| out_s[8 * 16 + x][3]).collect();
     let want_s: [u8; 8] = [0, 5, 26, 82, 169, 231, 252, 255];
     for (i, (&g, &w)) in got_s.iter().zip(&want_s).enumerate() {
@@ -198,12 +214,12 @@ fn bg_blur_matches_eval_all_upright_and_slanted() {
         vec![[[(2.5 * 256.0) as i32, (13.5 * 256.0) as i32]; PASS_COUNT]; 16],
     ];
     let (axis, table) = synthetic_table([1.0, 0.0], [0.0, 1.0]);
-    let out = blur_bg_cells(&bg, &axis, &table, &limits, 0, FigmaRounding::Plugin);
+    let out = blur_cells(&bg, &axis, &table, Some(&limits), FigmaRounding::Plugin);
     let got: Vec<u8> = (3..13).map(|x| out[8 * 16 + x][0]).collect();
     assert_eq!(got, [0, 0, 0, 21, 80, 175, 233, 255, 255, 255]);
 
     let (axis_s, table_s) = synthetic_table([-0.8, 0.6], [0.6, 0.8]);
-    let out_s = blur_bg_cells(&bg, &axis_s, &table_s, &limits, 0, FigmaRounding::Plugin);
+    let out_s = blur_cells(&bg, &axis_s, &table_s, Some(&limits), FigmaRounding::Plugin);
     let got_s: Vec<u8> = (3..13).map(|x| out_s[8 * 16 + x][0]).collect();
     let want_s: [u8; 10] = [0, 0, 5, 26, 82, 169, 231, 252, 255, 255];
     for (i, (&g, &w)) in got_s.iter().zip(&want_s).enumerate() {
@@ -220,7 +236,7 @@ fn gaussian_progressive_blur_keeps_flat_colour_and_blurs_step() {
     let flat = vec![[180, 90, 30, 255]; 16 * 16];
     let (mut axis, table) = synthetic_table([1.0, 0.0], [0.0, 1.0]);
     axis.kernel = BlurKernel::Gaussian;
-    let out = blur_layer_cells(&flat, &axis, &table, 0, FigmaRounding::Export);
+    let out = blur_cells(&flat, &axis, &table, None, FigmaRounding::Export);
     assert_eq!(out[8 * 16 + 8], [180, 90, 30, 255]);
 
     let mut step = vec![[0_u8; 4]; 16 * 16];
@@ -229,7 +245,7 @@ fn gaussian_progressive_blur_keeps_flat_colour_and_blurs_step() {
             step[y * 16 + x] = [255; 4];
         }
     }
-    let out_step = blur_layer_cells(&step, &axis, &table, 0, FigmaRounding::Export);
+    let out_step = blur_cells(&step, &axis, &table, None, FigmaRounding::Export);
     assert!(out_step[8 * 16 + 7][3] > 20 && out_step[8 * 16 + 7][3] < 200);
     assert!(out_step[8 * 16 + 8][3] > out_step[8 * 16 + 7][3]);
 }

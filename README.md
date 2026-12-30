@@ -216,7 +216,7 @@ akort-design render design.fig --node 1:2 --node 1:3 -o out/
 # Import a .fig into a modular .akd project and build it back
 # (creating a split project also ensures <project>/.gitignore ignores .akort/)
 akort-design import design.fig --split -o ./my-design --large-file
-akort-design build ./my-design -o rebuilt.fig --large-file
+akort-design --root my-design build . -o rebuilt.fig --large-file
 
 # Inspect what lies at a point of a rendered picture
 akort-design inspect-at card.akd --node card --x 32 --y 24 --depth all --out insp

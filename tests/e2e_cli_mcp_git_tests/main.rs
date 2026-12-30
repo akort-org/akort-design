@@ -13,6 +13,7 @@ mod inspect;
 mod render_batch;
 mod source_ext;
 mod sync_back;
+mod watch;
 
 use std::collections::BTreeMap;
 use std::fs;

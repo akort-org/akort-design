@@ -58,6 +58,7 @@ pub const RULE_UNKNOWN_BIND_FIELD: &str = "unknown-bind-field";
 pub const RULE_TOKEN_TYPE_MISMATCH: &str = "token-type-mismatch";
 pub const RULE_GRADIENT_INTERPOLATION_NOT_DRAWN: &str = "gradient-interpolation-not-drawn";
 pub const RULE_GLASS_NOT_DRAWN: &str = "glass-not-drawn";
+pub const RULE_GLASS_NOT_CHECKED: &str = "glass-not-checked";
 
 pub const OPENPENCIL_RULE_IDS: &[&str] = &[
     RULE_WCAG_CONTRAST,
@@ -107,6 +108,7 @@ pub const ALL_RULE_IDS: &[&str] = &[
     RULE_TOKEN_TYPE_MISMATCH,
     RULE_GRADIENT_INTERPOLATION_NOT_DRAWN,
     RULE_GLASS_NOT_DRAWN,
+    RULE_GLASS_NOT_CHECKED,
 ];
 
 /// Rule-selection and severity preset for [`LintConfig`].

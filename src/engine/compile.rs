@@ -923,7 +923,10 @@ impl DesignEngine {
             }
             extend_diagnostics_dedup(&mut diagnostics, bake_diagnostics);
         } else {
-            extend_diagnostics_dedup(&mut diagnostics, ignored_values(&doc));
+            extend_diagnostics_dedup(
+                &mut diagnostics,
+                ignored_values(&doc, opts.eff_overlay, limits),
+            );
         }
 
         let rebuilt =

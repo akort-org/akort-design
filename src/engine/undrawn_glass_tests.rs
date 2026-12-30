@@ -99,7 +99,10 @@ fn reported(doc: &AkDesignDocument) -> Vec<(String, bool)> {
     let shaper = CosmicTextShaper::new();
     let view = resolve_document_view(doc, None, None, &shaper, &limits).expect("resolve");
     let found = lines(view.diagnostics);
-    assert_eq!(found, lines(super::super::resolve::ignored_values(doc)));
+    assert_eq!(
+        found,
+        lines(super::super::resolve::ignored_values(doc, None, &limits))
+    );
     found
 }
 
@@ -163,7 +166,7 @@ fn imported_glass_is_counted_without_a_node() {
     };
     layer(&mut doc, "label").wire_guid = Some(guid);
     layer(&mut doc, "label").effects = vec![glass(true)];
-    let found = super::super::resolve::ignored_values(&doc);
+    let found = super::super::resolve::ignored_values(&doc, None, &DesignLimits::default());
     let [found] = found.as_slice() else {
         panic!("{found:#?}");
     };
@@ -172,4 +175,20 @@ fn imported_glass_is_counted_without_a_node() {
         found.message,
         "1 imported glass effect(s) on a text or an icon are kept for the .fig file, but not drawn, e.g. in label"
     );
+}
+
+#[test]
+fn a_root_that_cannot_be_expanded_is_reported() {
+    let mut doc = document(Vec::new());
+    layer(&mut doc, "label").effects = vec![glass(true)];
+    let limits = DesignLimits {
+        max_expanded_instances: 0,
+        ..DesignLimits::default()
+    };
+    let found = super::super::resolve::ignored_values(&doc, None, &limits);
+    let found = found
+        .iter()
+        .map(|d| (d.code.as_str(), d.node_id.as_deref()));
+    let found: Vec<_> = found.collect();
+    assert!(found.contains(&("GlassNotChecked", Some("a"))), "{found:?}");
 }

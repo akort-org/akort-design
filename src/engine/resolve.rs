@@ -93,7 +93,7 @@ pub(crate) fn resolve_scoped_view(
         stored_geometry: BTreeSet::new(),
         diagnostics,
     };
-    let ignored = ignored_input(doc, &resolved, scope.is_none(), uses, &limits);
+    let ignored = ignored_input(doc, &resolved, scope.is_none(), overlay, uses, &limits);
     extend_diagnostics_dedup(&mut resolved.diagnostics, ignored);
 
     let stale = stale_stored_text_nodes(doc);
@@ -142,6 +142,7 @@ fn ignored_input<'a>(
     doc: &'a AkDesignDocument,
     view: &ResolvedView,
     is_whole_view: bool,
+    overlay: Option<&ThemeOverlay>,
     uses: OverrideUses<'a>,
     limits: &DesignLimits,
 ) -> Vec<CapabilityDiagnostic> {
@@ -150,7 +151,7 @@ fn ignored_input<'a>(
     }
     let mut found = IgnoredInput::new(doc);
     uses.report(doc, limits, is_whole_view, &mut found);
-    report_undrawn_glass(doc, Some(view), is_whole_view, &mut found);
+    report_undrawn_glass(doc, Some(view), is_whole_view, overlay, limits, &mut found);
     if is_whole_view {
         report_ignored_values(doc, doc.nodes.values(), doc.styles.iter(), &mut found);
         return found.into_diagnostics();
@@ -169,10 +170,14 @@ fn ignored_input<'a>(
 }
 
 /// What an unedited import states and no renderer applies; its overrides take a view to judge.
-pub(super) fn ignored_values(doc: &AkDesignDocument) -> Vec<CapabilityDiagnostic> {
+pub(super) fn ignored_values(
+    doc: &AkDesignDocument,
+    overlay: Option<&ThemeOverlay>,
+    limits: &DesignLimits,
+) -> Vec<CapabilityDiagnostic> {
     let mut found = IgnoredInput::new(doc);
     report_ignored_values(doc, doc.nodes.values(), doc.styles.iter(), &mut found);
-    report_undrawn_glass(doc, None, true, &mut found);
+    report_undrawn_glass(doc, None, true, overlay, limits, &mut found);
     found.into_diagnostics()
 }
 

@@ -19,10 +19,11 @@ pub(crate) enum IgnoredKind {
     TokenTypeMismatch,
     GradientInterpolationNotDrawn,
     GlassNotDrawn,
+    GlassNotChecked,
 }
 
 impl IgnoredKind {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::OverrideTargetNotFound,
         Self::OverrideTargetNotShown,
         Self::OverridePropertyMissing,
@@ -31,6 +32,7 @@ impl IgnoredKind {
         Self::TokenTypeMismatch,
         Self::GradientInterpolationNotDrawn,
         Self::GlassNotDrawn,
+        Self::GlassNotChecked,
     ];
 
     pub(crate) fn code(self) -> &'static str {
@@ -43,6 +45,7 @@ impl IgnoredKind {
             Self::TokenTypeMismatch => "TokenTypeMismatch",
             Self::GradientInterpolationNotDrawn => "GradientInterpolationNotDrawn",
             Self::GlassNotDrawn => "GlassNotDrawn",
+            Self::GlassNotChecked => "GlassNotChecked",
         }
     }
 
@@ -86,6 +89,7 @@ impl IgnoredKind {
             Self::GradientInterpolationNotDrawn => {
                 "gradient(s) keep their colour interpolation for the .fig file, but are drawn without it"
             }
+            Self::GlassNotChecked => "layer(s) could not be checked for glass that is not drawn",
             Self::GlassNotDrawn => {
                 "glass effect(s) on a text or an icon are kept for the .fig file, but not drawn"
             }

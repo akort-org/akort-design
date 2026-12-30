@@ -461,6 +461,64 @@ fn glass_in_a_component_is_reported_once() {
     assert_eq!(drawn(&engine, true), [], "the target does not show it");
 }
 
+/// The glass findings of an unedited import: `check`, a cold and a cached render, and `--direct`.
+fn glass_of_import(source: &str) -> [usize; 4] {
+    let (dir, engine) = project(source);
+    let (built, _) = engine
+        .compile_to_fig_reported(FILE, None, None)
+        .expect("build");
+    let dir = dir.path();
+    std::fs::copy(dir.join(&built.path), dir.join("built.fig")).expect("copy");
+    std::fs::remove_file(dir.join(FILE)).expect("old source");
+    engine.import("built.fig", FILE).expect("import");
+    let of_render = |is_direct| {
+        let found = drawn(&engine, is_direct).into_iter();
+        found.filter(|diag| diag.code == GLASS.0).count()
+    };
+    let lint = checked(&engine).into_iter();
+    let lint = lint.filter(|issue| issue.rule == GLASS.1).count();
+    [lint, of_render(false), of_render(false), of_render(true)]
+}
+
+#[test]
+fn glass_of_an_unedited_import_is_judged_by_what_its_instances_show() {
+    let hidden = CHIP.replace(
+        "fill=#000000\n",
+        "fill=#000000 visible=false { glass depth=20 }\n",
+    );
+    let shows = r#"instance "chip" id="s.c" { override "chip.label" visible=true }"#;
+    assert_eq!(glass_of_import(&design(&hidden, shows)), [1; 4]);
+    let keeps = r#"instance "chip" id="s.c""#;
+    assert_eq!(glass_of_import(&design(&hidden, keeps)), [0; 4]);
+}
+
+#[test]
+fn glass_on_a_text_that_a_token_hides_is_not_reported() {
+    let source = |token: &str| {
+        let label = format!("fill=#000000 {{ glass depth=20\n bind visible ${token} }}\n");
+        let chip = CHIP.replace("fill=#000000\n", &label);
+        let off = "bool shown = true\n    bool gone = false";
+        let source = design("", "").replacen("bool shown = true", off, 1);
+        source.replacen(
+            "artboard",
+            &format!("internal-components {{ {chip} }}\n  artboard"),
+            1,
+        )
+    };
+    for (token, count) in [("gone", 0), ("shown", 1)] {
+        let (_dir, engine) = project(&source(token));
+        assert_eq!(checked(&engine).len(), count, "{token}");
+        assert_eq!(drawn(&engine, false).len(), count, "{token}");
+        assert_eq!(drawn(&engine, true), [], "{token}");
+        let [lint, cold, cached, direct] = glass_of_import(&source(token));
+        assert_eq!(
+            [lint, cold, cached, direct],
+            [count, count, count, 0],
+            "{token}"
+        );
+    }
+}
+
 #[test]
 fn glass_that_is_drawn_or_hidden_is_not_reported() {
     for screen in [

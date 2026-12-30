@@ -1,13 +1,17 @@
 //! Finds glass on layers whose kind draws none: the layer or the instance that states it is named once.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::error::DesignError;
 use crate::ir::{
-    AkDesignDocument, Effect, ExpandedInstance, IgnoredInput, IgnoredKind, InstanceOverride,
-    NodeId, NodeKind, NodeRecord, OccurrenceId, OverrideValue, ResolvedView, VisualField,
+    AkDesignDocument, Effect, IgnoredInput, IgnoredKind, InstanceOverride, NodeId, NodeKind,
+    NodeRecord, OccurrenceId, OverrideValue, ResolvedView, ThemeOverlay, VisualField,
     has_visible_glass,
 };
 use crate::layout::{matching_overrides, resolve_occurrence};
+use crate::limits::DesignLimits;
+use crate::scene::tree::expand_subtree_with_limits;
+use crate::variables::resolve::resolve_view_bindings_with_diagnostics;
 
 use super::cache::find_style;
 
@@ -20,11 +24,13 @@ struct Reporter<'a, 'o> {
 
 /// Reports glass that is kept but not drawn, on the layers that `view` shows.
 ///
-/// With `is_whole` the layers that no page shows outside of an instance are judged too, by what they state themselves.
+/// With `is_whole` the roots that `view` leaves out, or all of them without a view, are expanded and judged too.
 pub(super) fn report_undrawn_glass<'a>(
     doc: &'a AkDesignDocument,
     view: Option<&ResolvedView>,
     is_whole: bool,
+    overlay: Option<&ThemeOverlay>,
+    limits: &DesignLimits,
     out: &mut IgnoredInput<'a>,
 ) {
     let mut reporter = Reporter {
@@ -38,24 +44,66 @@ pub(super) fn report_undrawn_glass<'a>(
     if !is_whole {
         return;
     }
-    let mut judged = None;
-    for node in doc.nodes.values().filter(|node| may_state_glass(doc, node)) {
-        let judged = judged.get_or_insert_with(|| view.map(outside_instances).unwrap_or_default());
-        if !judged.contains(&node.id) {
-            reporter.stated(node);
+    let roots = roots_to_expand(doc, view);
+    let mut instances = BTreeMap::new();
+    for root in &roots {
+        match expand_subtree_with_limits(doc, &root.id, limits) {
+            Ok(expanded) => instances.extend(expanded),
+            Err(error) => reporter.not_checked(root, &error),
+        }
+    }
+    if instances.is_empty() {
+        return;
+    }
+    match resolve_view_bindings_with_diagnostics(doc, &instances, overlay) {
+        Ok((tokens, bindings, _)) => reporter.shown(&ResolvedView {
+            tokens,
+            bindings,
+            instances,
+            ..ResolvedView::default()
+        }),
+        Err(error) => {
+            for root in roots {
+                reporter.not_checked(root, &error);
+            }
         }
     }
 }
 
-/// The layers that the view shows as they are, and not only as part of an instance.
-fn outside_instances(view: &ResolvedView) -> BTreeSet<&NodeId> {
-    let is_outside = |layer: &&ExpandedInstance| {
-        let above = |layer: &ExpandedInstance| view.instances.get(layer.parent.as_ref()?);
-        let mut around = std::iter::successors(above(layer), |layer| above(layer));
-        !around.any(|layer| layer.effective_node.kind == NodeKind::Instance)
+/// The outermost layers that `view` leaves out and that can show glass on a layer without an outline.
+fn roots_to_expand<'a>(
+    doc: &'a AkDesignDocument,
+    view: Option<&ResolvedView>,
+) -> Vec<&'a NodeRecord> {
+    let stating: Vec<&NodeRecord> = doc
+        .nodes
+        .values()
+        .filter(|node| may_state_glass(doc, node))
+        .collect();
+    if stating.is_empty() {
+        return Vec::new();
+    }
+    // The tree is validated, so the walk ends.
+    let root_of = |node| {
+        let above = |node: &&'a NodeRecord| doc.nodes.get(node.parent.as_ref()?);
+        std::iter::successors(Some(node), above).last()
     };
-    let layers = view.instances.values().filter(is_outside);
-    layers.map(|layer| &layer.source_node_id).collect()
+    let mut ids: BTreeSet<&NodeId> = stating
+        .into_iter()
+        .filter_map(root_of)
+        .map(|root| &root.id)
+        .collect();
+    match view {
+        Some(view) => {
+            let layers = view.instances.values();
+            for layer in layers.filter(|layer| layer.parent.is_none()) {
+                ids.remove(&layer.source_node_id);
+            }
+        }
+        // Any instance may show the glass that a component states.
+        None => ids.extend(doc.pages.iter().flat_map(|page| &page.root_children)),
+    }
+    ids.into_iter().filter_map(|id| doc.nodes.get(id)).collect()
 }
 
 impl<'a> Reporter<'a, '_> {
@@ -88,28 +136,10 @@ impl<'a> Reporter<'a, '_> {
         }
     }
 
-    /// Judges a layer by the document alone.
-    fn stated(&mut self, node: &'a NodeRecord) {
-        let doc = self.doc;
-        // The tree is validated, so the walk ends.
-        let mut around =
-            std::iter::successors(Some(node), |node| doc.nodes.get(node.parent.as_ref()?));
-        if !around.all(is_visible) {
-            return;
-        }
-        if !node.kind.draws_glass() {
-            self.report(node, None, node.kind);
-            return;
-        }
-        for ov in &node.instance_overrides {
-            if !states_glass(doc, ov) {
-                continue;
-            }
-            let target = override_target(doc, &ov.target_path);
-            if let Some(target) = target.filter(|t| !t.kind.draws_glass() && is_visible(t)) {
-                self.report(node, Some(&ov.target_path), target.kind);
-            }
-        }
+    fn not_checked(&mut self, root: &'a NodeRecord, error: &DesignError) {
+        self.out.on_node(IgnoredKind::GlassNotChecked, root, || {
+            format!("the glass effects in this layer could not be checked: {error}")
+        });
     }
 
     fn report(&mut self, author: &'a NodeRecord, override_path: Option<&'a str>, kind: NodeKind) {
@@ -170,18 +200,6 @@ fn states_glass(doc: &AkDesignDocument, ov: &InstanceOverride) -> bool {
             find_style(doc, name).is_some_and(|(_, style)| has_visible_glass(&style.effects))
         }
         _ => false,
-    })
-}
-
-fn override_target<'a>(doc: &'a AkDesignDocument, path: &str) -> Option<&'a NodeRecord> {
-    let last = path.rsplit('/').next()?;
-    doc.nodes.get(&NodeId::new(last)).or_else(|| {
-        let mut nodes = doc.nodes.values();
-        nodes.find(|node| {
-            node.source_id
-                .as_ref()
-                .is_some_and(|id| id.as_str() == last)
-        })
     })
 }
 

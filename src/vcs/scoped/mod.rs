@@ -170,6 +170,7 @@ pub(crate) struct ScopeKeyPlan {
     pub(crate) scoped_node_locals: BTreeSet<String>,
     pub(crate) ambiguous_scoped_nodes: BTreeSet<NodeId>,
     pub(crate) node_file_aliases: BTreeMap<(usize, String, String), String>,
+    pub(crate) node_inferred_files: BTreeMap<(usize, NodeId), String>,
     pub(crate) scoped_page_locals: BTreeSet<String>,
     pub(crate) ambiguous_scoped_pages: BTreeSet<NodeId>,
     pub(crate) page_file_aliases: BTreeMap<(usize, String, String), String>,
@@ -248,17 +249,220 @@ impl ScopeKeyPlan {
             }
         }
 
+        let has_unknown_for_scoped_node = node_presence.values().any(|infos| {
+            infos.iter().any(|info| info.has_unknown_file)
+                && (infos.iter().any(|info| info.count > 1)
+                    || (is_merge
+                        && infos.len() == 3
+                        && infos[0].count == 0
+                        && infos[1].count > 0
+                        && infos[2].count > 0
+                        && !infos[1].has_unknown_file
+                        && !infos[2].has_unknown_file
+                        && infos[1].files != infos[2].files))
+        });
+
         let nodes = analyze_entity_map(node_presence, ambiguous_scoped_nodes, is_merge);
         let pages = analyze_entity_map(page_presence, ambiguous_scoped_pages, is_merge);
-        Self {
+        let mut plan = Self {
             scoped_node_locals: nodes.scoped_locals,
             ambiguous_scoped_nodes: nodes.ambiguous_scoped,
             node_file_aliases: nodes.file_aliases,
+            node_inferred_files: BTreeMap::new(),
             scoped_page_locals: pages.scoped_locals,
             ambiguous_scoped_pages: pages.ambiguous_scoped,
             page_file_aliases: pages.file_aliases,
             has_single_holder_scoped: nodes.has_single_holder_scoped
                 || pages.has_single_holder_scoped,
+        };
+        if has_unknown_for_scoped_node {
+            plan.resolve_parent_paired_unknowns(docs);
+        }
+        plan
+    }
+
+    /// Rule 4: pairs file-less holders of colliding local ids with a unique scoped peer under the same parent, top-down from page roots.
+    fn resolve_parent_paired_unknowns(&mut self, docs: &[&AkDesignDocument]) {
+        #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+        enum ParentKey {
+            Page(NodeId),
+            Node(MergeEntityKey),
+        }
+
+        let doc_count = docs.len();
+        let mut used_canon_ids: Vec<BTreeSet<NodeId>> = vec![BTreeSet::new(); doc_count];
+        for (doc_idx, doc) in docs.iter().enumerate() {
+            for (id, node) in &doc.nodes {
+                if let Some(sid) = &node.source_id
+                    && self.scoped_node_locals.contains(sid.as_str())
+                    && let Some(file) = node_file(doc, id)
+                {
+                    let orig_sc = scoped_id(sid.as_str(), &file);
+                    if !self.ambiguous_scoped_nodes.contains(&orig_sc) {
+                        let canon_file = self.canonical_node_file(doc_idx, sid.as_str(), &file);
+                        used_canon_ids[doc_idx].insert(scoped_id(sid.as_str(), canon_file));
+                    }
+                }
+            }
+        }
+
+        let mut visited: Vec<BTreeSet<&NodeId>> = vec![BTreeSet::new(); doc_count];
+        let mut current_wave: BTreeMap<ParentKey, Vec<(usize, &NodeId)>> = BTreeMap::new();
+        for (doc_idx, doc) in docs.iter().enumerate() {
+            for page in &doc.pages {
+                let page_key = self.canonical_page_id(doc_idx, doc, &page.id);
+                let bucket = current_wave.entry(ParentKey::Page(page_key)).or_default();
+                for root_id in &page.root_children {
+                    if doc.nodes.contains_key(root_id) && visited[doc_idx].insert(root_id) {
+                        bucket.push((doc_idx, root_id));
+                    }
+                }
+            }
+        }
+
+        #[derive(Default, Clone)]
+        struct LocalSlots<'a> {
+            unknowns: Vec<&'a NodeId>,
+            known_files: Vec<String>,
+        }
+
+        while !current_wave.is_empty() {
+            let mut next_wave: BTreeMap<ParentKey, Vec<(usize, &NodeId)>> = BTreeMap::new();
+
+            for (_, entries) in current_wave {
+                let mut resolved: Vec<(usize, &NodeId, MergeEntityKey)> =
+                    Vec::with_capacity(entries.len());
+                let mut by_local: BTreeMap<&str, Vec<LocalSlots<'_>>> = BTreeMap::new();
+
+                for &(doc_idx, id) in &entries {
+                    let Some(node) = docs[doc_idx].nodes.get(id) else {
+                        continue;
+                    };
+                    match &node.source_id {
+                        Some(sid) if self.scoped_node_locals.contains(sid.as_str()) => {
+                            let slots = by_local
+                                .entry(sid.as_str())
+                                .or_insert_with(|| vec![LocalSlots::default(); doc_count]);
+                            if let Some(file) = node_file(docs[doc_idx], id) {
+                                let orig_sc = scoped_id(sid.as_str(), &file);
+                                if !self.ambiguous_scoped_nodes.contains(&orig_sc) {
+                                    let canon_file = self
+                                        .canonical_node_file(doc_idx, sid.as_str(), &file)
+                                        .to_owned();
+                                    slots[doc_idx].known_files.push(canon_file.clone());
+                                    resolved.push((
+                                        doc_idx,
+                                        id,
+                                        MergeEntityKey::RawNode(scoped_id(
+                                            sid.as_str(),
+                                            &canon_file,
+                                        )),
+                                    ));
+                                } else {
+                                    resolved.push((
+                                        doc_idx,
+                                        id,
+                                        MergeEntityKey::RawNode(id.clone()),
+                                    ));
+                                }
+                            } else {
+                                slots[doc_idx].unknowns.push(id);
+                            }
+                        }
+                        Some(sid) => {
+                            resolved.push((doc_idx, id, MergeEntityKey::Source(sid.clone())));
+                        }
+                        None => {
+                            resolved.push((doc_idx, id, MergeEntityKey::RawNode(id.clone())));
+                        }
+                    }
+                }
+
+                for (local, slots) in by_local {
+                    let any_unknown = slots.iter().any(|slot| !slot.unknowns.is_empty());
+                    if !any_unknown {
+                        continue;
+                    }
+                    let multi_known_in_one_doc =
+                        slots.iter().any(|slot| slot.known_files.len() > 1);
+                    let distinct_known_files: BTreeSet<&str> = slots
+                        .iter()
+                        .flat_map(|slot| slot.known_files.iter().map(String::as_str))
+                        .collect();
+                    let unique_peer_file =
+                        if !multi_known_in_one_doc && distinct_known_files.len() == 1 {
+                            distinct_known_files.into_iter().next().map(str::to_owned)
+                        } else {
+                            None
+                        };
+
+                    for (doc_idx, slot) in slots.into_iter().enumerate() {
+                        if slot.unknowns.is_empty() {
+                            continue;
+                        }
+                        if slot.unknowns.len() == 1
+                            && slot.known_files.is_empty()
+                            && let Some(ref peer_file) = unique_peer_file
+                        {
+                            let id = slot.unknowns[0];
+                            let target = scoped_id(local, peer_file);
+                            if !docs[doc_idx].nodes.contains_key(&target)
+                                && used_canon_ids[doc_idx].insert(target.clone())
+                            {
+                                self.node_inferred_files
+                                    .insert((doc_idx, id.clone()), peer_file.clone());
+                                resolved.push((doc_idx, id, MergeEntityKey::RawNode(target)));
+                                continue;
+                            }
+                        }
+                        for id in slot.unknowns {
+                            resolved.push((doc_idx, id, MergeEntityKey::RawNode(id.clone())));
+                        }
+                    }
+                }
+
+                for (doc_idx, id, node_key) in resolved {
+                    let Some(node) = docs[doc_idx].nodes.get(id) else {
+                        continue;
+                    };
+                    if node.children.is_empty() {
+                        continue;
+                    }
+                    let bucket = next_wave.entry(ParentKey::Node(node_key)).or_default();
+                    for child_id in &node.children {
+                        if docs[doc_idx].nodes.contains_key(child_id)
+                            && visited[doc_idx].insert(child_id)
+                        {
+                            bucket.push((doc_idx, child_id));
+                        }
+                    }
+                }
+            }
+
+            current_wave = next_wave;
+        }
+    }
+
+    fn canonical_page_id(
+        &self,
+        doc_idx: usize,
+        doc: &AkDesignDocument,
+        page_id: &NodeId,
+    ) -> NodeId {
+        let local = local_id(page_id);
+        if self.scoped_page_locals.contains(local.as_ref()) {
+            if let Some(file) = node_file(doc, page_id) {
+                let orig_sc = scoped_id(&local, &file);
+                if !self.ambiguous_scoped_pages.contains(&orig_sc) {
+                    let canon_file = self.canonical_page_file(doc_idx, local.as_ref(), &file);
+                    return scoped_id(&local, canon_file);
+                }
+            }
+            page_id.clone()
+        } else if split_scoped_id(page_id.as_str()).is_some() {
+            NodeId::new(local.as_ref())
+        } else {
+            page_id.clone()
         }
     }
 
@@ -299,6 +503,9 @@ impl ScopeKeyPlan {
                         let canon_file = self.canonical_node_file(doc_idx, sid.as_str(), &file);
                         return MergeEntityKey::RawNode(scoped_id(sid.as_str(), canon_file));
                     }
+                } else if let Some(inferred) = self.node_inferred_files.get(&(doc_idx, id.clone()))
+                {
+                    return MergeEntityKey::RawNode(scoped_id(sid.as_str(), inferred));
                 }
                 MergeEntityKey::RawNode(id.clone())
             }
@@ -324,15 +531,18 @@ pub(crate) fn normalize_doc_for_plan(
             continue;
         };
         let target = if plan.scoped_node_locals.contains(sid.as_str()) {
-            let Some(file) = node_file(doc, id) else {
-                continue;
-            };
-            let orig_scoped = scoped_id(sid.as_str(), &file);
-            if plan.ambiguous_scoped_nodes.contains(&orig_scoped) {
+            if let Some(file) = node_file(doc, id) {
+                let orig_scoped = scoped_id(sid.as_str(), &file);
+                if plan.ambiguous_scoped_nodes.contains(&orig_scoped) {
+                    continue;
+                }
+                let canon_file = plan.canonical_node_file(doc_idx, sid.as_str(), &file);
+                scoped_id(sid.as_str(), canon_file)
+            } else if let Some(inferred) = plan.node_inferred_files.get(&(doc_idx, id.clone())) {
+                scoped_id(sid.as_str(), inferred)
+            } else {
                 continue;
             }
-            let canon_file = plan.canonical_node_file(doc_idx, sid.as_str(), &file);
-            scoped_id(sid.as_str(), canon_file)
         } else if let Some((local, _)) = split_scoped_id(id.as_str()) {
             NodeId::new(local.as_ref())
         } else {

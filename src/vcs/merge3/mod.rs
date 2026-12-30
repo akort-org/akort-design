@@ -390,12 +390,31 @@ pub fn merge_scenes_with_budget_and_limits(
                         > 1
                 });
             if has_collision {
+                let sid_str = rep_node
+                    .and_then(|n| n.source_id.as_ref())
+                    .map(|s| s.as_str());
+                let doc_has_collision_and_prov = |doc: &AkDesignDocument, id: &NodeId| {
+                    let has_prov = doc
+                        .provenance
+                        .as_ref()
+                        .and_then(|p| p.node_sources.get(&canon_id))
+                        .is_some_and(|s| !s.file.is_empty());
+                    let dup_in_doc = sid_str.is_some_and(|want| {
+                        doc.nodes
+                            .values()
+                            .filter(|n| n.source_id.as_ref().map(|s| s.as_str()) == Some(want))
+                            .take(2)
+                            .count()
+                            > 1
+                    });
+                    has_prov && dup_in_doc && tracked_bare_in_preserved(doc, id)
+                };
                 let preserved_bare = [(&ours_n, &o_orig), (&theirs_n, &t_orig)]
                     .into_iter()
                     .find_map(|(doc, orig)| {
                         let id = orig.as_ref()?;
                         (split_scoped_id(id.as_str()).is_none()
-                            && tracked_bare_in_preserved(doc, id))
+                            && doc_has_collision_and_prov(doc, id))
                         .then(|| id.clone())
                     });
                 if let Some(bare) = preserved_bare {

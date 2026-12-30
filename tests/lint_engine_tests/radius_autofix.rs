@@ -62,8 +62,8 @@ fn radius_autofix_snaps_within_2px_and_leaves_far_values_untouched() {
             "far value {far_id} must not suggest snapping to 32: {hint}"
         );
         assert!(
-            hint.contains("radius_scale") && hint.contains("token"),
-            "far value {far_id} should suggest radius_scale or token: {hint}"
+            !hint.contains("radius_scale") && hint.contains("radius token"),
+            "far value {far_id} should suggest a token, not the unsettable radius_scale: {hint}"
         );
     }
 

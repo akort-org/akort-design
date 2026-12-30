@@ -558,7 +558,7 @@ impl<'a> StyleChecker<'a> {
             ),
             (None, None) => (
                 format!("Node `{name}` radius {radius:.1}px{corners} is off the radius scale"),
-                format!("Add {radius}px to `radius_scale` or bind {label} to a radius token"),
+                format!("Bind {label} to a radius token, or keep it if this size is intended"),
             ),
         };
         (

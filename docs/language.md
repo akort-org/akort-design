@@ -52,7 +52,9 @@ design "Hello" version=1 {
 - If you repeat an attribute, the last value wins. The exception is `fill=`: each one adds a paint.
 
 ### Ids
-Every page and node needs an `id`, such as `id="header.title"`, that is unique in the project. Ids use dot-kebab-case: `^[a-z][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*$`. The first segment starts with a letter; later ones may start with a digit, as in `stat.1`. Ids like `12:34` come from a `.fig` and require `check --lossless`. `render` and `build` accept ids that `check` rejects, but warn with `IdInvalid` or `IdMissing`. Run `fmt --assign-ids` to add missing ids.
+Every page and node needs an `id`, such as `id="header.title"`, that is unique in its `.akd` file; other files of the project may use the same id. Ids use dot-kebab-case: `^[a-z][a-z0-9-]*(\.[a-z0-9][a-z0-9-]*)*$`. The first segment starts with a letter; later ones may start with a digit, as in `stat.1`. Ids like `12:34` come from a `.fig` and require `check --lossless`. `render` and `build` accept ids that `check` rejects, but warn with `IdInvalid` or `IdMissing`. Run `fmt --assign-ids` to add missing ids.
+
+Inside a file, an id means the layer of that file. Reach a component of another file through its import, as in `component="card.header"`. Where a command, `link-to`, or a pattern needs a layer whose id several files use, write the file in front: `--node "screens/home.akd#header"`. A bare id that fits several files is an error that lists the choices. Ids like `12:34` must stay unique in the whole project.
 
 ## Projects and imports
 ### File extensions: .akd and .akdesign

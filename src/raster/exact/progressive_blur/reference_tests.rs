@@ -216,7 +216,7 @@ impl Case {
                     [x, y],
                     pass,
                     self.mode,
-                    |dx, dy| sharp.at(x + dx, y + dy),
+                    |dx, dy| sharp.at(i64::from(x) + i64::from(dx), i64::from(y) + i64::from(dy)),
                 ));
             }
         }
@@ -404,5 +404,25 @@ fn a_blur_reads_no_more_than_its_taps() {
             kept < 2 * table * 9 / 10,
             "{kept} cells kept out of 2 x {table}"
         );
+    }
+}
+
+#[test]
+fn the_sharp_picture_is_read_past_the_ends_of_the_canvas_coordinates() {
+    let texels = [[1; 4], [2; 4]];
+    for (first, columns) in [(i32::MIN, [1, 1, 2, 2]), (i32::MAX - 1, [1, 1, 2, 2])] {
+        let mut picture = SharpPicture {
+            texels: &texels,
+            size: [2, 1],
+            origin: [first, 0],
+            goes_on: true,
+        };
+        let read = |picture: &SharpPicture<'_>| {
+            let around = i64::from(first) - 1..=i64::from(first) + 2;
+            around.map(|x| picture.at(x, 0)[0]).collect::<Vec<u8>>()
+        };
+        assert_eq!(read(&picture), columns);
+        picture.goes_on = false;
+        assert_eq!(read(&picture), [0, 1, 2, 0]);
     }
 }

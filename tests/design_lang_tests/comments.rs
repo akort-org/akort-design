@@ -197,7 +197,14 @@ fn samples() -> Vec<String> {
             continue;
         }
         let text = fs::read_to_string(path).unwrap();
-        for block in text.split("```akd\n").skip(1) {
+        for block in text.split("```akd").skip(1) {
+            // Attributes such as `expect-error=` may follow; `akd-fragment` is another language.
+            let Some((attributes, block)) = block.split_once('\n') else {
+                continue;
+            };
+            if !attributes.is_empty() && !attributes.starts_with(' ') {
+                continue;
+            }
             let block = block.split("```").next().unwrap();
             // Some blocks show only a part of a file.
             if parse_source(block, None, MODE).is_ok() {
@@ -206,7 +213,7 @@ fn samples() -> Vec<String> {
             }
         }
     }
-    assert!(in_docs >= 5, "only {in_docs} examples of the docs parse");
+    assert!(in_docs > 10, "only {in_docs} examples of the docs parse");
     sources
 }
 

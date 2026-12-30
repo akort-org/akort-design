@@ -22,10 +22,12 @@ pub struct SharpPicture<'p> {
 }
 
 impl SharpPicture<'_> {
+    /// Wide coordinates, as the neighbours of the outermost canvas texels are no `i32` any more.
     #[inline]
-    pub(super) fn at(&self, x: i32, y: i32) -> Texel {
-        let [width, height] = self.size;
-        let (mut x, mut y) = (x - self.origin[0], y - self.origin[1]);
+    pub(super) fn at(&self, x: i64, y: i64) -> Texel {
+        let [width, height] = self.size.map(i64::from);
+        let [left, top] = self.origin.map(i64::from);
+        let (mut x, mut y) = (x - left, y - top);
         if self.goes_on {
             (x, y) = (x.clamp(0, width - 1), y.clamp(0, height - 1));
         } else if x < 0 || y < 0 || x >= width || y >= height {
@@ -121,8 +123,12 @@ impl SeenCells<'_> {
             let step = &self.grid.sub_steps[1][row][down];
             self.mix_cells(mixed, step);
             let next = y + sharp_tile_clamp_offset(y, down);
-            for (out, x) in sharp.iter_mut().zip(texels.start - 1..=texels.end) {
-                let [near, next] = [y, next].map(|y| self.sharp.map_or([0; 4], |all| all.at(x, y)));
+            for (out, x) in sharp
+                .iter_mut()
+                .zip(i64::from(texels.start) - 1..=i64::from(texels.end))
+            {
+                let [near, next] = [i64::from(y), i64::from(next)]
+                    .map(|y| self.sharp.map_or([0; 4], |all| all.at(x, y)));
                 *out = std::array::from_fn(|channel| {
                     3 * u16::from(near[channel]) + u16::from(next[channel])
                 });

@@ -54,6 +54,7 @@ pub enum Stage {
     DisplayListRecord,
     CacheDlWrite,
     ImageDecode,
+    GpuInitWait,
     GpuAdapterInit,
     GpuDeviceInit,
     GpuPipelineCompile,
@@ -68,7 +69,7 @@ pub enum Stage {
 }
 
 impl Stage {
-    pub const COUNT: usize = 26;
+    pub const COUNT: usize = 27;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::FileRead,
@@ -86,6 +87,7 @@ impl Stage {
         Self::DisplayListRecord,
         Self::CacheDlWrite,
         Self::ImageDecode,
+        Self::GpuInitWait,
         Self::GpuAdapterInit,
         Self::GpuDeviceInit,
         Self::GpuPipelineCompile,
@@ -116,6 +118,7 @@ impl Stage {
             Self::DisplayListRecord => "display_list_record",
             Self::CacheDlWrite => "cache_dl_write",
             Self::ImageDecode => "image_decode",
+            Self::GpuInitWait => "gpu_init_wait",
             Self::GpuAdapterInit => "gpu_adapter_init",
             Self::GpuDeviceInit => "gpu_device_init",
             Self::GpuPipelineCompile => "gpu_pipeline_compile",
@@ -144,7 +147,8 @@ impl Stage {
             Self::CacheKeyHash | Self::CacheDlRead | Self::FigEncode | Self::CacheDlWrite => {
                 StageCategory::Cache
             }
-            Self::GpuAdapterInit
+            Self::GpuInitWait
+            | Self::GpuAdapterInit
             | Self::GpuDeviceInit
             | Self::GpuPipelineCompile
             | Self::GpuUpload
@@ -355,6 +359,7 @@ pub struct OpStat {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GpuPass {
     pub label: String,
+    /// Since the session started: the frame's CPU start plus the GPU offset within the frame.
     pub start_us: f64,
     pub duration_us: f64,
 }

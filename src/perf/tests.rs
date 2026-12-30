@@ -369,11 +369,14 @@ fn nothing_recorded_when_inactive() {
         let _o = op(PaintOp::Fill);
         count(Counter::DisplayListCommands, 99);
         set_cache(CacheOutcome::Hit);
-        record_gpu_passes(vec![GpuPass {
-            label: "pass".to_owned(),
-            start_us: 1.0,
-            duration_us: 2.0,
-        }]);
+        record_gpu_passes(
+            std::time::Instant::now(),
+            vec![GpuPass {
+                label: "pass".to_owned(),
+                start_us: 1.0,
+                duration_us: 2.0,
+            }],
+        );
         note("ShouldNotRun", || {
             called.store(true, Ordering::Relaxed);
             "never".to_owned()
@@ -431,11 +434,14 @@ fn serde_round_trip_and_counters_and_gpu_passes() {
         count(Counter::PeakRequestBytes, 300);
         set_cache(CacheOutcome::Bypass);
         note("GpuTimestampsUnavailable", || "test adapter".to_owned());
-        record_gpu_passes(vec![GpuPass {
-            label: "backdrop_blur".to_owned(),
-            start_us: 12.5,
-            duration_us: 45.25,
-        }]);
+        record_gpu_passes(
+            std::time::Instant::now(),
+            vec![GpuPass {
+                label: "backdrop_blur".to_owned(),
+                start_us: 12.5,
+                duration_us: 45.25,
+            }],
+        );
     }
     let report = session.finish();
     assert!(!report.events.is_empty());
@@ -485,6 +491,7 @@ fn exact_stage_names_and_categories() {
         ),
         (Stage::CacheDlWrite, "cache_dl_write", StageCategory::Cache),
         (Stage::ImageDecode, "image_decode", StageCategory::Ingest),
+        (Stage::GpuInitWait, "gpu_init_wait", StageCategory::Gpu),
         (
             Stage::GpuAdapterInit,
             "gpu_adapter_init",

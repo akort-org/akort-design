@@ -10,7 +10,7 @@ use std::ops::Range;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
 #[cfg(not(target_arch = "wasm32"))]
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::device::{GpuContext, lock_recovering};
@@ -298,6 +298,7 @@ struct PassTimerState {
     failed: Option<String>,
     chunk_capacity: u32,
     device: wgpu::Device,
+    started: Instant,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -492,6 +493,7 @@ pub(super) fn install_with_chunk_queries(
         failed: None,
         chunk_capacity,
         device: ctx.device.clone(),
+        started: Instant::now(),
     };
     let prev = ACTIVE_TIMER
         .try_with(|cell| cell.borrow_mut().replace(state))
@@ -532,11 +534,12 @@ fn resolve_and_record(state: PassTimerState, ctx: &GpuContext) {
         return;
     }
 
+    let started = state.started;
     let result = resolve_gpu_ticks(&state, ctx, &ranges, &offsets, total_bytes);
     drop(state);
     match result {
         Ok(raw) => match convert_timestamps(&raw, ctx.queue.get_timestamp_period()) {
-            Ok(passes) => crate::perf::record_gpu_passes(passes),
+            Ok(passes) => crate::perf::record_gpu_passes(started, passes),
             Err(reason) => crate::perf::note(NOTE_TIMESTAMPS_FAILED, || reason),
         },
         Err(reason) => crate::perf::note(NOTE_TIMESTAMPS_FAILED, || reason),

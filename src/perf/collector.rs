@@ -220,7 +220,11 @@ impl Collector {
     }
 
     #[cfg(all(not(target_arch = "wasm32"), any(feature = "gpu", test)))]
-    pub(super) fn record_gpu_passes(&self, passes: Vec<GpuPass>) {
+    pub(super) fn record_gpu_passes(&self, frame_start: Instant, mut passes: Vec<GpuPass>) {
+        let anchor = frame_start.saturating_duration_since(self.started_at);
+        for pass in &mut passes {
+            pass.start_us += anchor.as_secs_f64() * 1e6;
+        }
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if state.finished {
             return;

@@ -624,12 +624,12 @@ pub(crate) fn has_current_session() -> bool {
 }
 
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "gpu", test)))]
-pub(crate) fn record_gpu_passes(passes: Vec<GpuPass>) {
+pub(crate) fn record_gpu_passes(frame_start: Instant, passes: Vec<GpuPass>) {
     if ACTIVE.load(Ordering::Relaxed) == 0 {
         return;
     }
     if let Some(collector) = current_collector() {
-        collector.record_gpu_passes(passes);
+        collector.record_gpu_passes(frame_start, passes);
     }
 }
 

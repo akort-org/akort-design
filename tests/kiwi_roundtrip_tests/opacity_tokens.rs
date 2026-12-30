@@ -238,7 +238,7 @@ fn binds(fields: &[(&str, u32)]) -> (&'static str, KiwiValue) {
     ("variableConsumptionMap", kv_obj([("entries", list)]))
 }
 
-fn black() -> (&'static str, KiwiValue) {
+pub(crate) fn black() -> (&'static str, KiwiValue) {
     let zero = || KiwiValue::Float(0.0);
     let color = kv_obj([
         ("r", zero()),

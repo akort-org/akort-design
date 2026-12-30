@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::ir::binding::{BindingField, effective_binding};
-use crate::ir::{AutoLayout, NodeRecord, Paint, PaintKind, SizingMode, Stroke};
+use crate::ir::{AutoLayout, CornerRadii, NodeRecord, Paint, PaintKind, SizingMode, Stroke};
 
 use super::{LITERAL_EPSILON, OverrideFlags, adopt_stroke_geometry, select_bindings};
 use crate::scene::tree::{is_fill_binding_field, is_stroke_binding_field};
@@ -189,9 +189,15 @@ pub(super) fn rebase_on_variant(
             &mut radii.bottom_left,
         ),
     ] {
-        def.number(field, own, base, new);
+        if !inst.stated_defaults.corner_radii {
+            def.number(field, own, base, new);
+        }
     }
-    inst.corner_radii = radii;
+    if !inst.stated_defaults.corner_radii {
+        inst.corner_radii = radii;
+        let is_sharp = radii == CornerRadii::default();
+        inst.stated_defaults.corner_radii = is_sharp && radii != new.corner_radii;
+    }
     follow(
         &mut inst.corner_smoothing,
         &old.corner_smoothing,
@@ -213,10 +219,13 @@ pub(super) fn rebase_on_variant(
     }
     rebase_strokes(&def, inst, old, new, flags);
 
-    // The component's opacity and visibility reach an instance only through a token.
-    if def.is_copy(BindingField::Opacity, false) {
-        inst.opacity = 1.0;
+    if !flags.opacity_overridden && !inst.stated_defaults.opacity {
+        let own = inst.opacity;
+        inst.opacity = new.opacity;
+        def.number(BindingField::Opacity, own, old.opacity, &mut inst.opacity);
+        inst.stated_defaults.opacity = inst.opacity == 1.0 && inst.opacity != new.opacity;
     }
+    // The component's visibility reaches an instance only through a token.
     if def.is_copy(BindingField::Visible, false) {
         inst.visible = true;
     }
@@ -375,7 +384,7 @@ fn rebase_strokes(
 mod tests {
     use super::super::{ComponentChange, inherit_component_properties};
     use super::*;
-    use crate::ir::{ColorRgba, CornerRadii, LayoutMode, Padding, StrokeAlign};
+    use crate::ir::{ColorRgba, LayoutMode, Padding, StrokeAlign};
 
     fn paint(hex: &str, token: Option<&str>) -> Paint {
         Paint {

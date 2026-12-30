@@ -27,7 +27,7 @@ fn files_below(dir: &Path) -> Vec<PathBuf> {
     found
 }
 
-fn rewrite(dir: &Path, change: impl Fn(&str, String) -> String) {
+pub(crate) fn rewrite(dir: &Path, change: impl Fn(&str, String) -> String) {
     for path in files_below(dir) {
         let name = path.to_str().expect("utf-8").to_owned();
         if name.ends_with(".akd") || name.ends_with(".json") {

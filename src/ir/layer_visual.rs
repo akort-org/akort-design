@@ -442,12 +442,12 @@ impl VisualField {
                 corners,
             } => {
                 let uniform = (stated & UNIFORM_BIT != 0).then_some(*uniform);
-                node.corner_radii = overridden_corners(
+                node.state_corner_radii(overridden_corners(
                     node.corner_radii,
                     *independent,
                     uniform,
                     unpack(*stated, *corners),
-                );
+                ));
             }
             Self::BorderWeights {
                 independent,

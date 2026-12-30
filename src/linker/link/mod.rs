@@ -14,7 +14,7 @@ use crate::ir::{
     ProjectProvenance, ProjectSourceIndex, SharedStyle, SourceSpan, ThemeOverlay,
     VariableCollection, VariableValue, ViewportSpec, normalize_f32,
 };
-use crate::kiwi::convert::name_stored_percent;
+use crate::kiwi::convert::{name_stored_percent, state_stored_defaults};
 use crate::layout::check_stated_matrix;
 use crate::limits::DesignLimits;
 use crate::linker::graph::ProjectGraph;
@@ -389,6 +389,7 @@ pub fn link_project_with_limits(
         provenance: Some(provenance),
     };
     name_stored_percent(&mut document, &limits)?;
+    state_stored_defaults(&mut document, &limits)?;
 
     Ok(LinkedProject {
         document,

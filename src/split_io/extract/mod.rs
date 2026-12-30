@@ -213,7 +213,9 @@ pub fn extract_component_with_limits(
         wrapped_child.transform = Transform2D::identity();
         wrapped_child.visible = true;
         wrapped_child.locked = false;
-        wrapped_child.opacity = 1.0;
+        if wrapped_child.states_opacity() {
+            wrapped_child.state_opacity(1.0);
+        }
         wrapped_child.blend_mode = BlendMode::PassThrough;
         wrapped_child.rotation = 0.0;
         wrapped_child.flip_x = false;

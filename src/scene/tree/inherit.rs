@@ -80,6 +80,8 @@ pub(super) fn inherit_component_properties(
         owns(inst, BindingField::Stroke(0)),
     );
 
+    let owns_opacity = owns(inst, BindingField::Opacity);
+
     inherit_auto_layout(
         &mut inst.auto_layout,
         inst.explicit_layout,
@@ -110,7 +112,10 @@ pub(super) fn inherit_component_properties(
     if inst.effects.is_empty() {
         inst.effects = comp.effects.clone();
     }
-    if inst.corner_radii == CornerRadii::default() {
+    if !flags.opacity_overridden && !owns_opacity && !inst.states_opacity() {
+        inst.opacity = comp.opacity;
+    }
+    if !inst.states_corner_radii() {
         inst.corner_radii = comp.corner_radii;
     }
     if inst.corner_smoothing == 0.0 {
@@ -202,12 +207,19 @@ fn replace_swapped_out_component(
     if flags.render_only {
         if !flags.opacity_overridden {
             inst.opacity = new.opacity;
+            inst.stated_defaults.opacity = false;
         }
         inst.clips_content = new.clips_content;
+    } else if !flags.opacity_overridden
+        && old.is_some_and(|old| (inst.opacity - old.opacity).abs() <= LITERAL_EPSILON)
+        && !inst.stated_defaults.opacity
+    {
+        inst.opacity = 1.0;
     }
     inst.effects.clear();
     inst.style_refs.retain(|k, _| !is_effect_style_key(k));
     inst.corner_radii = CornerRadii::default();
+    inst.stated_defaults.corner_radii = false;
     inst.corner_smoothing = 0.0;
     inst.auto_layout = None;
     if flags.size_overridden {
@@ -406,7 +418,16 @@ fn literal_overrides(inst: &NodeRecord, comp: &NodeRecord, field: BindingField) 
         let is_stated = own_al.mode != LayoutMode::None || own.abs() > LITERAL_EPSILON;
         is_stated && (own - base).abs() > LITERAL_EPSILON
     };
-    let corner = |value: fn(&CornerRadii) -> f32| differs(0.0, &|n| value(&n.corner_radii));
+    // Stated radii are a statement about all four corners, so a corner of 0 in them hides a token too.
+    let corner = |value: fn(&CornerRadii) -> f32| {
+        let (own, base) = (value(&inst.corner_radii), value(&comp.corner_radii));
+        let is_copy = inst.corner_radii == comp.corner_radii;
+        inst.stated_defaults.corner_radii
+            || (inst.states_corner_radii()
+                && !is_copy
+                && own.is_finite()
+                && (own == 0.0 || (own - base).abs() > LITERAL_EPSILON))
+    };
     let option = |value: fn(&NodeRecord) -> Option<f32>| {
         value(inst)
             .is_some_and(|own| value(comp).is_none_or(|base| (own - base).abs() > LITERAL_EPSILON))
@@ -451,7 +472,7 @@ fn literal_overrides(inst: &NodeRecord, comp: &NodeRecord, field: BindingField) 
         BindingField::CornerRadiusTopRight => corner(|r| r.top_right),
         BindingField::CornerRadiusBottomRight => corner(|r| r.bottom_right),
         BindingField::CornerRadiusBottomLeft => corner(|r| r.bottom_left),
-        BindingField::Opacity => differs(1.0, &|n| n.opacity),
+        BindingField::Opacity => inst.stated_defaults.opacity || differs(1.0, &|n| n.opacity),
         BindingField::Visible => !inst.visible && comp.visible,
         BindingField::StrokeWeight => {
             let base = comp

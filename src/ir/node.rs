@@ -689,6 +689,8 @@ pub struct NodeRecord {
     pub auto_layout: Option<AutoLayout>,
     #[serde(default, skip_serializing_if = "ExplicitLayoutFields::is_empty")]
     pub explicit_layout: ExplicitLayoutFields,
+    #[serde(default, skip_serializing_if = "crate::ir::StatedDefaults::is_empty")]
+    pub stated_defaults: crate::ir::StatedDefaults,
     pub layout_sizing_h: SizingMode,
     pub layout_sizing_v: SizingMode,
     pub layout_grow: f32,
@@ -767,6 +769,7 @@ impl Default for NodeRecord {
             stroke_look: None,
             auto_layout: None,
             explicit_layout: ExplicitLayoutFields::default(),
+            stated_defaults: crate::ir::StatedDefaults::default(),
             layout_sizing_h: SizingMode::Fixed,
             layout_sizing_v: SizingMode::Fixed,
             layout_grow: 0.0,
@@ -835,6 +838,7 @@ impl NodeRecord {
         self.rotation = normalize_f32(self.rotation);
         self.corner_radii.normalize();
         self.corner_smoothing = normalize_f32(self.corner_smoothing);
+        self.normalize_stated_defaults();
         for fill in &mut self.fills {
             fill.normalize();
         }

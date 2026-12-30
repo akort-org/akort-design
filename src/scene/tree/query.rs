@@ -553,7 +553,7 @@ pub(super) fn apply_matching_overrides(
                 flags.strokes_overridden = true;
             }
             OverrideValue::Opacity(opacity) => {
-                node.opacity = *opacity;
+                node.state_opacity(*opacity);
                 node.variable_bindings
                     .fields
                     .retain(|k, _| !is_opacity_binding_field(k));

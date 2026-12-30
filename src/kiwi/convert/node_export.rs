@@ -47,6 +47,7 @@ use super::raw_match::{
     canonicalize_node_for_raw_match, children_raw_positions_valid, raw_parent_pos,
     set_parent_index_on_nc, text_shaping_matches_raw_nc,
 };
+use super::stated_defaults;
 use super::stroke_looks;
 use super::text::export_node_text_and_derived;
 use super::utf::{
@@ -799,6 +800,7 @@ fn export_one_node(
         strip_slice(&mut nc, raw_ref);
     }
     merge_raw_component_prop_assignments(&mut nc, raw_ref, c.proj_ctx, budget, &mut nc_res)?;
+    stated_defaults::drop_unstated(&mut nc, node);
     export_node_plugins(
         &mut nc,
         node,

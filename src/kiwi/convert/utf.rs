@@ -4,9 +4,9 @@ use sha2::{Digest, Sha256};
 
 use crate::error::DesignResult;
 use crate::ir::{
-    BlendMode, ColorRgba, InstanceOverride, MaskKind, NodeId, NodeKind, NodeRecord, OverrideValue,
-    PaintKind, PluginDataRecord, PreservedFigData, SourceId, StrokeAlign, StrokeCap, StrokeJoin,
-    Transform2D, WireGuid,
+    BlendMode, ColorRgba, CornerRadii, InstanceOverride, MaskKind, NodeId, NodeKind, NodeRecord,
+    OverrideValue, PaintKind, PluginDataRecord, PreservedFigData, SourceId, StrokeAlign, StrokeCap,
+    StrokeJoin, Transform2D, WireGuid,
 };
 use crate::kiwi::schema_table::{KiwiFieldType, KiwiSchema, KiwiValue};
 use crate::kiwi::wire::reserve_additional;
@@ -732,7 +732,17 @@ pub(super) fn export_node_base_props(
         nc.insert("maskType".to_owned(), KiwiValue::enum_named(mtype));
     }
 
-    let r = node.corner_radii;
+    write_corner_radii(nc, node.corner_radii);
+    if node.corner_smoothing > 0.0 {
+        nc.insert(
+            "cornerSmoothing".to_owned(),
+            KiwiValue::Float(node.corner_smoothing),
+        );
+    }
+}
+
+/// Writes `r` unless every corner is sharp, which a record leaves out.
+pub(super) fn write_corner_radii(nc: &mut BTreeMap<String, KiwiValue>, r: CornerRadii) {
     let any_r =
         r.top_left > 0.0 || r.top_right > 0.0 || r.bottom_right > 0.0 || r.bottom_left > 0.0;
     if any_r {
@@ -762,12 +772,6 @@ pub(super) fn export_node_base_props(
                 KiwiValue::Float(r.bottom_left),
             );
         }
-    }
-    if node.corner_smoothing > 0.0 {
-        nc.insert(
-            "cornerSmoothing".to_owned(),
-            KiwiValue::Float(node.corner_smoothing),
-        );
     }
 }
 

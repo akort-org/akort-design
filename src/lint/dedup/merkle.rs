@@ -605,6 +605,7 @@ pub(super) fn hash_node_merkle(
     feed_opt_str(&mut h, node.matrix.map(|m| format!("{m:?}")).as_deref());
     feed_str(&mut h, &format!("{:?}", node.constraints));
     feed_corner_radii(&mut h, node.corner_radii);
+    feed_str(&mut h, &format!("{:?}", node.stated_defaults));
     feed_f32(&mut h, node.corner_smoothing);
 
     feed_u64(&mut h, node.fills.len() as u64);

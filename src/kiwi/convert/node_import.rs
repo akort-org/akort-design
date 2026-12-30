@@ -878,7 +878,7 @@ pub(super) fn project_node_record_from_nc(
         diagnostics.record(code, message, Some(node_id.as_str()));
     }
 
-    Ok(NodeRecord {
+    let mut record = NodeRecord {
         id: node_id,
         source_id,
         wire_guid: Some(guid),
@@ -938,6 +938,7 @@ pub(super) fn project_node_record_from_nc(
         stroke_look,
         auto_layout: layout.auto_layout,
         explicit_layout: crate::ir::ExplicitLayoutFields::default(),
+        stated_defaults: crate::ir::StatedDefaults::default(),
         layout_sizing_h: layout.layout_sizing_h,
         layout_sizing_v: layout.layout_sizing_v,
         layout_grow: layout.layout_grow,
@@ -968,7 +969,9 @@ pub(super) fn project_node_record_from_nc(
         variable_bindings,
         pinned_modes,
         style_refs,
-    })
+    };
+    super::stated_defaults::read(&mut record, nc);
+    Ok(record)
 }
 
 #[cfg(test)]

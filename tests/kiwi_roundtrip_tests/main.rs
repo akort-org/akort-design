@@ -34,6 +34,7 @@ mod regressions_b;
 mod render_memory;
 mod side_weights;
 mod slices;
+mod stated_defaults;
 mod streaming_zip;
 mod stroke_fresh;
 mod stroke_outlines;

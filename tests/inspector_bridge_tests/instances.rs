@@ -486,6 +486,44 @@ fn direct_instance_inherits_component_properties_and_substitutes_slots() {
     assert_eq!(card_children[1]["children"][0]["fill"], "#00ff00");
     assert_eq!(card_children[2]["text"], "Trailing Slot");
 }
+
+#[test]
+fn a_stated_radius_of_zero_beats_the_component() {
+    let mut board = make_artboard("screen", "Corners", 400.0, 300.0);
+    board.children = vec![NodeId::new("round"), NodeId::new("sharp")];
+    let component = NodeRecord {
+        id: NodeId::new("c"),
+        kind: NodeKind::Component,
+        name: "C".to_owned(),
+        width: 40.0,
+        height: 40.0,
+        corner_radii: CornerRadii::uniform(12.0),
+        fills: vec![solid_paint(0.0, 0.0, 0.0, 1.0, 1.0, None)],
+        ..NodeRecord::default()
+    };
+    let instance = |id: &str| NodeRecord {
+        id: NodeId::new(id),
+        parent: Some(board.id.clone()),
+        kind: NodeKind::Instance,
+        component_id: Some(component.id.clone()),
+        ..NodeRecord::default()
+    };
+    let (round, mut sharp) = (instance("round"), instance("sharp"));
+    sharp.state_corner_radii(CornerRadii::default());
+    let roots = vec![board.id.clone()];
+    let doc = make_doc_with_page("Corners", roots, vec![board, component, round, sharp]);
+    let result = project_to_inspector_v1(&doc, &BTreeMap::new(), &ProjectionOptions::default())
+        .expect("projection");
+    let parsed: Value = serde_json::from_str(&result.json).expect("json");
+    let children = &parsed["artboards"][0]["children"];
+    assert_eq!(children[0]["radius"], 12.0);
+    assert!(
+        children[1]["radius"]
+            .as_f64()
+            .is_none_or(|radius| radius == 0.0)
+    );
+}
+
 #[test]
 fn wide_hidden_component_instances_bounded_by_traversal_work_budget() {
     let hidden_count = 200usize;

@@ -42,8 +42,20 @@ impl<'a> LegacyDigestMatcher<'a> {
         {
             return true;
         }
-        // Before text level 13 the percentage of a Figma file had the key of the fraction.
         let mut older = node.clone();
+        // Before text level 14 a digest knew no stated default.
+        let preserved = doc.preserved.as_ref();
+        if !node.stated_defaults.is_empty() && preserved.is_some_and(|p| p.text_level < 14) {
+            older.stated_defaults = Default::default();
+            let modes = LEGACY_DIGEST_MODES.into_iter();
+            if modes
+                .chain([DigestMode::Current])
+                .any(|mode| matches(&older, mode))
+            {
+                return true;
+            }
+        }
+        // Before text level 13 the percentage of a Figma file had the key of the fraction.
         let fields = &mut older.variable_bindings.fields;
         let Some(token) = fields.remove(OPACITY_PERCENT_KEY) else {
             return false;

@@ -46,7 +46,7 @@ pub(super) fn format_node_geometry_attrs<'a>(
     if node.locked {
         out.push_str(" locked=true");
     }
-    if normalize_f32(node.opacity) != 1.0 {
+    if node.states_opacity() {
         let _ = write!(out, " opacity={}", fmt_f32(node.opacity));
     } else {
         format_token_shorthand(out, node, emitted_bindings, "opacity", "opacity");

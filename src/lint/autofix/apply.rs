@@ -134,12 +134,16 @@ fn apply_fix_op_to_node(node: &mut NodeRecord, op: &LintFixOp) -> bool {
                 value_as_f32(&op.replacement).is_some_and(|v| apply_f32_field(&mut node.height, v))
             }
             "opacity" => value_as_f32(&op.replacement).is_some_and(|v| {
-                if !node.opacity.is_finite() {
+                let changed = if !node.opacity.is_finite() {
                     node.opacity = normalize_f32(v);
                     true
                 } else {
                     apply_f32_field(&mut node.opacity, v)
+                };
+                if changed {
+                    node.state_opacity(node.opacity);
                 }
+                changed
             }),
             "corner_radii.top_left" => value_as_f32(&op.replacement)
                 .is_some_and(|v| apply_f32_field(&mut node.corner_radii.top_left, v)),

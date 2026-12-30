@@ -243,7 +243,7 @@ pub fn apply_to_document(doc: &mut AkDesignDocument, op: &EditOp) -> Result<(), 
             validate_opacity(*opacity)?;
             let rec = doc.nodes.get_mut(node).ok_or(EditRefusal::NodeNotFound)?;
             check_bound_field(rec, BindingField::Opacity)?;
-            rec.opacity = normalize_f32(*opacity);
+            rec.state_opacity(normalize_f32(*opacity));
         }
         EditOp::SetText { node, content } => {
             let rec = doc.nodes.get_mut(node).ok_or(EditRefusal::NodeNotFound)?;

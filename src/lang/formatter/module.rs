@@ -695,11 +695,7 @@ pub(super) fn format_radius_attrs<'a>(
     emitted_bindings: &mut BTreeSet<&'a str>,
 ) {
     let r = node.corner_radii;
-    let is_zero = normalize_f32(r.top_left) == 0.0
-        && normalize_f32(r.top_right) == 0.0
-        && normalize_f32(r.bottom_right) == 0.0
-        && normalize_f32(r.bottom_left) == 0.0;
-    if is_zero {
+    if !node.states_corner_radii() {
         format_token_shorthand(out, node, emitted_bindings, "radius", "corner_radii");
         return;
     }

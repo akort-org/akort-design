@@ -726,6 +726,7 @@ design "Buttons" version=1 {
 - Component names use PascalCase (`^[A-Z][A-Za-z0-9]*$`), except for [variants](#variants-and-component-sets).
 - `instance "button"` refers to the component by id or name. `instance "Save button" component="button"` also names the layer. For an imported component, use `component="alias.button"`.
 - An instance inherits its component's size and appearance. `w`, `h`, `fill`, and other attributes in the instance's header override them.
+- `opacity` and `radius` in the header replace the component's values; they are not multiplied or combined. This includes the defaults: `opacity=1` makes an instance of a half-transparent component opaque, and `radius=0` makes its corners sharp. Leave the attribute out to inherit.
 - A top-level `internal-components { component ... }` block holds components that don't appear on any page. Each file can have one, containing only `component` and `component-set`.
 - A component can't contain itself.
 

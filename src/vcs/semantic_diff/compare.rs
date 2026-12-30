@@ -301,6 +301,13 @@ fn diff_node_pair(
     push_prop_change(
         changes,
         key,
+        "stated_defaults",
+        &b.stated_defaults,
+        &h.stated_defaults,
+    );
+    push_prop_change(
+        changes,
+        key,
         "corner_smoothing",
         &b.corner_smoothing,
         &h.corner_smoothing,

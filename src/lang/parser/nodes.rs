@@ -627,7 +627,8 @@ impl<'a> Parser<'a> {
             "aspect-ratio" => node.proportions.ratio = Some(self.parse_aspect_ratio()?),
             "opacity" => {
                 if !self.take_token_binding(node, "opacity") {
-                    node.opacity = self.expect_f32("opacity")?;
+                    let opacity = self.expect_f32("opacity")?;
+                    node.state_opacity(opacity);
                 }
             }
             "blend" => {
@@ -665,7 +666,7 @@ impl<'a> Parser<'a> {
             }
             "radius" => {
                 if !self.take_token_binding(node, "corner_radii") {
-                    node.corner_radii = if self.peek().kind == TokenKind::LBracket {
+                    let radii = if self.peek().kind == TokenKind::LBracket {
                         let vals = self.parse_f32_array(4, "radius")?;
                         CornerRadii {
                             top_left: vals[0],
@@ -676,6 +677,7 @@ impl<'a> Parser<'a> {
                     } else {
                         CornerRadii::uniform(self.expect_f32("radius")?)
                     };
+                    node.state_corner_radii(radii);
                 }
             }
             "corner-smoothing" => node.corner_smoothing = self.expect_f32("corner-smoothing")?,

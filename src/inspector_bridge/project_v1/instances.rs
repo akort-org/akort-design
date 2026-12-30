@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 
 use crate::ir::{
-    AkDesignDocument, CornerRadii, ExpandedInstance, InstanceOverride, NodeId, NodeKind,
-    NodeRecord, OccurrenceId, OverrideValue, PropertyValue, TextData,
+    AkDesignDocument, ExpandedInstance, InstanceOverride, NodeId, NodeKind, NodeRecord,
+    OccurrenceId, OverrideValue, PropertyValue, TextData,
 };
 use crate::limits::MAX_INSTANCE_DEPTH;
 
@@ -114,7 +114,7 @@ pub(super) fn apply_matching_overrides(
                 }
             }
             OverrideValue::Opacity(opacity) => {
-                node.opacity = *opacity;
+                node.state_opacity(*opacity);
             }
             OverrideValue::Size { width, height } => {
                 node.width = *width;
@@ -151,7 +151,7 @@ pub(super) fn inherit_component_properties(
     if !effective_inst.clips_content {
         effective_inst.clips_content = resolved_comp.clips_content;
     }
-    if effective_inst.corner_radii == CornerRadii::default() {
+    if !effective_inst.states_corner_radii() {
         effective_inst.corner_radii = resolved_comp.corner_radii;
     }
     if effective_inst.corner_smoothing == 0.0 {

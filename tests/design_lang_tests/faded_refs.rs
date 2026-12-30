@@ -10,7 +10,8 @@ use akort_design::limits::DesignLimits;
 use akort_design::traits::{DesignFormatter, DesignParser};
 
 /// Every place for a colour token; `REF` is the token.
-const SITES: [&str; 30] = [
+const SITES: [&str; 31] = [
+    r#"instance "i" id="a" component="c" { override "x" color=REF }"#,
     r#"page "P" id="p" bg=REF { frame "f" id="a" }"#,
     r#"page "P" id="p" background=REF {}"#,
     r#"page "P" id="p" fill=REF {}"#,
@@ -196,6 +197,18 @@ fn an_override_paint_stores_the_faded_reference() {
         panic!("a solid paint");
     };
     assert_eq!(token_ref.as_deref(), Some("b{20%}"));
+}
+
+#[test]
+fn an_override_takes_color_for_fill() {
+    let with = |word| {
+        parse(&wrap(&format!(
+            r#"instance "i" id="a" component="c" {{ override "x" {word}=$b/60% }}"#
+        )))
+    };
+    assert_eq!(with("color"), with("fill"));
+    let text = AkDesignFormatter::new().format(&with("color"));
+    assert!(text.contains(r#"override "x" fill=$b/60%"#), "{text}");
 }
 
 #[test]

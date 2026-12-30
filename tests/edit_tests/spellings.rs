@@ -99,10 +99,16 @@ fn a_new_value_stays_apart_from_the_next_word() {
         &set_fill(0, token("blue")),
     );
     assert_patches(
-        &[(
-            r#"instance "c" id="i" { override t{fill #fff}}"#,
-            r#"instance "c" id="i" { override t{fill $blue}}"#,
-        )],
+        &[
+            (
+                r#"instance "c" id="i" { override "t" color=$ink/60% }"#,
+                r#"instance "c" id="i" { override "t" color=$blue }"#,
+            ),
+            (
+                r#"instance "c" id="i" { override t{fill #fff}}"#,
+                r#"instance "c" id="i" { override t{fill $blue}}"#,
+            ),
+        ],
         &override_fill(token("blue")),
     );
 }

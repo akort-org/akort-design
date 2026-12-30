@@ -748,7 +748,7 @@ The target is a layer id (`"button.label"`), the component's own id for its root
 |---|---|
 | `text="..."` | replace the text |
 | `visible=false` | hide or show the layer |
-| `fill=#fff`, `fill=$token`, `fill=none` | replace all fills |
+| `fill=#fff`, `fill=$token`, `fill=none`, `color=$token` | replace all fills; `color=` means `fill=` |
 | `{ fill ... fill ... }` | replace all fills, using any paint |
 | `stroke=#fff` | replace the stroke paint |
 | `stroke-paints { paint ... }` (or `fill ...`), `stroke-paints=[]` | replace the stroke with any paint, or remove it |

@@ -18,7 +18,7 @@ const PROP_FIELDS: [&str; 5] = [
     "INHERIT_FILL_STYLE_ID",
     "SLOT_CONTENT_ID",
 ];
-const SWAP_FIELD: &str = "OVERRIDDEN_SYMBOL_ID";
+pub(super) const SWAP_FIELD: &str = "OVERRIDDEN_SYMBOL_ID";
 pub(in crate::kiwi::convert) const TEXT_FIELD: &str = "TEXT_DATA";
 
 const UNSUPPORTED: &str = "ComponentPropertyRefUnsupported";

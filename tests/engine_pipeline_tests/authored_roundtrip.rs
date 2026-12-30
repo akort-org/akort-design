@@ -25,6 +25,7 @@ use tempfile::TempDir;
 
 use crate::common::write_workspace_file;
 
+mod prop_names;
 mod tokens;
 
 const BOX_TOLERANCE: f32 = 0.01;

@@ -7,8 +7,23 @@ use crate::ir::{
     authored_ref, binding_key, is_file_reference, join_ref, local_id, split_ref, split_scoped_id,
     was_imported,
 };
-use crate::linker::graph::ProjectGraph;
+use crate::linker::graph::{LoadedModule, ProjectGraph};
 use crate::variables::resolve::bound_paint_slot;
+
+/// For each module, the import aliases and the paths they stand for.
+pub(crate) type AliasTables = BTreeMap<String, BTreeMap<String, String>>;
+
+pub(crate) fn alias_tables(graph: &ProjectGraph) -> AliasTables {
+    let table = |module: &LoadedModule| {
+        let uses = module.parsed.uses.iter();
+        uses.map(|decl| (decl.alias.clone(), decl.module_path.clone()))
+            .collect()
+    };
+    let modules = graph.modules.iter();
+    modules
+        .map(|(rel_path, module)| (rel_path.clone(), table(module)))
+        .collect()
+}
 
 /// The id of a record that `raw_ref` names, which the file may lack; no token or style is named like that.
 ///
@@ -27,7 +42,7 @@ fn file_reference<'r>(
     is_file_reference(id).then_some(id)
 }
 
-pub(super) fn resolve_token_ref(
+pub(crate) fn resolve_token_ref(
     stored_ref: &str,
     module_path: &str,
     graph: &ProjectGraph,
@@ -316,7 +331,7 @@ fn find_style_in_module(
     Ok(None)
 }
 
-fn resolve_style_ref(
+pub(crate) fn resolve_style_ref(
     raw_ref: &str,
     module_path: &str,
     graph: &ProjectGraph,

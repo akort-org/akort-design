@@ -12,9 +12,10 @@ use super::{
     RULE_NO_HIDDEN_LAYERS, RULE_NO_OVERLAPPING_SIBLINGS, RULE_NO_PARENT_OVERFLOW,
     RULE_NO_PLACEHOLDER_NAMES, RULE_NO_REDUNDANT_GROUPS, RULE_NO_ZERO_SIZE, RULE_TOUCH_TARGET_SIZE,
     RULE_WCAG_CONTRAST, StyleChecker, collect_color_tokens, compute_depths, detect_overlaps_scoped,
-    find_matching_color_token, find_matching_text_style, has_binding, has_text_color_binding,
-    has_uncovered_text, has_visible_effects, has_visible_fills, has_visible_strokes,
-    is_interactive_node, is_placeholder_name, make_issue, run_covers_text, sibling_overlap_issues,
+    find_matching_color_token, find_matching_text_style, hardcoded_color_text, has_binding,
+    has_text_color_binding, has_uncovered_text, has_visible_effects, has_visible_fills,
+    has_visible_strokes, is_interactive_node, is_placeholder_name, make_issue, run_covers_text,
+    sibling_overlap_issues,
 };
 
 pub(crate) fn run_rules(
@@ -28,7 +29,7 @@ pub(crate) fn run_rules(
     // Where the issues of each occurrence start.
     let mut starts: Vec<(usize, &OccurrenceId)> = Vec::new();
     let mut style_values = Vec::new();
-    let color_tokens = collect_color_tokens(resolved);
+    let color_tokens = collect_color_tokens(doc, resolved);
     let style = StyleChecker::new(doc, resolved, config);
     let text_styles: Vec<(&str, &SharedStyle, &TextStyle)> = doc
         .styles
@@ -256,24 +257,27 @@ pub(crate) fn run_rules(
                 }
                 if let crate::ir::PaintKind::Solid { color, token_ref } = &fill.kind
                     && token_ref.is_none()
-                    && let Some(tok_name) = find_matching_color_token(
+                    && let Some(token) = find_matching_color_token(
                         *color,
                         &color_tokens,
                         config.color_match_tolerance,
                     )
                 {
+                    let (message, hint) = hardcoded_color_text(
+                        &node.name,
+                        &format!("fill[{idx}]"),
+                        &format!("`fills[{idx}]`"),
+                        *color,
+                        token,
+                    );
                     issues.push(make_issue(
                         RULE_NO_HARDCODED_COLORS,
                         config.effective_severity(LintSeverity::Warning),
                         Some(source_id),
                         doc,
                         source_index,
-                        format!(
-                            "Node `{}` fill[{idx}] uses hardcoded color {} matching token `{tok_name}`",
-                            node.name,
-                            color.to_hex_string()
-                        ),
-                        Some(format!("Bind `fills[{idx}]` to color token `{tok_name}`")),
+                        message,
+                        Some(hint),
                     ));
                 }
             }
@@ -286,24 +290,27 @@ pub(crate) fn run_rules(
                 }
                 if let crate::ir::PaintKind::Solid { color, token_ref } = &stroke.paint.kind
                     && token_ref.is_none()
-                    && let Some(tok_name) = find_matching_color_token(
+                    && let Some(token) = find_matching_color_token(
                         *color,
                         &color_tokens,
                         config.color_match_tolerance,
                     )
                 {
+                    let (message, hint) = hardcoded_color_text(
+                        &node.name,
+                        &format!("stroke[{idx}]"),
+                        &format!("`strokes[{idx}]`"),
+                        *color,
+                        token,
+                    );
                     issues.push(make_issue(
                         RULE_NO_HARDCODED_COLORS,
                         config.effective_severity(LintSeverity::Warning),
                         Some(source_id),
                         doc,
                         source_index,
-                        format!(
-                            "Node `{}` stroke[{idx}] uses hardcoded color {} matching token `{tok_name}`",
-                            node.name,
-                            color.to_hex_string()
-                        ),
-                        Some(format!("Bind `strokes[{idx}]` to color token `{tok_name}`")),
+                        message,
+                        Some(hint),
                     ));
                 }
             }
@@ -311,21 +318,19 @@ pub(crate) fn run_rules(
                 && text.default_style.color_token.is_none()
                 && !has_text_color_binding(node)
                 && let Some(color) = text.default_style.color
-                && let Some(tok_name) =
+                && let Some(token) =
                     find_matching_color_token(color, &color_tokens, config.color_match_tolerance)
             {
+                let (message, hint) =
+                    hardcoded_color_text(&node.name, "text", "text color", color, token);
                 issues.push(make_issue(
                     RULE_NO_HARDCODED_COLORS,
                     config.effective_severity(LintSeverity::Warning),
                     Some(source_id),
                     doc,
                     source_index,
-                    format!(
-                        "Node `{}` text uses hardcoded color {} matching token `{tok_name}`",
-                        node.name,
-                        color.to_hex_string()
-                    ),
-                    Some(format!("Bind text color to token `{tok_name}`")),
+                    message,
+                    Some(hint),
                 ));
             }
         }

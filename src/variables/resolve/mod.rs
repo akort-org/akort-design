@@ -1,6 +1,7 @@
 mod bindings;
 mod effects;
 mod ignored;
+mod invariant;
 mod overlay;
 mod page;
 mod report;
@@ -26,10 +27,11 @@ pub use bindings::{
 };
 pub(crate) use effects::{effect_color_index, shadow_color_mut, shadow_token};
 pub(crate) use ignored::report_ignored_values;
+pub(crate) use invariant::value_in_every_mode;
 pub(crate) use overlay::{
     alias_target, build_override_map, collection_mode_ids, find_collection,
-    lookup_effective_raw_value, normalize_token_key, parse_token_ref_target, resolve_alias_target,
-    shown_ref, token_target,
+    lookup_effective_raw_value, mode_ids, normalize_token_key, parse_token_ref_target,
+    resolve_alias_target, shown_ref, token_target,
 };
 pub use overlay::{merge_theme_overlays, merge_theme_overlays_for_doc, parse_token_override_value};
 pub(crate) use page::{page_background, token_color};

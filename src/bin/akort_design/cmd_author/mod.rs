@@ -21,7 +21,9 @@ use akort_design::assets::ValidationMode;
 use akort_design::engine::{CommitReport, DesignEngine, MatrixSweepOptions};
 use akort_design::error::{DesignError, DesignResult};
 use akort_design::fs::{FileSection, JailedFs};
-use akort_design::ir::{CompiledFigArtifact, LintSeverity, ThemeOverlay, ViewportSpec};
+use akort_design::ir::{
+    CompiledFigArtifact, LintFixSkip, LintSeverity, ThemeOverlay, ViewportSpec,
+};
 use akort_design::limits::DesignLimits;
 use akort_design::lint::{LintConfig, LintPreset};
 use akort_design::variables::TokenExportFormat;
@@ -389,6 +391,7 @@ fn run_lint(cmd: &ParsedCmd) -> DesignResult<u8> {
             })?;
         } else {
             println!("Applied {} lint fix(es) on `{rel}`", plan.ops.len());
+            print!("{}", skipped_fixes(&plan.skipped));
         }
         return Ok(0);
     }
@@ -423,6 +426,35 @@ fn run_lint(cmd: &ParsedCmd) -> DesignResult<u8> {
         );
     }
     Ok(if r.error_count > 0 { 1 } else { 0 })
+}
+
+/// One line for each token that a node could not be bound to, with all its properties.
+fn skipped_fixes(skipped: &[LintFixSkip]) -> String {
+    if skipped.is_empty() {
+        return String::new();
+    }
+    let mut out = format!("Skipped {} lint fix(es):\n", skipped.len());
+    let same = |a: &LintFixSkip, b: &LintFixSkip| {
+        (&a.node_id, &a.token, &a.reason) == (&b.node_id, &b.token, &b.reason)
+    };
+    for group in skipped.chunk_by(same) {
+        let first = &group[0];
+        let file = first.file.as_deref().map(|file| format!("{file}: "));
+        let properties = group.iter().map(|skip| {
+            let own = skip.property.as_str();
+            own.strip_prefix("variable_bindings.fields.").unwrap_or(own)
+        });
+        let properties: Vec<&str> = properties.collect();
+        out.push_str(&format!(
+            "  {}node `{}` {}: `{}` not bound: {}\n",
+            file.unwrap_or_default(),
+            first.node_id,
+            properties.join(", "),
+            first.token,
+            first.reason
+        ));
+    }
+    out
 }
 
 pub(super) fn matrix_opts(

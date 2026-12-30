@@ -48,8 +48,6 @@ pub(crate) enum StyleFix {
         current: f32,
         token: String,
         token_value: f32,
-        /// Literal to write where the module of the node cannot name the token.
-        otherwise: Option<f32>,
     },
 }
 
@@ -676,7 +674,6 @@ impl<'a> FlaggedFields<'a> {
                 current: field.value,
                 token: token.to_owned(),
                 token_value,
-                otherwise: snapped,
             }),
             None => snapped.map(|target| StyleFix::Set {
                 property: field.property,

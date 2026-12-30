@@ -4,6 +4,7 @@ mod overlap;
 mod style;
 #[cfg(test)]
 mod tests;
+mod token_match;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -14,10 +15,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::binding::{BindingField, effective_binding};
 use crate::ir::{
-    AkDesignDocument, AutoLayout, ColorRgba, CornerRadii, LayoutMode, LintIssue, LintSeverity,
-    NodeId, NodeKind, NodeRecord, NumberSemantic, OccurrenceId, ProjectManifest,
-    ProjectSourceIndex, ResolvedView, SharedStyle, TextRun, TextStyle, VariableValue,
-    is_valid_spacing_grid,
+    AkDesignDocument, AutoLayout, CornerRadii, LayoutMode, LintIssue, LintSeverity, NodeId,
+    NodeKind, NodeRecord, NumberSemantic, OccurrenceId, ProjectManifest, ProjectSourceIndex,
+    ResolvedView, SharedStyle, TextRun, TextStyle, VariableValue, is_valid_spacing_grid,
 };
 use crate::limits::{MAX_OVERLAP_CHECKS, MAX_OVERLAP_REPORTS};
 
@@ -31,6 +31,10 @@ pub use overlap::{
 };
 pub use style::{STYLE_RULE_IDS, is_style_rule};
 pub(crate) use style::{StyleChecker, StyleFix};
+pub(crate) use token_match::{
+    ColorToken, DeclaredTokens, collect_color_tokens, declared_tokens, find_matching_color_token,
+};
+use token_match::{changes_by_mode, hardcoded_color_text};
 
 pub const RULE_WCAG_CONTRAST: &str = "wcag-contrast";
 pub const RULE_NO_HARDCODED_COLORS: &str = "no-hardcoded-colors";
@@ -411,39 +415,6 @@ pub(crate) fn make_issue(
     }
 }
 
-pub(crate) fn collect_color_tokens(resolved: &ResolvedView) -> Vec<(String, ColorRgba)> {
-    let mut tokens = Vec::new();
-    for (name, value) in &resolved.tokens.values {
-        if let VariableValue::Color(color) = value {
-            tokens.push((name.clone(), *color));
-        }
-    }
-    tokens.sort_by(|a, b| a.0.cmp(&b.0));
-    tokens
-}
-
-pub(crate) fn find_matching_color_token(
-    color: ColorRgba,
-    tokens: &[(String, ColorRgba)],
-    tolerance: f32,
-) -> Option<&str> {
-    let mut best: Option<(&str, f32)> = None;
-    for (name, tok) in tokens {
-        let dr = (color.r - tok.r).abs();
-        let dg = (color.g - tok.g).abs();
-        let db = (color.b - tok.b).abs();
-        let da = (color.a - tok.a).abs();
-        let max_delta = dr.max(dg).max(db).max(da);
-        if max_delta <= tolerance {
-            match best {
-                Some((_, best_delta)) if max_delta >= best_delta => {}
-                _ => best = Some((name.as_str(), max_delta)),
-            }
-        }
-    }
-    best.map(|(name, _)| name)
-}
-
 /// Float tokens usable for one kind of number, split by how strongly they match it.
 #[derive(Debug, Default)]
 pub(crate) struct FloatTokenCandidates {
@@ -486,36 +457,33 @@ pub(crate) fn collect_spacing_tokens(
 }
 
 /// A declared semantic is authoritative: a `radius` token named `space.x` is never a spacing candidate.
+/// A token that changes by mode is none either, as it can't stand for one number.
 fn collect_float_tokens(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
     wanted: NumberSemantic,
     keywords: &[&str],
 ) -> FloatTokenCandidates {
-    let semantics: BTreeMap<String, NumberSemantic> = doc
-        .collections
-        .iter()
-        .flat_map(|(col_key, col)| {
-            col.variables.iter().filter_map(move |(var_key, var)| {
-                var.semantic
-                    .map(|semantic| (format!("{col_key}.{var_key}"), semantic))
-            })
-        })
-        .collect();
+    let declared = declared_tokens(doc);
     let mut out = FloatTokenCandidates::default();
     for (name, value) in &resolved.tokens.values {
         let VariableValue::Float(v) = value else {
             continue;
         };
-        match semantics.get(name) {
-            Some(semantic) if *semantic == wanted => out.declared.push((name.clone(), *v)),
-            Some(_) => {}
+        let semantic = declared.get(name).and_then(|(_, _, var)| var.semantic);
+        let candidates = match semantic {
+            Some(semantic) if semantic == wanted => &mut out.declared,
+            Some(_) => continue,
             None => {
                 let lower = name.to_ascii_lowercase();
-                if keywords.iter().any(|kw| lower.contains(kw)) {
-                    out.named.push((name.clone(), *v));
+                if !keywords.iter().any(|kw| lower.contains(kw)) {
+                    continue;
                 }
+                &mut out.named
             }
+        };
+        if !changes_by_mode(doc, &declared, name, value) {
+            candidates.push((name.clone(), *v));
         }
     }
     out

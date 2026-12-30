@@ -14,6 +14,7 @@ mod id_agreement;
 mod import_gitignore;
 mod inspect;
 mod lint_fix_radius;
+mod lint_fix_tokens;
 mod page_token_warning;
 mod png_compression;
 mod render_batch;

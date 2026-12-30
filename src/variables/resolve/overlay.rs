@@ -149,6 +149,16 @@ pub(crate) fn collection_mode_ids(col: &VariableCollection) -> Vec<String> {
     set.into_iter().collect()
 }
 
+/// Every mode that can be active in `col`, also those that only a value names.
+pub(crate) fn mode_ids(col: &VariableCollection) -> Vec<String> {
+    let mut ids: BTreeSet<String> = collection_mode_ids(col).into_iter().collect();
+    ids.insert(col.default_mode.clone());
+    for var in col.variables.values() {
+        ids.extend(var.values_by_mode.keys().cloned());
+    }
+    ids.into_iter().collect()
+}
+
 pub(crate) fn find_collection<'a>(
     doc: &'a AkDesignDocument,
     name: &str,

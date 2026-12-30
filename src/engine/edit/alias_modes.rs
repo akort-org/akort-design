@@ -5,9 +5,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ir::{AkDesignDocument, VariableCollection, VariableType, VariableValue};
+use crate::ir::{AkDesignDocument, VariableType, VariableValue};
 use crate::variables::resolve::{
-    MAX_ALIAS_HOPS, alias_target, collection_mode_ids, lookup_effective_raw_value, shown_ref,
+    MAX_ALIAS_HOPS, alias_target, lookup_effective_raw_value, mode_ids, shown_ref,
 };
 
 /// Most alias edges one check follows; an edit that needs more is refused.
@@ -91,15 +91,6 @@ pub(super) fn check_changed_aliases(
         }
     }
     Ok(())
-}
-
-fn mode_ids(col: &VariableCollection) -> Vec<String> {
-    let mut ids: BTreeSet<String> = collection_mode_ids(col).into_iter().collect();
-    ids.insert(col.default_mode.clone());
-    for var in col.variables.values() {
-        ids.extend(var.values_by_mode.keys().cloned());
-    }
-    ids.into_iter().collect()
 }
 
 fn raw_value(

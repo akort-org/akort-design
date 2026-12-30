@@ -21,7 +21,9 @@ use crate::linker::graph::{LoadedModule, ProjectGraph};
 use crate::linker::scope::scope_loaded_modules;
 use crate::raster::vector_outline::round_authored_vector;
 
-pub(crate) use refs::strip_collection_prefix;
+pub(crate) use refs::{
+    AliasTables, alias_tables, resolve_style_ref, resolve_token_ref, strip_collection_prefix,
+};
 pub(crate) use slots::empty_slot_anchors;
 
 const BUILD_CACHE_DOMAIN: &[u8] = b"akort-design:build-cache:v1\0";
@@ -248,14 +250,7 @@ pub fn link_project_with_limits(
     });
     let link_graph = scoped_graph.as_ref().unwrap_or(&graph);
 
-    let mut alias_tables: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
-    for (rel_path, module) in &link_graph.modules {
-        let mut map = BTreeMap::new();
-        for use_decl in &module.parsed.uses {
-            map.insert(use_decl.alias.clone(), use_decl.module_path.clone());
-        }
-        alias_tables.insert(rel_path.clone(), map);
-    }
+    let alias_tables = refs::alias_tables(link_graph);
 
     let mut merged_collections: BTreeMap<String, VariableCollection> = BTreeMap::new();
     let mut merged_styles: BTreeMap<String, SharedStyle> = BTreeMap::new();

@@ -6,6 +6,7 @@ mod cross_features;
 mod dedup_merkle;
 mod ignored_input;
 mod manifest_lint;
+mod mode_tokens;
 mod overlaps;
 mod radius_autofix;
 mod regressions;

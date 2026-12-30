@@ -518,7 +518,21 @@ pub struct LintFixOp {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LintFixPlan {
     pub ops: Vec<LintFixOp>,
+    /// Fixes that a finding asks for but that are left to the author.
+    #[serde(default)]
+    pub skipped: Vec<LintFixSkip>,
     pub summary: String,
+}
+
+/// A token or style that `property` matches and that is not bound, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LintFixSkip {
+    pub node_id: NodeId,
+    #[serde(default)]
+    pub file: Option<String>,
+    pub property: String,
+    pub token: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

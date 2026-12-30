@@ -16,12 +16,9 @@ use crate::kiwi::convert::{
 use crate::lang::{AkDesignFormatter, AkDesignParser};
 use crate::limits::{DEFAULT_MAX_MATRIX, DesignLimits, RequestMemoryBudget};
 use crate::linker::{LinkedProject, link_project_with_limits, load_project_graph_with_limits};
-use crate::lint::autofix::apply_fix_plan_to_modules;
+use crate::lint::autofix::{apply_fix_plan_to_modules, generate_fix_plan_for_linked_project};
 use crate::lint::rules::detect_overlaps_scoped_with_limits;
-use crate::lint::{
-    LintConfig, LintReport, apply_fix_plan, generate_fix_plan_with_config, lint_view,
-    lint_view_scoped,
-};
+use crate::lint::{LintConfig, LintReport, apply_fix_plan, lint_view, lint_view_scoped};
 use crate::split_io::split_import::{
     plan_single_file_import_with_budget, split_import_with_budget,
 };
@@ -615,7 +612,7 @@ impl DesignEngine {
                 &config,
             );
             let plan =
-                generate_fix_plan_with_config(&linked.document, &resolved, &report.issues, &config);
+                generate_fix_plan_for_linked_project(&linked, &resolved, &report.issues, &config);
 
             let edit_plan = if write && !plan.ops.is_empty() {
                 let mut modules: BTreeMap<String, ParsedModule> = linked

@@ -2,43 +2,35 @@ use std::collections::BTreeMap;
 
 use crate::ir::{
     AkDesignDocument, BindingField, FixReplacement, LintFixOp, LintFixPlan, NodeId, NodeRecord,
-    PaintKind, ParsedModule, ProjectSourceIndex, normalize_f32, split_scoped_id,
+    PaintKind, ParsedModule, ProjectSourceIndex, normalize_f32,
 };
 use crate::lint::rules::StyleFix;
 
-use super::{ModuleScope, push_float_op_if_changed, rewrite_token_for_node};
+use super::scope::locate_node;
+use super::{Planner, push_float_op_if_changed};
 
 /// Plans one fix of a style finding on the node that states the value.
-pub(super) fn push_style_fix(
-    doc: &AkDesignDocument,
-    node_id: &NodeId,
-    fix: &StyleFix,
-    module_scope: Option<ModuleScope<'_>>,
-    ops: &mut Vec<LintFixOp>,
-) {
+pub(super) fn push_style_fix(node_id: &NodeId, fix: &StyleFix, plan: &mut Planner<'_>) {
     match fix {
         StyleFix::Set {
             property,
             current,
             target,
-        } => push_float_op_if_changed(ops, node_id, property, *current, *target),
+        } => push_float_op_if_changed(&mut plan.ops, node_id, property, *current, *target),
         StyleFix::Bind {
             bind_key,
             property,
             current,
             token,
             token_value,
-            otherwise,
         } => {
-            if let Some(rewritten) = rewrite_token_for_node(doc, node_id, token, module_scope) {
-                ops.push(LintFixOp {
-                    node_id: node_id.clone(),
-                    property: format!("variable_bindings.fields.{bind_key}"),
-                    replacement: FixReplacement::String(rewritten),
-                });
-                push_float_op_if_changed(ops, node_id, property, *current, *token_value);
-            } else if let Some(target) = otherwise {
-                push_float_op_if_changed(ops, node_id, property, *current, *target);
+            // Where the file can't name the token, snapping would take the value away from it.
+            if plan.bind_token(
+                node_id,
+                format!("variable_bindings.fields.{bind_key}"),
+                token,
+            ) {
+                push_float_op_if_changed(&mut plan.ops, node_id, property, *current, *token_value);
             }
         }
     }
@@ -232,31 +224,14 @@ pub fn apply_fix_plan_to_modules(
 ) -> usize {
     let mut applied = 0usize;
     for op in &plan.ops {
-        let scope = split_scoped_id(op.node_id.as_str());
-        let indexed_file = source_index
-            .and_then(|idx| idx.node_to_file.get(&op.node_id))
-            .map(|span| span.file.as_str())
-            .or_else(|| scope.as_ref().map(|(_, file)| file.as_str()));
         // The plan names nodes of the linked document, a module knows them by their local ids.
-        let id_there = indexed_file.and_then(|file| {
-            let nodes = &modules.get(file)?.document.nodes;
-            let local = scope.as_ref().map(|(local, _)| NodeId::new(local.as_ref()));
-            let names = [Some(op.node_id.clone()), local];
-            names
-                .into_iter()
-                .flatten()
-                .find(|id| nodes.contains_key(id))
+        let files = modules.iter().map(|(path, m)| (path.as_str(), &m.document));
+        let place = locate_node(&op.node_id, source_index, files);
+        let place = place.map(|(file, id)| (file.to_owned(), id));
+        let node_opt = place.and_then(|(file, id)| {
+            let module = modules.get_mut(&file)?;
+            module.document.nodes.get_mut(&id)
         });
-
-        let node_opt = if let (Some(id), Some(file)) = (&id_there, indexed_file) {
-            modules
-                .get_mut(file)
-                .and_then(|m| m.document.nodes.get_mut(id))
-        } else {
-            modules
-                .values_mut()
-                .find_map(|m| m.document.nodes.get_mut(&op.node_id))
-        };
 
         if let Some(node) = node_opt
             && apply_fix_op_to_node(node, op)

@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use super::*;
-use crate::ir::{ExpandedInstance, LayoutBox, PageMeta};
+use crate::ir::{ColorRgba, ExpandedInstance, LayoutBox, PageMeta};
 use crate::limits::{DesignLimits, HARD_MAX_OVERLAP_CHECKS, HARD_MAX_OVERLAP_REPORTS};
 
 fn make_doc_with_page() -> (AkDesignDocument, ResolvedView) {

@@ -189,8 +189,9 @@ akort-design lint card.akd --preset recommended
 - `repeated-siblings` warns about 6 or more identical siblings under one parent that aren't instances. `repeated-paint` warns about the same inline gradient or paint stack on 4 or more nodes. Each group gives one warning. These aren't style hints, so they are always listed in full, and `--fix` doesn't change them. For what to do instead, run `akort-design docs --search reuse`.
 - To turn rules off or move these limits, use `[lint]` in `akdesign.toml`: `disabled = ["repeated-paint"]`, `min_repeated_siblings`, and `min_repeated_paints`. See the [manifest section](language.md#akdesigntoml-manifest).
 - `--fix` covers `pixel-perfect`, `consistent-spacing`, `consistent-radius`, `consistent-typography`, `no-hardcoded-colors`, and `no-detached-opacity`. Fix other findings, and values set in an instance override, by hand.
+- `--fix` binds a value to a token or text style only if the file of the node can name it, through its own declarations or a `use` import, and only if a token has the same value in every mode. A color that matches only a token with different values by mode, such as a light and dark background, stays as it is, and its finding says so. A number that matches only such a token is treated as if no token matched. The output lists each skipped fix with the reason.
 - Exits with 1 if there are any errors.
-- `--json`: `{issues[{rule, severity, node_id, file, line, message, fix_hint}], overlaps, error_count, warning_count, info_count}`; with `--fix` `{file, ops_count, plan, commit}`.
+- `--json`: `{issues[{rule, severity, node_id, file, line, message, fix_hint}], overlaps, error_count, warning_count, info_count}`; with `--fix` `{file, ops_count, plan{ops, skipped[{node_id, file, property, token, reason}], summary}, commit}`.
 
 ### render
 

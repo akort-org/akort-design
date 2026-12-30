@@ -112,7 +112,16 @@ fn every_form_of_an_alpha_is_printed_as_a_percentage() {
 
 #[test]
 fn names_that_no_reference_can_say_keep_their_alpha_in_quotes() {
-    for reference in ["T/brand", "T/brand/20%", "T/brand{12.5%}", "my brand{20%}"] {
+    for reference in [
+        "T/brand",
+        "T/brand/20%",
+        "T/brand{12.5%}",
+        "my brand{20%}",
+        "A{B}/has{brace}",
+        "A{B}/has{brace}{20%}",
+        "T/x{20%}_",
+        "T/x{20}",
+    ] {
         for site in [
             r#"page "P" id="p" bg-token="REF" {}"#,
             r#"text "t" id="a" color-token="REF""#,

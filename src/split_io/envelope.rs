@@ -649,7 +649,7 @@ fn topo_sort_project_modules(modules: &BTreeMap<String, ParsedModule>) -> Vec<St
     order
 }
 
-fn reconstruct_pre_edit_document(project: &SplitProject) -> AkDesignDocument {
+pub(super) fn reconstruct_pre_edit_document(project: &SplitProject) -> AkDesignDocument {
     let mut loaded_modules: BTreeMap<String, LoadedModule> = BTreeMap::new();
     let mut single_file_entry: Option<String> = None;
     for (rel_path, module) in &project.modules {

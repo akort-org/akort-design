@@ -3,8 +3,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{
-    AkDesignDocument, EditPlan, ModuleKind, NodeId, PageMeta, ParsedModule, ProjectLimitsConfig,
-    ProjectManifest,
+    AkDesignDocument, CapabilityDiagnostic, EditPlan, ModuleKind, NodeId, PageMeta, ParsedModule,
+    ProjectLimitsConfig, ProjectManifest,
 };
 use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
 use crate::linker::single_file_sidecar_path;
@@ -46,6 +46,8 @@ const SINGLE_FILE_SIZE_LIMIT_LABEL: &str =
 pub struct BudgetedEditPlan {
     pub plan: EditPlan,
     pub guard: ReservationHandle,
+    /// What the plan could not keep.
+    pub diagnostics: Vec<CapabilityDiagnostic>,
 }
 
 /// `stem` may end in `.akd` or `.akd`, which then names the source; without one it becomes `.akd`.
@@ -138,6 +140,7 @@ pub fn plan_single_file_import_with_budget(
             deletes: Vec::new(),
         },
         guard,
+        diagnostics: Vec::new(),
     })
 }
 
@@ -550,6 +553,7 @@ pub fn split_import_with_budget(
             deletes: Vec::new(),
         },
         guard,
+        diagnostics: Vec::new(),
     })
 }
 

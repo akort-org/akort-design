@@ -2,11 +2,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    Effect, LayoutGuide, ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, Paint, PaintKind,
-    TextStyle, TokenAlpha, VariableCollection, VariableType, authored_ref, is_file_reference,
-    join_ref, split_ref, was_imported,
+    BindingField, BindingKeyTarget, Effect, LayoutGuide, ModuleKind, NodeId, NodeKind, NodeRecord,
+    OverrideValue, Paint, PaintKind, TextStyle, TokenAlpha, VariableCollection, VariableType,
+    authored_ref, binding_key, is_file_reference, join_ref, split_ref, was_imported,
 };
 use crate::linker::graph::ProjectGraph;
+use crate::variables::resolve::bound_paint_slot;
 
 /// The id of a record that `raw_ref` names, which the file may lack; no token or style is named like that.
 ///
@@ -500,11 +501,20 @@ pub(super) fn rewrite_node_refs(
         *val = resolve_token_ref(val, module_path, graph, alias_tables)?;
     }
     for paint in &mut node.fills {
-        rewrite_paint_tokens(paint, module_path, graph, alias_tables)?;
+        link_paint_tokens(paint, module_path, graph, alias_tables)?;
     }
     for stroke in &mut node.strokes {
-        rewrite_paint_tokens(&mut stroke.paint, module_path, graph, alias_tables)?;
+        link_paint_tokens(&mut stroke.paint, module_path, graph, alias_tables)?;
     }
+    let bindings = &mut node.variable_bindings.fields;
+    fold_bound_opacities(&mut node.fills, |own| own, |own| own, bindings, "fills")?;
+    fold_bound_opacities(
+        &mut node.strokes,
+        |own| &own.paint,
+        |own| &mut own.paint,
+        bindings,
+        "strokes",
+    )?;
     rewrite_effect_tokens(&mut node.effects, module_path, graph, alias_tables)?;
     if let Some(text) = &mut node.text {
         rewrite_text_style_tokens(&mut text.default_style, module_path, graph, alias_tables)?;
@@ -567,7 +577,27 @@ pub(super) fn rewrite_guide_tokens(
     Ok(())
 }
 
+/// Links the tokens of a paint that no binding can reach, and folds its opacity.
 pub(super) fn rewrite_paint_tokens(
+    paint: &mut Paint,
+    module_path: &str,
+    graph: &ProjectGraph,
+    alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
+) -> DesignResult<()> {
+    link_paint_tokens(paint, module_path, graph, alias_tables)?;
+    if let PaintKind::Solid {
+        token_ref: Some(token),
+        ..
+    } = &mut paint.kind
+        && let Some(faded) = faded_by_opacity(token, paint.opacity)?
+    {
+        *token = faded;
+        paint.opacity = 1.0;
+    }
+    Ok(())
+}
+
+fn link_paint_tokens(
     paint: &mut Paint,
     module_path: &str,
     graph: &ProjectGraph,
@@ -577,7 +607,6 @@ pub(super) fn rewrite_paint_tokens(
         PaintKind::Solid { token_ref, .. } => {
             if let Some(tok) = token_ref {
                 *tok = resolve_token_ref(tok, module_path, graph, alias_tables)?;
-                fold_opacity(tok, &mut paint.opacity)?;
             }
         }
         PaintKind::GradientLinear { stops, .. }
@@ -598,22 +627,95 @@ pub(super) fn rewrite_paint_tokens(
     Ok(())
 }
 
-/// Moves the opacity of a solid paint into a faded reference; a plain token replaces it instead, as in Figma.
-fn fold_opacity(token: &mut String, opacity: &mut f32) -> DesignResult<()> {
+/// A faded reference with the opacity of its paint in it; `None` if there is nothing to fold, as a plain token replaces the opacity like in Figma.
+fn faded_by_opacity(token: &str, opacity: f32) -> DesignResult<Option<String>> {
     let (base, alpha) = split_ref(token)?;
     // The colour stored beside a variable that the file lacks is drawn as it is, so its opacity stays.
-    let Some(alpha) = alpha.filter(|_| *opacity != 1.0 && !is_file_reference(base)) else {
-        return Ok(());
+    let Some(alpha) = alpha.filter(|_| opacity != 1.0 && !is_file_reference(base)) else {
+        return Ok(None);
     };
-    let factor = TokenAlpha::from_factor(*opacity).map_err(|error| {
+    let factor = TokenAlpha::from_factor(opacity).map_err(|error| {
         DesignError::Link(format!(
             "opacity of the paint `{}`: {error}",
             authored_ref(token)
         ))
     })?;
-    *token = join_ref(base, Some(alpha.multiply(factor)));
-    *opacity = 1.0;
+    Ok(Some(join_ref(base, Some(alpha.multiply(factor)))))
+}
+
+/// Folds the opacity of each solid paint of `list` into the reference that colours it, which may stand in a binding.
+fn fold_bound_opacities<T>(
+    items: &mut [T],
+    paint_of: impl Fn(&T) -> &Paint,
+    paint_mut: impl Fn(&mut T) -> &mut Paint,
+    bindings: &mut BTreeMap<String, String>,
+    list: &str,
+) -> DesignResult<()> {
+    for index in 0..items.len() {
+        let paint = paint_of(&items[index]);
+        let PaintKind::Solid { token_ref, .. } = &paint.kind else {
+            continue;
+        };
+        if paint.opacity == 1.0 {
+            continue;
+        }
+        let own_key = format!("{list}[{index}].color");
+        let own = token_ref.as_ref().map(|token| (&own_key, token));
+        let bound = bindings
+            .iter()
+            .filter(|(key, _)| bound_index(key, list, items, &paint_of) == Some(index));
+        // The renderer applies them in the order of their keys, and a binding before the paint under the same key.
+        let winner = own
+            .into_iter()
+            .chain(bound)
+            .filter(|(_, token)| !names_absent(token))
+            .max_by_key(|(key, _)| *key);
+        let Some((_, token)) = winner else { continue };
+        let Some(faded) = faded_by_opacity(token, paint.opacity)? else {
+            continue;
+        };
+        let token = token.clone();
+        for (key, held) in bindings.iter_mut() {
+            if *held == token && bound_index(key, list, items, &paint_of) == Some(index) {
+                held.clone_from(&faded);
+            }
+        }
+        let paint = paint_mut(&mut items[index]);
+        paint.opacity = 1.0;
+        if let PaintKind::Solid {
+            token_ref: Some(held),
+            ..
+        } = &mut paint.kind
+            && *held == token
+        {
+            *held = faded;
+        }
+    }
     Ok(())
+}
+
+/// The paint of `list` that a binding under `key` colours.
+fn bound_index<T>(
+    key: &str,
+    list: &str,
+    items: &[T],
+    paint_of: impl Fn(&T) -> &Paint,
+) -> Option<usize> {
+    let Some(BindingKeyTarget::Field(field)) = binding_key(key) else {
+        return None;
+    };
+    let of_list = match field {
+        BindingField::Fill(_) => list == "fills",
+        BindingField::Stroke(_) => list == "strokes",
+        _ => false,
+    };
+    let slot = bound_paint_slot(key, field).filter(|_| of_list)?;
+    slot.index_in(items, paint_of)
+}
+
+/// Whether the file lacks the variable of `token`, so that it colours nothing.
+fn names_absent(token: &str) -> bool {
+    split_ref(token).is_ok_and(|(base, _)| is_file_reference(base))
 }
 
 pub(super) fn rewrite_effect_tokens(

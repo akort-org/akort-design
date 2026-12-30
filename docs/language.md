@@ -683,11 +683,12 @@ Write the alpha right after the name, without spaces: a percentage such as `$ink
 
 - The alpha multiplies the token's own alpha: if `ink` is `#00000080`, `$ink/50%` has an alpha of about 25%. The color still follows the mode, the theme, and `--mode`.
 - It works wherever a color token does: `fill`, `stroke`, text, `span`, and icon colors, gradient stops, `shadow` and `inner-shadow`, instance overrides, page backgrounds, and the value of another color token. Everywhere else, such as in `p` or `opacity`, it is an error. Literal colors take no `/<alpha>`; write `#17251d33` instead.
-- `opacity` on the same paint multiplies as well: `fill $ink/20% opacity=0.5` is `$ink/10%`.
+- `opacity` on the same paint multiplies as well: `fill $ink/20% opacity=0.5` is `$ink/10%`. The same goes for a paint colored by `bind fill = $ink/20%`.
+- A token name can't end in a percentage in braces, such as `"x{20%}"`, because the quoted form of a faded token ends that way. Other braces are fine.
 
 Figma can't fade a variable, so the `.fig` holds a generated variable for each token and alpha, with a value for every mode: `$brand/20%` becomes `brand-alpha-20`, and `$brand/12.5%` becomes `brand-alpha-12_5`. Import turns it back into the token with its alpha, unless someone changed the variable in Figma. In a node, it is written in the quoted form, `token="Theme/brand{20%}"`, which means the same as `$brand/20%`.
 
-A page background that uses a token is a plain color in the `.fig`. It no longer follows the variable there, and `build` warns with `PageBackgroundTokenNotExported`.
+A page background that uses a token is a plain color in the `.fig`. It no longer follows the variable there, and `build` warns with `PageBackgroundTokenNotExported`. `sync-back` keeps the token as long as the page still has that color. If the color was changed in Figma, the new color replaces the token, with the warning `PageBackgroundTokenReplaced`.
 
 ### Bind other fields
 To bind a field that has no attribute, write `bind <field> $token` in the body. Put the field in quotes if it contains brackets:

@@ -4,5 +4,7 @@ mod cache;
 mod errors;
 mod fig;
 mod fmt;
+mod names;
 mod pixels;
 mod svg;
+mod sync;

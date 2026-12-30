@@ -1,4 +1,5 @@
 //! The alpha of a colour reference: `$brand/20%` in the language, `brand{20%}` in every stored string.
+use std::borrow::Cow;
 use std::fmt;
 
 use thiserror::Error;
@@ -58,7 +59,7 @@ impl TokenAlphaError {
     }
 }
 
-/// A stored reference with braces that do not form one canonical `{N%}` at its end.
+/// A stored reference whose `{N%}` stands behind nothing or behind another one; no token can have that name.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[error("malformed alpha in the stored token reference `{0}`")]
 pub struct MalformedTokenRef(pub String);
@@ -188,21 +189,48 @@ pub(crate) fn join_ref(base: &str, alpha: Option<TokenAlpha>) -> String {
     alpha.map_or_else(|| base.to_owned(), |alpha| encode_ref(base, alpha))
 }
 
-/// The base and alpha of a stored reference; any brace outside one canonical suffix is an error, never a name.
+/// What stands before a `{N%}` at the end of `text`, spelled as [`encode_ref`] writes it, and its alpha.
+fn strip_alpha(text: &str) -> Option<(&str, TokenAlpha)> {
+    let (base, percent) = text.strip_suffix('}')?.rsplit_once('{')?;
+    let alpha = TokenAlpha::parse_modifier(percent).ok()?;
+    (alpha.to_string() == percent).then_some((base, alpha))
+}
+
+/// The base and alpha of a stored reference; any brace outside one canonical `{N%}` at the end is part of the name.
 pub(crate) fn split_ref(reference: &str) -> Result<(&str, Option<TokenAlpha>), MalformedTokenRef> {
-    if !reference.contains(['{', '}']) {
-        return Ok((reference, None));
+    match strip_alpha(reference) {
+        None => Ok((reference, None)),
+        Some((base, _)) if base.is_empty() || strip_alpha(base).is_some() => {
+            Err(MalformedTokenRef(reference.to_owned()))
+        }
+        Some((base, alpha)) => Ok((base, Some(alpha))),
     }
-    let malformed = || MalformedTokenRef(reference.to_owned());
-    let (base, text) = reference
-        .strip_suffix('}')
-        .and_then(|rest| rest.split_once('{'))
-        .ok_or_else(malformed)?;
-    let alpha = TokenAlpha::parse_modifier(text).map_err(|_| malformed())?;
-    if base.is_empty() || base.contains('}') || alpha.to_string() != text {
-        return Err(malformed());
+}
+
+/// Whether `name` ends like a faded reference, so that no reference could name it.
+pub(crate) fn is_reserved_name(name: &str) -> bool {
+    strip_alpha(name.trim_end()).is_some()
+}
+
+/// Whether `name` is reserved, or would be without the `_` at its end.
+fn is_escapable(name: &str) -> bool {
+    is_reserved_name(name.trim_end_matches('_'))
+}
+
+/// The name in the language of a variable that a Figma file calls `name`: `x{20%}` becomes `x{20%}_`, and `x{20%}_` one `_` more.
+pub fn token_name_from_fig(name: &str) -> Cow<'_, str> {
+    if is_escapable(name) {
+        Cow::Owned(format!("{name}_"))
+    } else {
+        Cow::Borrowed(name)
     }
-    Ok((base, Some(alpha)))
+}
+
+/// Undoes [`token_name_from_fig`], for an export.
+pub fn token_name_for_fig(name: &str) -> &str {
+    name.strip_suffix('_')
+        .filter(|own| is_escapable(own))
+        .unwrap_or(name)
 }
 
 /// Rewrites the base of a stored reference and keeps its alpha.
@@ -370,12 +398,13 @@ mod tests {
     }
 
     #[test]
-    fn a_malformed_suffix_is_never_a_name() {
+    fn a_brace_outside_one_canonical_suffix_is_part_of_the_name() {
         for reference in [
+            "A{B}/brand",
+            "T/has{brace}",
             "a{",
             "a}",
             "a{}",
-            "{20%}",
             "a{20%",
             "a{20%}b",
             "a{20}",
@@ -383,13 +412,45 @@ mod tests {
             "a{20.0%}",
             "a{020%}",
             "a{120%}",
-            "a{20%}{10%}",
-            "a}{20%}",
-            "a{x{20%}",
+            "x{20%}_",
         ] {
+            assert_eq!(split_ref(reference), Ok((reference, None)));
+            assert_eq!(authored_ref(reference), format!("${reference}"));
+            assert!(!is_reserved_name(reference), "{reference}");
+            let faded = format!("{reference}{{20%}}");
+            assert_eq!(split_ref(&faded), Ok((reference, Some(alpha("20%")))));
+        }
+    }
+
+    #[test]
+    fn an_alpha_behind_nothing_or_another_alpha_is_an_error() {
+        for reference in ["{20%}", "a{20%}{10%}", "{20%}{10%}"] {
             let error = MalformedTokenRef(reference.to_owned());
             assert_eq!(split_ref(reference), Err(error.clone()));
             assert_eq!(map_ref_base(reference, str::to_owned), Err(error));
+            assert!(is_reserved_name(reference));
         }
+    }
+
+    #[test]
+    fn a_reserved_name_of_a_file_gets_a_name_of_its_own_and_comes_back() {
+        for (raw, name) in [
+            ("brand", "brand"),
+            ("brand_", "brand_"),
+            ("has{brace}", "has{brace}"),
+            ("x{20%}", "x{20%}_"),
+            ("x{20%}_", "x{20%}__"),
+            ("x{20%} ", "x{20%} _"),
+            ("{20%}", "{20%}_"),
+            ("x{20%}{10%}", "x{20%}{10%}_"),
+        ] {
+            let own = token_name_from_fig(raw);
+            assert_eq!(own, name);
+            assert!(!is_reserved_name(&own), "{own}");
+            assert_eq!(token_name_for_fig(&own), raw);
+            let faded = encode_ref(&own, alpha("50%"));
+            assert_eq!(split_ref(&faded), Ok((name, Some(alpha("50%")))));
+        }
+        assert_eq!(token_name_for_fig("x{20%}"), "x{20%}");
     }
 }

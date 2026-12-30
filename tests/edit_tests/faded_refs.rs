@@ -110,11 +110,11 @@ fn a_token_takes_a_faded_alias_only_if_it_is_a_colour() {
     assert_eq!(patched.as_deref(), Ok(expected));
     for (name, alias, message) in [
         ("s", "a{50%}", "only on colours"),
-        ("b", "a{150%}", "malformed alpha"),
+        ("b", "a{50%}{50%}", "malformed alpha"),
     ] {
         let refusal = patch(source, set_token(name, alias)).unwrap_err();
         assert!(refusal.to_string().contains(message), "{refusal}");
     }
-    let refusal = patch(r#"rect id="r""#, set_fill(token("a{150%}"))).unwrap_err();
+    let refusal = patch(r#"rect id="r""#, set_fill(token("a{50%}{50%}"))).unwrap_err();
     assert!(matches!(refusal, EditRefusal::InvalidValue(_)));
 }

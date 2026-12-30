@@ -4,8 +4,8 @@ use std::borrow::Cow;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, ColorRgba, DiagnosticList, PageMeta, VariableValue,
-    authored_ref, split_ref,
+    AkDesignDocument, CapabilityDiagnostic, ColorRgba, DiagnosticList,
+    PAGE_BACKGROUND_TOKEN_NOT_EXPORTED, PageMeta, VariableValue, authored_ref, split_ref,
 };
 use crate::variables::resolve_token_ref;
 
@@ -42,7 +42,7 @@ pub(super) fn with_colors<'p>(
         match (color_of(doc, reference), page.background) {
             (Ok(color), _) => {
                 report(
-                    "PageBackgroundTokenNotExported",
+                    PAGE_BACKGROUND_TOKEN_NOT_EXPORTED,
                     format!(
                         "the page has the color of `{name}` in the file, but does not follow the variable there"
                     ),

@@ -7,7 +7,7 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::FileSection;
 use crate::ir::{
     AssetStore, CapabilityDiagnostic, CompiledFigArtifact, EmojiSource, NodeId,
-    ResolvedRenderBackend, SourceSpan, ThemeOverlay, extend_diagnostics_dedup,
+    ResolvedRenderBackend, SourceSpan, ThemeOverlay, extend_diagnostics_dedup, without_file_only,
 };
 use crate::kiwi::convert::{FigImportSource, RenderOnlyDocument, import_fig_for_render};
 use crate::kiwi::render_scan::RenderScope;
@@ -718,7 +718,7 @@ impl DesignEngine {
                     dependencies: canonical.dependencies,
                     drawn_by,
                     artifact: canonical.artifact,
-                    load_diagnostics: canonical.diagnostics,
+                    load_diagnostics: without_file_only(canonical.diagnostics),
                     metadata,
                 })
             }) {
@@ -816,7 +816,7 @@ fn unpack_cold_source(
                 assets,
                 overlay: None,
                 artifact: compiled.artifact,
-                load_diags: compiled.diagnostics,
+                load_diags: without_file_only(compiled.diagnostics),
                 section,
                 sources,
                 canonical,

@@ -56,6 +56,7 @@ pub use code_connect::*;
 pub use diagnostics::{
     DiagnosticIndex, DiagnosticList, extend_diagnostics_dedup, summarize_diagnostics,
 };
+pub(crate) use diagnostics::{PAGE_BACKGROUND_TOKEN_NOT_EXPORTED, without_file_only};
 pub use documentation::*;
 pub(crate) use effect_words::*;
 pub use export_preset::*;

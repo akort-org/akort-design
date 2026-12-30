@@ -66,6 +66,20 @@ impl Extend<CapabilityDiagnostic> for DiagnosticList {
     }
 }
 
+/// A page background that a compiled `.fig` holds as a plain color.
+pub(crate) const PAGE_BACKGROUND_TOKEN_NOT_EXPORTED: &str = "PageBackgroundTokenNotExported";
+
+/// Codes about what a `.fig` cannot hold although every view of the design shows it right.
+const FILE_ONLY_CODES: [&str; 1] = [PAGE_BACKGROUND_TOKEN_NOT_EXPORTED];
+
+/// What a compile reports to a view, for which the `.fig` is only a step on the way.
+pub(crate) fn without_file_only(
+    mut diagnostics: Vec<CapabilityDiagnostic>,
+) -> Vec<CapabilityDiagnostic> {
+    diagnostics.retain(|diag| !FILE_ONLY_CODES.contains(&diag.code.as_str()));
+    diagnostics
+}
+
 /// Adds what `list` does not hold yet, in time that grows with both lengths and not with their product.
 pub fn extend_diagnostics_dedup(
     list: &mut Vec<CapabilityDiagnostic>,

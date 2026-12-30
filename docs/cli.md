@@ -181,7 +181,7 @@ akort-design lint card.akd --preset recommended
 
 - Style hints come from `pixel-perfect`, `consistent-spacing`, `consistent-radius`, and `consistent-typography`. They are warnings like any other: they count in the totals, and `--preset strict` turns them into errors, which are always listed in full. `--json` always contains every finding.
 - Style hints are about values you wrote. Hugged, filled, and scaled sizes, positions set by auto-layout, pills and circles, and an inner radius equal to the outer radius minus the inset aren't reported.
-- A value is reported once, on the node that states it. If components repeat it, the message ends with the number of occurrences.
+- A value is reported once, on the node that states it. If components repeat it, the message ends with the number of occurrences. Overlapping siblings are reported once per pair of nodes in the same way; `overlaps` in `--json` has each occurrence.
 - `--fix` covers `pixel-perfect`, `consistent-spacing`, `consistent-radius`, `consistent-typography`, `no-hardcoded-colors`, and `no-detached-opacity`. Fix other findings, and values set in an instance override, by hand.
 - Exits with 1 if there are any errors.
 - `--json`: `{issues[{rule, severity, node_id, file, line, message, fix_hint}], overlaps, error_count, warning_count, info_count}`; with `--fix` `{file, ops_count, plan, commit}`.

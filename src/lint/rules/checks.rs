@@ -13,7 +13,7 @@ use super::{
     RULE_WCAG_CONTRAST, StyleChecker, collect_color_tokens, compute_depths, detect_overlaps,
     find_matching_color_token, find_matching_text_style, has_binding, has_text_color_binding,
     has_uncovered_text, has_visible_effects, has_visible_fills, has_visible_strokes,
-    is_interactive_node, is_placeholder_name, make_issue, run_covers_text,
+    is_interactive_node, is_placeholder_name, make_issue, run_covers_text, sibling_overlap_issues,
 };
 
 pub(crate) fn run_rules(
@@ -412,25 +412,17 @@ pub(crate) fn run_rules(
         OverlapAnalysis::default()
     };
 
+    if check_overlaps {
+        issues.extend(sibling_overlap_issues(
+            doc,
+            resolved,
+            source_index,
+            config,
+            &overlaps,
+        ));
+    }
     for report in &overlaps.reports {
-        if report.kind == "sibling-overlap" && check_overlaps {
-            let source_a = resolved.instances.get(&report.a).map(|i| &i.source_node_id);
-            issues.push(make_issue(
-                RULE_NO_OVERLAPPING_SIBLINGS,
-                config.effective_severity(LintSeverity::Warning),
-                source_a,
-                doc,
-                source_index,
-                format!(
-                    "Siblings `{}` and `{}` overlap by {:.1}px²",
-                    report.a, report.b, report.intersection_area
-                ),
-                Some(
-                    "Adjust positions or enable auto-layout spacing to separate siblings"
-                        .to_owned(),
-                ),
-            ));
-        } else if report.kind == "parent-overflow" && check_overflow {
+        if report.kind == "parent-overflow" && check_overflow {
             let source_b = resolved.instances.get(&report.b).map(|i| &i.source_node_id);
             issues.push(make_issue(
                 RULE_NO_PARENT_OVERFLOW,

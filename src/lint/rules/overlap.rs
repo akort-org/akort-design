@@ -3,10 +3,13 @@ use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ir::{AkDesignDocument, LayoutBox, NodeKind, OccurrenceId, OverlapReport, ResolvedView};
+use crate::ir::{
+    AkDesignDocument, LayoutBox, LintIssue, LintSeverity, NodeId, NodeKind, OccurrenceId,
+    OverlapReport, ProjectSourceIndex, ResolvedView,
+};
 use crate::limits::DesignLimits;
 
-use super::{LintConfig, RULE_NO_OVERLAPPING_SIBLINGS, RULE_NO_PARENT_OVERFLOW};
+use super::{LintConfig, RULE_NO_OVERLAPPING_SIBLINGS, RULE_NO_PARENT_OVERFLOW, make_issue};
 
 /// Sibling overlap and parent-overflow findings produced by [`detect_overlaps`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -335,4 +338,62 @@ pub fn detect_overlaps_scoped_with_limits(
     }
 
     analysis
+}
+
+/// One issue per overlap; those of one authored pair are equal, so that the report merges and counts them.
+pub(super) fn sibling_overlap_issues(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    source_index: Option<&ProjectSourceIndex>,
+    config: &LintConfig,
+    overlaps: &OverlapAnalysis,
+) -> Vec<LintIssue> {
+    let mut pairs: BTreeMap<[Option<&NodeId>; 3], Vec<&OverlapReport>> = BTreeMap::new();
+    let reports = overlaps.reports.iter();
+    for report in reports.filter(|report| report.kind == "sibling-overlap") {
+        let a = resolved.instances.get(&report.a);
+        let source = |occ| resolved.instances.get(occ).map(|inst| &inst.source_node_id);
+        let mut nodes = [source(&report.a), source(&report.b)];
+        nodes.sort_unstable();
+        let parent = a
+            .and_then(|inst| inst.parent.as_ref())
+            .and_then(|occ| resolved.instances.get(occ))
+            .map(|parent| match &parent.effective_node.component_id {
+                // The children of an instance are written in its component.
+                Some(component) if parent.effective_node.kind == NodeKind::Instance => component,
+                _ => &parent.source_node_id,
+            });
+        pairs
+            .entry([parent, nodes[0], nodes[1]])
+            .or_default()
+            .push(report);
+    }
+
+    let mut issues = Vec::with_capacity(overlaps.reports.len());
+    for reports in pairs.values() {
+        let areas = reports.iter().map(|report| report.intersection_area);
+        let largest = areas.clone().fold(0.0_f32, f32::max);
+        let smallest = areas.fold(f32::INFINITY, f32::min);
+        let up_to = if largest - smallest > 0.05 {
+            "up to "
+        } else {
+            ""
+        };
+        let first = reports[0];
+        let node = resolved.instances.get(&first.a);
+        let issue = make_issue(
+            RULE_NO_OVERLAPPING_SIBLINGS,
+            config.effective_severity(LintSeverity::Warning),
+            node.map(|inst| &inst.source_node_id),
+            doc,
+            source_index,
+            format!(
+                "Siblings `{}` and `{}` overlap by {up_to}{largest:.1}px²",
+                first.a, first.b
+            ),
+            Some("Adjust positions or enable auto-layout spacing to separate siblings".to_owned()),
+        );
+        issues.extend(std::iter::repeat_n(issue, reports.len()));
+    }
+    issues
 }

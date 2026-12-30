@@ -8,8 +8,9 @@ use akort_design::limits::{
 use akort_design::lint::rules::detect_overlaps_scoped_with_limits;
 use akort_design::lint::{
     LintConfig, LintPreset, OPENPENCIL_RULE_IDS, RULE_CONSISTENT_SPACING, RULE_MIN_TEXT_SIZE,
-    RULE_NO_DUPLICATE_SUBTREE, RULE_NO_HIDDEN_LAYERS, RULE_NO_PARENT_OVERFLOW,
-    RULE_PREFER_EXISTING_COMPONENT, RULE_WCAG_CONTRAST, detect_overlaps, lint_view,
+    RULE_NO_DUPLICATE_SUBTREE, RULE_NO_HIDDEN_LAYERS, RULE_NO_OVERLAPPING_SIBLINGS,
+    RULE_NO_PARENT_OVERFLOW, RULE_PREFER_EXISTING_COMPONENT, RULE_WCAG_CONTRAST, detect_overlaps,
+    lint_view,
 };
 
 use crate::common::{black, config_only, insert_node, make_doc_with_page, white};
@@ -513,4 +514,67 @@ fn detect_overlaps_scoped_with_limits_scales_and_clamps_to_hard_cap() {
         detect_overlaps_scoped_with_limits(&doc, &res, &cfg, None, &oversized_limits);
     assert!(clamped_analysis.truncated);
     assert_eq!(clamped_analysis.reports.len(), HARD_MAX_OVERLAP_REPORTS);
+}
+
+#[test]
+fn an_authored_pair_is_one_issue_with_its_occurrences() {
+    let overlap_issues = |components: &str, screen: &str| {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let source = format!(
+            "design \"D\" version=1 {{\n  page \"Main\" id=\"page.main\" {{\n{components}\n    artboard \"Screen\" id=\"screen\" x=0 y=400 w=400 h=400 fill=#ffffff {{\n{screen}\n    }}\n  }}\n}}\n"
+        );
+        std::fs::write(dir.path().join("d.akd"), source).expect("write");
+        let engine = akort_design::engine::DesignEngine::new(dir.path()).expect("engine");
+        let report = engine
+            .lint(
+                "d.akd",
+                &config_only(RULE_NO_OVERLAPPING_SIBLINGS),
+                None,
+                None,
+            )
+            .expect("lint");
+        assert_eq!(report.warning_count, report.issues.len());
+        (report.issues, report.overlaps)
+    };
+    let components = r##"
+    component "Badge" id="badge" x=0 y=0 w=40 h=40 {
+      rect "Back" id="badge.back" x=0 y=0 w=20 h=20 constraints=[scale, scale] fill=#000000
+      rect "Front" id="badge.front" x=10 y=10 w=20 h=20 constraints=[scale, scale] fill=#111111
+    }"##;
+    let uses = r#"
+      instance "A" id="use.a" component="badge" x=10 y=10
+      instance "B" id="use.b" component="badge" x=60 y=10
+      instance "C" id="use.c" component="badge" x=110 y=10"#;
+    // The component itself is on the page too.
+    let (issues, overlaps) = overlap_issues(components, uses);
+    assert_eq!(overlaps.reports.len(), 4);
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert!(
+        issues[0]
+            .message
+            .ends_with("overlap by 100.0px² (4 occurrences)"),
+        "{issues:?}"
+    );
+
+    let scaled = format!(
+        "{uses}\n      instance \"D\" id=\"use.d\" component=\"badge\" x=10 y=100 w=80 h=80"
+    );
+    let (issues, _) = overlap_issues(components, &scaled);
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert!(
+        issues[0]
+            .message
+            .ends_with("overlap by up to 400.0px² (5 occurrences)"),
+        "{issues:?}"
+    );
+
+    let two_pairs = r##"
+      rect "One" id="one" x=10 y=10 w=20 h=20 fill=#000000
+      rect "Two" id="two" x=20 y=20 w=20 h=20 fill=#111111
+      rect "Three" id="three" x=100 y=10 w=20 h=20 fill=#000000
+      rect "Four" id="four" x=110 y=20 w=20 h=20 fill=#111111"##;
+    let (issues, overlaps) = overlap_issues("", two_pairs);
+    assert_eq!(overlaps.reports.len(), 2);
+    assert_eq!(issues.len(), 2, "{issues:?}");
+    assert!(issues.iter().all(|i| !i.message.contains("occurrences")));
 }

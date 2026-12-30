@@ -99,6 +99,7 @@ fn parse_depth(raw: Option<&str>) -> DesignResult<InspectDepth> {
 }
 
 fn write_inspect_files(dir: &Path, report: &InspectReport) -> DesignResult<InspectFilesJson> {
+    let _span = akort_design::perf::span(akort_design::perf::Stage::FileWrite);
     fs::create_dir_all(dir)?;
     let context_path = dir.join("context.png");
     write_file_atomic(&context_path, &report.context.png_bytes)?;

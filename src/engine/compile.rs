@@ -715,6 +715,7 @@ impl DesignEngine {
             }
             CacheLookupStep::Miss { unusable } => unusable,
         };
+        let _span = crate::perf::span(crate::perf::Stage::FigEncode);
         self.prepare_fig_encoder(doc, opts, target)?
             .write(fs, cache_key, unusable, may_stay_unkept)
     }
@@ -759,6 +760,7 @@ impl DesignEngine {
             }
         }
 
+        let _span = crate::perf::span(crate::perf::Stage::FigEncode);
         let FigEncoder {
             doc,
             assets,

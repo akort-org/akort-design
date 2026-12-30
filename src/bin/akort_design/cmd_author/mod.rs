@@ -186,6 +186,7 @@ fn export_artifact(
     limits: &DesignLimits,
     dest: &Path,
 ) -> DesignResult<()> {
+    let _span = akort_design::perf::span(akort_design::perf::Stage::FileWrite);
     let section = engine.open_fig_section(&art.path, limits)?;
     let name = dest
         .file_name()

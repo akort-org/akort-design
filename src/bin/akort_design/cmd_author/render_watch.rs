@@ -254,7 +254,10 @@ fn render_one(engine: &DesignEngine, args: RenderOneArgs<'_>) -> DesignResult<Re
             )?
         };
         if let Some(p) = args.out_p {
-            write_file_atomic(p, svg.svg.as_bytes())?;
+            {
+                let _span = akort_design::perf::span(akort_design::perf::Stage::FileWrite);
+                write_file_atomic(p, svg.svg.as_bytes())?;
+            }
             return Ok(RenderOneOutput::SvgFile(RenderSvgFileOutput {
                 file: args.rel.to_owned(),
                 format: "svg",
@@ -307,6 +310,7 @@ pub(super) fn write_png_output(
     res: RenderResult,
 ) -> DesignResult<RenderPngOutput> {
     if let Some(p) = out_p {
+        let _span = akort_design::perf::span(akort_design::perf::Stage::FileWrite);
         write_file_atomic(p, &res.output.png_bytes)?;
     }
     let backend_used = res.backend_used();

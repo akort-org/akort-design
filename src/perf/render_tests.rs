@@ -32,6 +32,7 @@ fn sample_full_report() -> ProfileReport {
     ProfileReport {
         label: "render minimal.akdesign".to_owned(),
         wall_ms: 40.0,
+        unattributed_ms: 20.0,
         stages: vec![
             StageStat {
                 stage: Stage::PngEncode,
@@ -200,6 +201,10 @@ fn waterfall_orders_stages_ops_gpu_passes_and_omits_ansi() {
     assert_eq!(stage_lines.len(), 3);
     assert_eq!(stage_lines[0].len(), stage_lines[1].len());
     assert_eq!(stage_lines[1].len(), stage_lines[2].len());
+    assert!(
+        text.contains("unattributed") && text.contains("20.00") && text.contains("(50.0% of wall)"),
+        "waterfall must show unattributed time and share under stages:\n{text}"
+    );
 }
 
 #[test]
@@ -207,6 +212,7 @@ fn waterfall_omits_empty_sections_and_formats_standalone_notes() {
     let empty = ProfileReport {
         label: "check file.akd".to_owned(),
         wall_ms: 1.25,
+        unattributed_ms: 0.0,
         stages: Vec::new(),
         ops: Vec::new(),
         gpu_passes: Vec::new(),

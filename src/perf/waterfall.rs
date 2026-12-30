@@ -12,13 +12,14 @@ const MIN_GPU_LABEL_WIDTH: usize = 20;
 pub fn format_waterfall(report: &ProfileReport) -> String {
     let mut out = String::new();
     let wall_ms = sanitize_non_negative(report.wall_ms);
+    let unattributed_ms = sanitize_non_negative(report.unattributed_ms);
     if report.label.is_empty() {
         let _ = writeln!(out, "Profile (wall {wall_ms:.2} ms)");
     } else {
         let _ = writeln!(out, "Profile: {} (wall {wall_ms:.2} ms)", report.label);
     }
 
-    write_stages(&mut out, &report.stages, wall_ms);
+    write_stages(&mut out, &report.stages, wall_ms, unattributed_ms);
     write_ops(&mut out, &report.ops);
     write_gpu_passes(&mut out, &report.gpu_passes);
     write_counters(&mut out, &report.counters);
@@ -46,8 +47,19 @@ pub fn format_notes(notes: &[ProfileNote]) -> String {
     out
 }
 
-fn write_stages(out: &mut String, stages: &[StageStat], wall_ms: f64) {
+fn write_stages(out: &mut String, stages: &[StageStat], wall_ms: f64, unattributed_ms: f64) {
+    let unattributed_share = if wall_ms > 0.0 {
+        (unattributed_ms / wall_ms).clamp(0.0, 1.0) * 100.0
+    } else {
+        0.0
+    };
     if stages.is_empty() {
+        if unattributed_ms > 0.0 {
+            let _ = writeln!(
+                out,
+                "\nUnattributed: {unattributed_ms:.2} ms ({unattributed_share:.1}% of wall)"
+            );
+        }
         return;
     }
     let mut ordered: Vec<&StageStat> = stages.iter().collect();
@@ -86,6 +98,11 @@ fn write_stages(out: &mut String, stages: &[StageStat], wall_ms: f64) {
             stat.count,
         );
     }
+    let _ = writeln!(
+        out,
+        "  {:<20}  {:>9}  {:>9}  {:>9.2}  {:>7}  ({unattributed_share:.1}% of wall)",
+        "unattributed", "", "", unattributed_ms, ""
+    );
 }
 
 fn write_ops(out: &mut String, ops: &[OpStat]) {

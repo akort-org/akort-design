@@ -53,6 +53,7 @@ struct CollectorState {
     events: Vec<ProfileEvent>,
     dropped_events: u64,
     threads: Vec<(ThreadId, ThreadInfo)>,
+    main_thread_stage_self_ns: u64,
     max_end_ns: u64,
     finished: bool,
 }
@@ -83,6 +84,7 @@ impl Collector {
             events: Vec::new(),
             dropped_events: 0,
             threads: vec![(current.id(), ThreadInfo { tid: 0, name })],
+            main_thread_stage_self_ns: 0,
             max_end_ns: 0,
             finished: false,
         };
@@ -139,6 +141,10 @@ impl Collector {
             entry.total_ns = entry.total_ns.saturating_add(dur_ns);
         }
         entry.self_ns = entry.self_ns.saturating_add(self_ns);
+        if tid == 0 {
+            state.main_thread_stage_self_ns =
+                state.main_thread_stage_self_ns.saturating_add(self_ns);
+        }
         state.max_end_ns = state.max_end_ns.max(start_ns.saturating_add(dur_ns));
         push_event(
             &mut state,
@@ -287,10 +293,12 @@ impl Collector {
         }
 
         let threads = state.threads.iter().map(|(_, info)| info.clone()).collect();
+        let unattributed_ns = wall_ns.saturating_sub(state.main_thread_stage_self_ns);
 
         ProfileReport {
             label: self.label.clone(),
             wall_ms: ns_to_ms(wall_ns),
+            unattributed_ms: ns_to_ms(unattributed_ns),
             stages,
             ops,
             gpu_passes: std::mem::take(&mut state.gpu_passes),
@@ -332,6 +340,7 @@ pub(super) fn wasm_unavailable_report(label: String) -> ProfileReport {
     ProfileReport {
         label,
         wall_ms: 0.0,
+        unattributed_ms: 0.0,
         stages: Vec::new(),
         ops: Vec::new(),
         gpu_passes: Vec::new(),

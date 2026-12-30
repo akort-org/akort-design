@@ -146,6 +146,68 @@ fn event_cap_records_note_and_preserves_exact_totals() {
         "note should mention {extra} dropped events: {}",
         cap_note.message
     );
+    let expected_unattributed = (report.wall_ms - report.stages[0].self_ms).max(0.0);
+    assert!(
+        (report.unattributed_ms - expected_unattributed).abs() < 0.5,
+        "unattributed_ms ({}) must remain exact past event cap (expected ~{expected_unattributed})",
+        report.unattributed_ms
+    );
+}
+
+#[test]
+fn unattributed_time_excludes_worker_threads_and_handles_nested_stages() {
+    let session = ProfileSession::start("unattributed-worker-nested");
+    let h = handle();
+    let worker = thread::spawn(move || {
+        let _entered = h.enter();
+        let _work = span(Stage::CpuReplay);
+        thread::sleep(Duration::from_millis(35));
+    });
+
+    thread::sleep(Duration::from_millis(20));
+    {
+        let _outer = span(Stage::FigEncode);
+        thread::sleep(Duration::from_millis(6));
+        {
+            let _inner = span(Stage::TextShape);
+            let _paint = op(PaintOp::Fill);
+            thread::sleep(Duration::from_millis(12));
+        }
+        thread::sleep(Duration::from_millis(6));
+    }
+    worker.join().expect("join worker");
+    let report = session.finish();
+
+    let fig_encode = report
+        .stages
+        .iter()
+        .find(|s| s.stage == Stage::FigEncode)
+        .expect("FigEncode stat");
+    let text_shape = report
+        .stages
+        .iter()
+        .find(|s| s.stage == Stage::TextShape)
+        .expect("TextShape stat");
+    let cpu_replay = report
+        .stages
+        .iter()
+        .find(|s| s.stage == Stage::CpuReplay)
+        .expect("worker CpuReplay stat");
+    assert!(cpu_replay.self_ms >= 25.0);
+
+    let main_self_ms = fig_encode.self_ms + text_shape.self_ms;
+    let expected_unattributed = (report.wall_ms - main_self_ms).max(0.0);
+    assert!(
+        (report.unattributed_ms - expected_unattributed).abs() < 0.5,
+        "unattributed_ms ({}) != wall ({}) - main_self ({main_self_ms})",
+        report.unattributed_ms,
+        report.wall_ms
+    );
+    assert!(
+        report.unattributed_ms >= 15.0,
+        "worker time must not cancel main-thread unattributed_ms ({})",
+        report.unattributed_ms
+    );
 }
 
 #[test]
@@ -415,6 +477,7 @@ fn exact_stage_names_and_categories() {
         (Stage::GlyphOutline, "glyph_outline", StageCategory::Layout),
         (Stage::CacheKeyHash, "cache_key_hash", StageCategory::Cache),
         (Stage::CacheDlRead, "cache_dl_read", StageCategory::Cache),
+        (Stage::FigEncode, "fig_encode", StageCategory::Cache),
         (
             Stage::DisplayListRecord,
             "display_list_record",
@@ -440,6 +503,7 @@ fn exact_stage_names_and_categories() {
         (Stage::CpuReplay, "cpu_replay", StageCategory::Cpu),
         (Stage::PngEncode, "png_encode", StageCategory::Output),
         (Stage::SvgEmit, "svg_emit", StageCategory::Output),
+        (Stage::FileWrite, "file_write", StageCategory::Output),
     ];
 
     assert_eq!(Stage::ALL.len(), expected.len());

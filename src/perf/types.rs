@@ -50,6 +50,7 @@ pub enum Stage {
     GlyphOutline,
     CacheKeyHash,
     CacheDlRead,
+    FigEncode,
     DisplayListRecord,
     CacheDlWrite,
     ImageDecode,
@@ -63,10 +64,11 @@ pub enum Stage {
     CpuReplay,
     PngEncode,
     SvgEmit,
+    FileWrite,
 }
 
 impl Stage {
-    pub const COUNT: usize = 24;
+    pub const COUNT: usize = 26;
 
     pub const ALL: [Self; Self::COUNT] = [
         Self::FileRead,
@@ -80,6 +82,7 @@ impl Stage {
         Self::GlyphOutline,
         Self::CacheKeyHash,
         Self::CacheDlRead,
+        Self::FigEncode,
         Self::DisplayListRecord,
         Self::CacheDlWrite,
         Self::ImageDecode,
@@ -93,6 +96,7 @@ impl Stage {
         Self::CpuReplay,
         Self::PngEncode,
         Self::SvgEmit,
+        Self::FileWrite,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -108,6 +112,7 @@ impl Stage {
             Self::GlyphOutline => "glyph_outline",
             Self::CacheKeyHash => "cache_key_hash",
             Self::CacheDlRead => "cache_dl_read",
+            Self::FigEncode => "fig_encode",
             Self::DisplayListRecord => "display_list_record",
             Self::CacheDlWrite => "cache_dl_write",
             Self::ImageDecode => "image_decode",
@@ -121,6 +126,7 @@ impl Stage {
             Self::CpuReplay => "cpu_replay",
             Self::PngEncode => "png_encode",
             Self::SvgEmit => "svg_emit",
+            Self::FileWrite => "file_write",
         }
     }
 
@@ -135,7 +141,9 @@ impl Stage {
             Self::FontDbInit | Self::TaffyLayout | Self::TextShape | Self::GlyphOutline => {
                 StageCategory::Layout
             }
-            Self::CacheKeyHash | Self::CacheDlRead | Self::CacheDlWrite => StageCategory::Cache,
+            Self::CacheKeyHash | Self::CacheDlRead | Self::FigEncode | Self::CacheDlWrite => {
+                StageCategory::Cache
+            }
             Self::GpuAdapterInit
             | Self::GpuDeviceInit
             | Self::GpuPipelineCompile
@@ -144,7 +152,7 @@ impl Stage {
             | Self::GpuSubmitWait
             | Self::GpuReadback => StageCategory::Gpu,
             Self::DisplayListRecord | Self::CpuReplay => StageCategory::Cpu,
-            Self::PngEncode | Self::SvgEmit => StageCategory::Output,
+            Self::PngEncode | Self::SvgEmit | Self::FileWrite => StageCategory::Output,
         }
     }
 
@@ -386,6 +394,8 @@ pub struct ThreadInfo {
 pub struct ProfileReport {
     pub label: String,
     pub wall_ms: f64,
+    #[serde(default)]
+    pub unattributed_ms: f64,
     pub stages: Vec<StageStat>,
     pub ops: Vec<OpStat>,
     pub gpu_passes: Vec<GpuPass>,

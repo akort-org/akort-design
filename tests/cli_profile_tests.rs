@@ -8,7 +8,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use akort_design::perf::ProfileReport;
+use akort_design::perf::{CacheOutcome, ProfileReport, Stage};
 use serde::Deserialize;
 use serde_json::Value;
 use tempfile::TempDir;
@@ -763,4 +763,98 @@ fn trace_write_error_fails_nonzero_and_command_failure_prints_partial_waterfall(
         "profiled failure must keep original error:\n{}",
         prof_fail.stderr
     );
+}
+
+#[test]
+fn cold_render_has_fig_encode_and_file_write_and_warm_omits_fig_encode() {
+    let dir = setup_minimal_workspace();
+    let root = dir.path().to_str().expect("utf8");
+    let out_png = dir.path().join("out.png");
+    let out_arg = out_png.to_str().expect("utf8");
+
+    let parse_profile = |stdout: &str| -> ProfileReport {
+        let mut obj: Value = serde_json::from_str(stdout).expect("parse render JSON");
+        let prof = obj
+            .as_object_mut()
+            .expect("JSON object")
+            .remove("profile")
+            .expect("profile field");
+        serde_json::from_value(prof).expect("ProfileReport")
+    };
+
+    let cold = run_akort_ok(&[
+        "--root",
+        root,
+        "--json",
+        "render",
+        "minimal.akdesign",
+        "--node",
+        "header",
+        "--backend",
+        "cpu",
+        "--profile",
+        "-o",
+        out_arg,
+    ]);
+    let cold_report = parse_profile(&cold.stdout);
+    assert_eq!(cold_report.cache, Some(CacheOutcome::Miss));
+    assert!(
+        cold_report
+            .stages
+            .iter()
+            .any(|s| s.stage == Stage::FigEncode),
+        "cold render must record fig_encode: {:?}",
+        cold_report.stages
+    );
+    assert!(
+        cold_report
+            .stages
+            .iter()
+            .any(|s| s.stage == Stage::FileWrite),
+        "cold render with --out must record file_write: {:?}",
+        cold_report.stages
+    );
+    assert!(
+        cold_report.unattributed_ms >= 0.0 && cold_report.unattributed_ms <= cold_report.wall_ms
+    );
+    assert!(cold.stderr.contains("fig_encode"), "{}", cold.stderr);
+    assert!(cold.stderr.contains("file_write"), "{}", cold.stderr);
+    assert!(cold.stderr.contains("unattributed"), "{}", cold.stderr);
+    assert!(cold.stderr.contains("% of wall)"), "{}", cold.stderr);
+
+    let warm = run_akort_ok(&[
+        "--root",
+        root,
+        "--json",
+        "render",
+        "minimal.akdesign",
+        "--node",
+        "header",
+        "--backend",
+        "cpu",
+        "--profile",
+        "-o",
+        out_arg,
+    ]);
+    let warm_report = parse_profile(&warm.stdout);
+    assert_eq!(warm_report.cache, Some(CacheOutcome::Hit));
+    assert!(
+        warm_report
+            .stages
+            .iter()
+            .all(|s| s.stage != Stage::FigEncode),
+        "warm render must not record fig_encode: {:?}",
+        warm_report.stages
+    );
+    assert!(
+        warm_report
+            .stages
+            .iter()
+            .any(|s| s.stage == Stage::FileWrite),
+        "warm render with --out must record file_write: {:?}",
+        warm_report.stages
+    );
+    assert!(!warm.stderr.contains("fig_encode"), "{}", warm.stderr);
+    assert!(warm.stderr.contains("file_write"), "{}", warm.stderr);
+    assert!(warm.stderr.contains("unattributed"), "{}", warm.stderr);
 }

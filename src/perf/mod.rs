@@ -275,6 +275,7 @@ impl ProfileSession {
                 ProfileReport {
                     label: String::new(),
                     wall_ms: 0.0,
+                    unattributed_ms: 0.0,
                     stages: Vec::new(),
                     ops: Vec::new(),
                     gpu_passes: Vec::new(),
@@ -408,10 +409,17 @@ struct ActiveSpan {
     frame_id: u64,
 }
 
-/// RAII guard for a timed [`Stage`] span.
-pub(crate) struct SpanGuard {
+/// RAII guard for a timed [`Stage`] span; ends the span when dropped.
+#[must_use = "dropping a SpanGuard immediately ends the span; bind it to a local variable"]
+pub struct SpanGuard {
     #[cfg(not(target_arch = "wasm32"))]
     active: Option<ActiveSpan>,
+}
+
+impl fmt::Debug for SpanGuard {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpanGuard").finish_non_exhaustive()
+    }
 }
 
 /// RAII guard for a timed [`PaintOp`] span.
@@ -482,7 +490,8 @@ impl Drop for OpGuard {
     }
 }
 
-pub(crate) fn span(stage: Stage) -> SpanGuard {
+/// Starts a timed [`Stage`] span on the current thread's active session; no-op when inactive.
+pub fn span(stage: Stage) -> SpanGuard {
     #[cfg(target_arch = "wasm32")]
     {
         let _ = stage;

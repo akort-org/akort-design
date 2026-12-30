@@ -3,6 +3,7 @@
 mod cli;
 mod markdown;
 mod mcp;
+mod readme;
 mod snippets;
 mod syntax_words;
 mod topics;

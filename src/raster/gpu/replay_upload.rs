@@ -271,9 +271,13 @@ impl GpuReplaySession<'_> {
         let staging = self.with_reclaim(|s| s.budget.try_reserve(writer.len()))?;
         let slice = self.allocate(kind, size, align)?;
         let target = slice.buffer.buffer();
-        self.ctx
-            .queue
-            .write_buffer(target, slice.offset, writer.as_slice());
+        {
+            let _span = crate::perf::span(crate::perf::Stage::GpuUpload);
+            crate::perf::count(crate::perf::Counter::BufferUploadBytes, size);
+            self.ctx
+                .queue
+                .write_buffer(target, slice.offset, writer.as_slice());
+        }
         let (bytes, host_res) = writer.into_parts();
         drop((bytes, staging));
         // Only wgpu's copy is left, and it lives until the submission that runs this write retires.
@@ -377,6 +381,7 @@ impl GpuReplaySession<'_> {
         let (recorded, texels) = self.encoder.replaced(new_encoder(self.ctx));
         self.ctx.submissions().record_texels(texels);
         let submission = self.ctx.submit([recorded.finish()]);
+        super::pass_timer::commit_submitted();
         self.pool.recording_submitted();
         self.hold_retained();
         ensure_healthy(self.ctx)?;
@@ -468,6 +473,7 @@ impl Drop for GpuReplaySession<'_> {
         self.target_stack.clear();
         // Comes before the submission below, which none of the returned textures wait for.
         self.pool.end_recording();
+        super::pass_timer::discard_pending();
         // A lost device runs nothing any more, so dropping the charges is all that is left.
         if !self.has_unsubmitted_writes() || self.ctx.device_lost_reason().is_some() {
             return;

@@ -119,6 +119,7 @@ pub(super) fn blur_mask_tile(
     let clear = wgpu::Color::TRANSPARENT;
     drop(begin_cleared_pass(
         &mut session.encoder,
+        "refract-mask-clear",
         &view_of(&half),
         clear,
     ));
@@ -205,9 +206,14 @@ pub(super) fn blur_mask_tile(
     {
         session.charge(covers_cost(1, loads, strip.size()))?;
         let mut pass = if idx == 0 {
-            begin_cleared_pass(&mut session.encoder, &blurred_view, clear)
+            begin_cleared_pass(
+                &mut session.encoder,
+                "refract-mask-blur-v",
+                &blurred_view,
+                clear,
+            )
         } else {
-            begin_load_pass(&mut session.encoder, &blurred_view)
+            begin_load_pass(&mut session.encoder, "refract-mask-blur-v", &blurred_view)
         };
         let ([x, y], [w, h]) = (strip.min, strip.size());
         pass.set_scissor_rect(x, y, w, h);
@@ -270,7 +276,7 @@ fn run_mask_blur_h_pass(
             .saturating_mul(u64::from(h))
             .saturating_mul(loads);
         session.charge(GpuCost::new(1, ops))?;
-        let mut pass = begin_load_pass(&mut session.encoder, &target);
+        let mut pass = begin_load_pass(&mut session.encoder, "refract-mask-blur-h", &target);
         pass.set_scissor_rect(x, y, w, h);
         pass.set_pipeline(&session.pipes.refract.mask_blur_h_pass);
         pass.set_bind_group(0, &bg, &[]);

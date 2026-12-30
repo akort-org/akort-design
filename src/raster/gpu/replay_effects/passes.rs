@@ -279,26 +279,30 @@ pub(super) fn size_of_texture(texture: &PooledTexture) -> [u32; 2] {
 
 pub(super) fn begin_cleared_pass<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
+    label: &'static str,
     view: &wgpu::TextureView,
     clear: wgpu::Color,
 ) -> wgpu::RenderPass<'e> {
-    begin_color_pass(encoder, view, wgpu::LoadOp::Clear(clear))
+    begin_color_pass(encoder, label, view, wgpu::LoadOp::Clear(clear))
 }
 
 pub(super) fn begin_load_pass<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
+    label: &'static str,
     view: &wgpu::TextureView,
 ) -> wgpu::RenderPass<'e> {
-    begin_color_pass(encoder, view, wgpu::LoadOp::Load)
+    begin_color_pass(encoder, label, view, wgpu::LoadOp::Load)
 }
 
 fn begin_color_pass<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
+    label: &'static str,
     view: &wgpu::TextureView,
     load: wgpu::LoadOp<wgpu::Color>,
 ) -> wgpu::RenderPass<'e> {
+    let ts = super::super::pass_timer::next(label);
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some("effect"),
+        label: Some(label),
         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
             view,
             depth_slice: None,
@@ -308,6 +312,7 @@ fn begin_color_pass<'e>(
                 store: wgpu::StoreOp::Store,
             },
         })],
+        timestamp_writes: ts.writes(),
         ..Default::default()
     })
 }
@@ -379,7 +384,7 @@ impl PassGroups {
 /// [`post_pass`] that runs only in `areas` and leaves the other pixels zero.
 pub(super) fn post_pass_in(
     session: &mut GpuReplaySession<'_>,
-    pipeline: &wgpu::RenderPipeline,
+    (pipeline, label): (&wgpu::RenderPipeline, &'static str),
     format: PoolTextureFormat,
     size: [u32; 2],
     areas: &[FrameArea],
@@ -398,9 +403,9 @@ pub(super) fn post_pass_in(
             session.charge(GpuCost::new(1, texels))?;
             let mut pass = if !cleared {
                 cleared = true;
-                begin_cleared_pass(&mut session.encoder, &view, clear)
+                begin_cleared_pass(&mut session.encoder, label, &view, clear)
             } else {
-                begin_load_pass(&mut session.encoder, &view)
+                begin_load_pass(&mut session.encoder, label, &view)
             };
             pass.set_scissor_rect(x, y, width, height);
             groups.draw(&mut pass, pipeline);
@@ -408,7 +413,12 @@ pub(super) fn post_pass_in(
         }
     }
     if !cleared {
-        drop(begin_cleared_pass(&mut session.encoder, &view, clear));
+        drop(begin_cleared_pass(
+            &mut session.encoder,
+            label,
+            &view,
+            clear,
+        ));
     }
     Ok(target)
 }
@@ -454,20 +464,20 @@ pub(super) fn composite_groups(
 /// Runs one 1x `composite.wgsl` entry point over `size` pixels.
 pub(super) fn composite_pass(
     session: &mut GpuReplaySession<'_>,
-    pipeline: &wgpu::RenderPipeline,
+    pass: (&wgpu::RenderPipeline, &'static str),
     format: PoolTextureFormat,
     size: [u32; 2],
     uniform: CompositeUniform,
     textures: [Option<&wgpu::TextureView>; 3],
 ) -> DesignResult<PooledTexture> {
     let areas = [FrameArea::full(size)];
-    composite_pass_in(session, pipeline, format, size, &areas, uniform, textures)
+    composite_pass_in(session, pass, format, size, &areas, uniform, textures)
 }
 
 /// [`composite_pass`] that runs only in `areas` and leaves the other pixels zero.
 fn composite_pass_in(
     session: &mut GpuReplaySession<'_>,
-    pipeline: &wgpu::RenderPipeline,
+    pass: (&wgpu::RenderPipeline, &'static str),
     format: PoolTextureFormat,
     size: [u32; 2],
     areas: &[FrameArea],
@@ -481,7 +491,7 @@ fn composite_pass_in(
     ));
     let taps = samples(0, 1) + second + samples(2, MSAA_SAMPLES);
     let groups = composite_groups(session, uniform, textures)?;
-    post_pass_in(session, pipeline, format, size, areas, taps, &groups)
+    post_pass_in(session, pass, format, size, areas, taps, &groups)
 }
 
 /// Dilates `R8Unorm` coverage by a positive and erodes it by a negative `spread`, first along x and then along y.
@@ -503,14 +513,20 @@ pub(super) fn spread_mask_in(
 ) -> DesignResult<PooledTexture> {
     let (pipes, size) = (session.pipes, size_of_texture(&mask));
     let (op, pipelines) = if spread > 0 {
-        let pipelines = [&pipes.morph_dilate_h, &pipes.morph_dilate_v];
+        let pipelines = [
+            (&pipes.morph_dilate_h, "morph-dilate-h"),
+            (&pipes.morph_dilate_v, "morph-dilate-v"),
+        ];
         (MORPH_OP_DILATE, pipelines)
     } else {
-        let pipelines = [&pipes.morph_erode_h, &pipes.morph_erode_v];
+        let pipelines = [
+            (&pipes.morph_erode_h, "morph-erode-h"),
+            (&pipes.morph_erode_v, "morph-erode-v"),
+        ];
         (MORPH_OP_ERODE, pipelines)
     };
     let layouts = [&pipes.layouts.morph_bg0_bgl, &pipes.layouts.morph_bg1_bgl];
-    for (axis, pipeline) in pipelines.into_iter().enumerate() {
+    for (axis, pass) in pipelines.into_iter().enumerate() {
         let total = spread.unsigned_abs().min(size[axis] - 1);
         let mut reached = 0;
         for radius in pass_radii(total) {
@@ -528,7 +544,7 @@ pub(super) fn spread_mask_in(
             let groups = PassGroups::new(session, layouts, params, None, &[View(&source)]);
             let taps = (2 * radius + 1).min(size[axis]);
             let format = PoolTextureFormat::R8Unorm;
-            mask = post_pass_in(session, pipeline, format, size, &areas, taps, &groups)?;
+            mask = post_pass_in(session, pass, format, size, &areas, taps, &groups)?;
         }
     }
     Ok(mask)
@@ -547,6 +563,7 @@ pub(super) fn inverted_mask(
     let view = view_of(&opaque);
     drop(begin_cleared_pass(
         &mut session.encoder,
+        "mask-invert-clear",
         &view,
         wgpu::Color::WHITE,
     ));
@@ -559,5 +576,13 @@ pub(super) fn inverted_mask(
     let pipeline = &pipes.mask_subtract_r8_1x;
     let full = FrameArea::full(size);
     let areas = core.map_or_else(|| vec![full], |core| full.around(core));
-    composite_pass_in(session, pipeline, format, size, &areas, uniform, textures)
+    composite_pass_in(
+        session,
+        (pipeline, "mask-invert"),
+        format,
+        size,
+        &areas,
+        uniform,
+        textures,
+    )
 }

@@ -124,10 +124,13 @@ pub(super) fn wait_for_submission(
     if ctx.device_lost_reason().is_some() {
         return ensure_healthy(ctx);
     }
-    let waited = ctx.device.poll(wgpu::PollType::Wait {
-        submission_index: submission,
-        timeout: Some(GPU_WAIT_TIMEOUT),
-    });
+    let waited = {
+        let _span = crate::perf::span(crate::perf::Stage::GpuSubmitWait);
+        ctx.device.poll(wgpu::PollType::Wait {
+            submission_index: submission,
+            timeout: Some(GPU_WAIT_TIMEOUT),
+        })
+    };
     ensure_healthy(ctx)?;
     waited
         .map(|_| ())
@@ -281,6 +284,7 @@ async fn read_in_strips(
     straight: Option<FigmaRounding>,
     strip: u32,
 ) -> DesignResult<(Vec<u8>, MemoryReservation)> {
+    let _span = crate::perf::span(crate::perf::Stage::GpuReadback);
     ensure_healthy(ctx)?;
     validate_source(texture, width, height)?;
     let tight_bytes = RowLayout::new(width, height)?.tight_bytes;

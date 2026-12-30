@@ -651,15 +651,24 @@ impl CellPasses<'_> {
             ];
             let inputs = bind_group(session, &pipes.glass.blur_layout, &inputs);
             let ops_per_row = covers_cost(1, loads, [size[0], 1]).texels;
+            let label = if is_sampling {
+                "blur-sample"
+            } else if std::ptr::eq(*pipeline, &pipes.glass.across)
+                || std::ptr::eq(*pipeline, &pipes.glass.box_across)
+            {
+                "blur-h"
+            } else {
+                "blur-v"
+            };
             let clear = wgpu::Color::TRANSPARENT;
             for (idx, strip) in
                 strip_areas(FrameArea::full(size), ops_per_row, MAX_DRAW_TEXEL_OPS, 1).enumerate()
             {
                 session.charge(covers_cost(1, loads, strip.size()))?;
                 let mut pass = if idx == 0 {
-                    begin_cleared_pass(&mut session.encoder, &target_view, clear)
+                    begin_cleared_pass(&mut session.encoder, label, &target_view, clear)
                 } else {
-                    begin_load_pass(&mut session.encoder, &target_view)
+                    begin_load_pass(&mut session.encoder, label, &target_view)
                 };
                 let ([x, y], [w, h]) = (strip.min, strip.size());
                 pass.set_scissor_rect(x, y, w, h);

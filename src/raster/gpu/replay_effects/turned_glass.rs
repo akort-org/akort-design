@@ -214,9 +214,9 @@ pub(super) fn blur_turned_spans(
                 strip.size(),
             ))?;
             let mut pass = if idx == 0 {
-                begin_cleared_pass(&mut session.encoder, &target_view, clear)
+                begin_cleared_pass(&mut session.encoder, "blur-turned", &target_view, clear)
             } else {
-                begin_load_pass(&mut session.encoder, &target_view)
+                begin_load_pass(&mut session.encoder, "blur-turned", &target_view)
             };
             let ([x, y], [w, h]) = (strip.min, strip.size());
             pass.set_scissor_rect(x, y, w, h);

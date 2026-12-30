@@ -176,7 +176,7 @@ fn gpu_shadow_tint_charges_the_shape_load_with_and_without_a_shape() {
         };
         let textures = [Some(&mask), shape, None];
         let tint = charged(&mut session, |s| {
-            composite_pass(s, pipeline, RGBA8, size, uniform, textures).unwrap();
+            composite_pass(s, (pipeline, "shadow-tint"), RGBA8, size, uniform, textures).unwrap();
         });
         assert_eq!(tint, (1, 2 * REGION_PIXELS));
     }

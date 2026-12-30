@@ -358,10 +358,16 @@ pub(super) fn blur_progressive_cells(
                 ));
             }
         }
+        let label = if stage == 0 {
+            "progressive-blur-1"
+        } else {
+            "progressive-blur-2"
+        };
         if sub_rects.is_empty() {
             session.charge(GpuCost::new(1, 0))?;
             drop(begin_cleared_pass(
                 &mut session.encoder,
+                label,
                 &target_view,
                 wgpu::Color::TRANSPARENT,
             ));
@@ -388,9 +394,14 @@ pub(super) fn blur_progressive_cells(
                 ))?;
                 let mut pass = if first_pass {
                     first_pass = false;
-                    begin_cleared_pass(&mut session.encoder, &target_view, wgpu::Color::TRANSPARENT)
+                    begin_cleared_pass(
+                        &mut session.encoder,
+                        label,
+                        &target_view,
+                        wgpu::Color::TRANSPARENT,
+                    )
                 } else {
-                    begin_load_pass(&mut session.encoder, &target_view)
+                    begin_load_pass(&mut session.encoder, label, &target_view)
                 };
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &inputs, &[]);
@@ -695,9 +706,14 @@ fn sample_canvas_cells(
     {
         session.charge(covers_cost(1, 1, strip.size()))?;
         let mut pass = if idx == 0 {
-            begin_cleared_pass(&mut session.encoder, &target_view, wgpu::Color::TRANSPARENT)
+            begin_cleared_pass(
+                &mut session.encoder,
+                "progressive-sample",
+                &target_view,
+                wgpu::Color::TRANSPARENT,
+            )
         } else {
-            begin_load_pass(&mut session.encoder, &target_view)
+            begin_load_pass(&mut session.encoder, "progressive-sample", &target_view)
         };
         let ([x, y], [w, h]) = (strip.min, strip.size());
         pass.set_scissor_rect(x, y, w, h);
@@ -820,20 +836,26 @@ pub(super) fn apply_progressive_bg(
             {
                 flat_cells(session, &axes, flat)?
             } else {
+                let clear_cells = |s: &mut GpuReplaySession<'_>| -> DesignResult<PooledTexture> {
+                    let c = s.acquire_frame_color(axes.each_ref().map(|a| a.cells))?;
+                    drop(begin_cleared_pass(
+                        &mut s.encoder,
+                        "progressive-clear",
+                        &view_of(&c),
+                        wgpu::Color::TRANSPARENT,
+                    ));
+                    Ok(c)
+                };
                 let base = if redrawn.shows_beyond {
                     match of_beyond {
-                        Some([0, 0, 0, 0]) => {
-                            let c =
-                                session.acquire_frame_color(axes.each_ref().map(|a| a.cells))?;
-                            drop(begin_cleared_pass(
-                                &mut session.encoder,
-                                &view_of(&c),
-                                wgpu::Color::TRANSPARENT,
-                            ));
-                            c
+                        Some([0, 0, 0, 0]) | None
+                            if of_beyond.is_some()
+                                || redrawn.backdrop.beyond.commands.is_empty() =>
+                        {
+                            clear_cells(session)?
                         }
                         Some(flat) => flat_cells(session, &axes, flat)?,
-                        None if !redrawn.backdrop.beyond.commands.is_empty() => draw_pictures(
+                        None => draw_pictures(
                             session,
                             &axes,
                             Held::Needed(&redrawn.backdrop.beyond),
@@ -848,25 +870,9 @@ pub(super) fn apply_progressive_bg(
                                 )
                             },
                         )?,
-                        None => {
-                            let c =
-                                session.acquire_frame_color(axes.each_ref().map(|a| a.cells))?;
-                            drop(begin_cleared_pass(
-                                &mut session.encoder,
-                                &view_of(&c),
-                                wgpu::Color::TRANSPARENT,
-                            ));
-                            c
-                        }
                     }
                 } else {
-                    let c = session.acquire_frame_color(axes.each_ref().map(|a| a.cells))?;
-                    drop(begin_cleared_pass(
-                        &mut session.encoder,
-                        &view_of(&c),
-                        wgpu::Color::TRANSPARENT,
-                    ));
-                    c
+                    clear_cells(session)?
                 };
                 draw_pictures_into(
                     session,

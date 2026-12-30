@@ -337,6 +337,7 @@ fn rasterize_samples(
 
     let pipes = session.pipes;
     let (samples_view, depth_stencil_view) = (view(&samples), view(&depth_stencil));
+    let ts = super::super::pass_timer::next("mask-coverage");
     let mut pass = session
         .encoder
         .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -353,6 +354,7 @@ fn rasterize_samples(
                     store: wgpu::StoreOp::Discard,
                 }),
             }),
+            timestamp_writes: ts.writes(),
             ..Default::default()
         });
     if winding.is_none() {
@@ -408,6 +410,7 @@ fn resolve_mask(
         let mut pass = if idx == 0 {
             clearing_pass(&mut session.encoder, "mask-resolve", &target_view)
         } else {
+            let ts = super::super::pass_timer::next("mask-resolve");
             session
                 .encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -421,6 +424,7 @@ fn resolve_mask(
                             store: wgpu::StoreOp::Store,
                         },
                     })],
+                    timestamp_writes: ts.writes(),
                     ..Default::default()
                 })
         };

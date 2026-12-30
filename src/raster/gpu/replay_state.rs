@@ -325,12 +325,14 @@ impl FrameEncoder {
     fn frame_pass(&mut self, frame: &TargetFrame) -> &mut wgpu::RenderPass<'static> {
         self.frame_pass.get_or_insert_with(|| {
             self.recorded += 1;
+            let ts = super::pass_timer::next("frame");
             let pass = self
                 .commands
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("frame"),
                     color_attachments: &[Some(frame.color_attachment())],
                     depth_stencil_attachment: Some(frame.depth_stencil_attachment()),
+                    timestamp_writes: ts.writes(),
                     ..Default::default()
                 });
             pass.forget_lifetime()
@@ -527,12 +529,14 @@ impl<'a> GpuReplaySession<'a> {
             needed: FrameArea::full(size),
         };
         let clear = wgpu::LoadOp::Clear(clear);
+        let ts = super::pass_timer::next("frame-clear");
         self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("frame-clear"),
             color_attachments: &[Some(color_attachment(&frame.color_view, clear))],
             depth_stencil_attachment: Some(
                 frame.depth_stencil_with(wgpu::LoadOp::Clear(0.0), wgpu::LoadOp::Clear(0)),
             ),
+            timestamp_writes: ts.writes(),
             ..Default::default()
         });
         self.target_stack.push(frame);

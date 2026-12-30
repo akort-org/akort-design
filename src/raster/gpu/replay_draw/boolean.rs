@@ -117,6 +117,7 @@ fn run(
         let mut pass = if idx == 0 {
             clearing_pass(&mut session.encoder, "boolean", &target)
         } else {
+            let ts = super::super::pass_timer::next("boolean");
             session
                 .encoder
                 .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -130,6 +131,7 @@ fn run(
                             store: wgpu::StoreOp::Store,
                         },
                     })],
+                    timestamp_writes: ts.writes(),
                     ..Default::default()
                 })
         };

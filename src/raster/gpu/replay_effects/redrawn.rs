@@ -395,6 +395,7 @@ pub(super) fn flat_cells(
     let clear = wgpu::Color { r, g, b, a };
     drop(begin_cleared_pass(
         &mut session.encoder,
+        "blur-cells-clear",
         &view_of(&cells),
         clear,
     ));

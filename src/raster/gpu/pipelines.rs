@@ -614,6 +614,8 @@ impl<'a> Program<'a> {
         fragment: &str,
         target: Target,
     ) -> wgpu::RenderPipeline {
+        let _span = crate::perf::span(crate::perf::Stage::GpuPipelineCompile);
+        crate::perf::count(crate::perf::Counter::PipelinesCompiled, 1);
         device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some(label),
             layout: Some(self.layout),

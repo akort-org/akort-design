@@ -143,6 +143,7 @@ pub(super) fn draw_pictures<'a>(
     let clear = wgpu::Color::TRANSPARENT;
     drop(begin_cleared_pass(
         &mut session.encoder,
+        "picture-clear",
         &view_of(&cells),
         clear,
     ));
@@ -246,16 +247,18 @@ fn reduce(
         load: wgpu::LoadOp::Load,
         store: wgpu::StoreOp::Store,
     };
+    let ts = super::super::pass_timer::next("picture-reduce");
     let mut target = session
         .encoder
         .begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("picture"),
+            label: Some("picture-reduce"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &target,
                 depth_slice: None,
                 resolve_target: None,
                 ops,
             })],
+            timestamp_writes: ts.writes(),
             ..Default::default()
         });
     let [[x, y], [width, height]] = [area.map(|cells| cells.start as u32), size];

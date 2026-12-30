@@ -108,10 +108,12 @@ impl GpuReplaySession<'_> {
                 } else {
                     wgpu::LoadOp::Load
                 };
+                let ts = super::super::pass_timer::next("backdrop-copy");
                 let mut pass = self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("backdrop-copy"),
                     color_attachments: &[Some(color_attachment(&view, load))],
                     depth_stencil_attachment: Some(frame.depth_stencil_attachment()),
+                    timestamp_writes: ts.writes(),
                     ..Default::default()
                 });
                 groups.draw(&mut pass, &self.pipes.bg_blur_lerp_full_4x.unclipped, strip);
@@ -121,10 +123,12 @@ impl GpuReplaySession<'_> {
         if !drew && first {
             let frame = self.target_stack.last().ok_or_else(no_open_frame)?;
             let load = wgpu::LoadOp::Clear(frame.backdrop.clear);
+            let ts = super::super::pass_timer::next("backdrop-copy");
             drop(self.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("backdrop-copy"),
                 color_attachments: &[Some(color_attachment(&view, load))],
                 depth_stencil_attachment: Some(frame.depth_stencil_attachment()),
+                timestamp_writes: ts.writes(),
                 ..Default::default()
             }));
         }

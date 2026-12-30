@@ -446,6 +446,12 @@ impl GpuImageCache {
         let staging_res = self.lru.reserve_evicting(layout.staging_bytes)?;
         let charge = StagingCharge::new(host, staging_res);
 
+        let _upload_span = crate::perf::span(crate::perf::Stage::GpuUpload);
+        crate::perf::count(crate::perf::Counter::TexturesUploaded, 1);
+        crate::perf::count(
+            crate::perf::Counter::TextureUploadBytes,
+            layout.tight_bytes as u64,
+        );
         let staging = ctx.memory().create_buffer(&wgpu::BufferDescriptor {
             label: Some("akort-image-upload"),
             size: layout.staging_bytes,

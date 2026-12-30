@@ -159,6 +159,8 @@ struct PoolShared<T> {
     idle: Mutex<IdleState<T>>,
     /// Bytes of all textures of the pool, idle or not.
     bytes: AtomicU64,
+    /// Count of all live textures in the pool, idle or leased.
+    live: AtomicU64,
     submissions: SubmissionTracker,
 }
 
@@ -199,6 +201,7 @@ impl<T: Clone> PoolCore<T> {
             shared: Arc::new(PoolShared {
                 idle,
                 bytes: AtomicU64::new(0),
+                live: AtomicU64::new(0),
                 submissions,
             }),
             budget,
@@ -214,6 +217,7 @@ impl<T: Clone> PoolCore<T> {
                     .ok_or_else(|| self.budget.exceeded(u64::MAX))?;
                 let reservation = self.reserve_evicting(bytes)?;
                 self.shared.bytes.fetch_add(bytes, Ordering::AcqRel);
+                self.shared.live.fetch_add(1, Ordering::AcqRel);
                 (create(), reservation)
             }
         };
@@ -240,6 +244,7 @@ impl<T: Clone> PoolCore<T> {
         let entry = idle.entries.remove(index)?;
         let bytes = entry.reservation.bytes();
         self.shared.bytes.fetch_sub(bytes, Ordering::AcqRel);
+        self.shared.live.fetch_sub(1, Ordering::AcqRel);
         Some(entry)
     }
 
@@ -288,6 +293,10 @@ impl<T: Clone> PoolCore<T> {
 
     fn idle_count(&self) -> usize {
         lock_recovering(&self.shared.idle).entries.len()
+    }
+
+    fn live_count(&self) -> u64 {
+        self.shared.live.load(Ordering::Acquire)
     }
 
     fn begin_recording(&self) {
@@ -364,6 +373,7 @@ impl TexturePool {
         let lease = self.core.acquire(key, || {
             self.memory.create_texture("akort-pooled-texture", key)
         })?;
+        crate::perf::count(crate::perf::Counter::PeakSurfaces, self.core.live_count());
         Ok(PooledTexture {
             lease: Arc::new(lease),
         })
@@ -396,6 +406,10 @@ impl TexturePool {
 
     pub fn idle_count(&self) -> usize {
         self.core.idle_count()
+    }
+
+    pub fn live_count(&self) -> u64 {
+        self.core.live_count()
     }
 }
 

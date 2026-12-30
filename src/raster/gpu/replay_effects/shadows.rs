@@ -375,5 +375,12 @@ fn tint_shadow(
     let shape_view = shape.as_ref().map(|(shape, _)| view_of(shape));
     let coverage = view_of(coverage);
     let textures = [Some(&coverage), shape_view.as_ref(), None];
-    composite_pass(session, pipeline, RGBA8, size, uniform, textures)
+    composite_pass(
+        session,
+        (pipeline, "shadow-tint"),
+        RGBA8,
+        size,
+        uniform,
+        textures,
+    )
 }

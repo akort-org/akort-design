@@ -9,6 +9,9 @@ mod noise;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod out_of_memory_tests;
 pub mod pack;
+pub(super) mod pass_timer;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod perf_tests;
 pub mod pipelines;
 pub mod readback;
 pub mod replay;
@@ -176,6 +179,7 @@ mod native {
     use super::GpuOutcome;
     use super::device::{GpuContext, TexturePool};
     use super::images::GpuImageCache;
+    use super::pass_timer;
     use super::pipelines::GpuPipelines;
     use super::readback::{ensure_healthy, wait_for_submission};
     use super::replay::{
@@ -236,8 +240,16 @@ mod native {
             return GpuPrewarm(None);
         }
         let slot = RUNTIME.get_or_init(RuntimeSlot::default);
-        let create = move || prewarm_slot(slot);
-        GpuPrewarm(thread::Builder::new().spawn(create).ok())
+        let perf = crate::perf::handle();
+        let create = move || {
+            let _perf = perf.enter();
+            prewarm_slot(slot);
+        };
+        let spawned = thread::Builder::new()
+            .name("gpu-prewarm".to_owned())
+            .spawn(create)
+            .ok();
+        GpuPrewarm(spawned)
     }
 
     /// Whoever holds the slot already creates or uses a runtime, so a taken lock needs no second one.
@@ -319,7 +331,32 @@ mod native {
         let mut slot = slot.lock().unwrap_or_else(PoisonError::into_inner);
         let cached = slot.take();
         let healthy = cached.filter(|runtime| ensure_healthy(&runtime.ctx).is_ok());
+        let healthy = healthy.and_then(|runtime| {
+            if pass_timer::should_rebuild_for_timestamps(
+                crate::perf::is_active(),
+                runtime.ctx.device.features(),
+                runtime.ctx.adapter.features(),
+            ) {
+                let adapter = runtime.ctx.adapter_info.name.clone();
+                drop(runtime);
+                crate::perf::note(pass_timer::NOTE_RUNTIME_REBUILT, || {
+                    format!("rebuilt cached GPU runtime on `{adapter}` to enable TIMESTAMP_QUERY")
+                });
+                None
+            } else {
+                Some(runtime)
+            }
+        });
         let mut runtime = healthy.map_or_else(CachedGpuRuntime::new, Ok)?;
+        let pass_timer = pass_timer::install_for_frame(&runtime.ctx);
+        crate::perf::count(
+            crate::perf::Counter::PeakVramBytes,
+            runtime.ctx.vram_budget().current_bytes(),
+        );
+        crate::perf::count(
+            crate::perf::Counter::PeakSurfaces,
+            runtime.pool.live_count(),
+        );
         *outcome = GpuOutcome::Clean;
         if let Some(software) = runtime.ctx.software_adapter_diagnostic() {
             push_diagnostic_dedup_into(diagnostics, software);
@@ -347,6 +384,11 @@ mod native {
             outcome.note_limit(limit);
         }
         let (rendered, reusable) = settle_frame(&runtime.ctx, rendered);
+        if rendered.is_ok() && reusable {
+            pass_timer.finish_and_record(&runtime.ctx);
+        } else {
+            drop(pass_timer);
+        }
         if reusable {
             *slot = Some(runtime);
         } else if runtime.ctx.take_out_of_memory().is_some() {

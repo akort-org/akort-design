@@ -194,9 +194,9 @@ pub(super) fn extract_mask(
     {
         session.charge(covers_cost(1, 1, strip.size()))?;
         let mut pass = if idx == 0 {
-            begin_cleared_pass(&mut session.encoder, &target, clear)
+            begin_cleared_pass(&mut session.encoder, "layer-mask", &target, clear)
         } else {
-            begin_load_pass(&mut session.encoder, &target)
+            begin_load_pass(&mut session.encoder, "layer-mask", &target)
         };
         let ([x, y], [w, h]) = (strip.min, strip.size());
         pass.set_scissor_rect(x, y, w, h);

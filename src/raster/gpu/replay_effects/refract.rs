@@ -444,6 +444,7 @@ fn blur_tile(
     let clear = wgpu::Color::TRANSPARENT;
     drop(begin_cleared_pass(
         &mut session.encoder,
+        "refract-clear",
         &view_of(&half),
         clear,
     ));
@@ -556,9 +557,9 @@ fn blur_tile(
     {
         session.charge(covers_cost(1, loads, strip.size()))?;
         let mut pass = if idx == 0 {
-            begin_cleared_pass(&mut session.encoder, &blurred_view, clear)
+            begin_cleared_pass(&mut session.encoder, "refract-blur-v", &blurred_view, clear)
         } else {
-            begin_load_pass(&mut session.encoder, &blurred_view)
+            begin_load_pass(&mut session.encoder, "refract-blur-v", &blurred_view)
         };
         let ([x, y], [w, h]) = (strip.min, strip.size());
         pass.set_scissor_rect(x, y, w, h);
@@ -619,7 +620,7 @@ fn run_blur_h_pass(
             .saturating_mul(u64::from(h))
             .saturating_mul(loads);
         session.charge(GpuCost::new(1, ops))?;
-        let mut pass = begin_load_pass(&mut session.encoder, &target);
+        let mut pass = begin_load_pass(&mut session.encoder, "refract-blur-h", &target);
         pass.set_scissor_rect(x, y, w, h);
         pass.set_pipeline(&session.pipes.refract.blur_h_pass);
         pass.set_bind_group(0, &bg, &[]);
@@ -673,9 +674,14 @@ fn run_blur_h_all(
     {
         session.charge(covers_cost(1, loads, strip.size()))?;
         let mut pass = if idx == 0 {
-            begin_cleared_pass(&mut session.encoder, &half_view, wgpu::Color::TRANSPARENT)
+            begin_cleared_pass(
+                &mut session.encoder,
+                "refract-blur-h",
+                &half_view,
+                wgpu::Color::TRANSPARENT,
+            )
         } else {
-            begin_load_pass(&mut session.encoder, &half_view)
+            begin_load_pass(&mut session.encoder, "refract-blur-h", &half_view)
         };
         let ([x, y], [w, h]) = (strip.min, strip.size());
         pass.set_scissor_rect(x, y, w, h);
@@ -731,6 +737,7 @@ fn sample_fallback_picture(
     let bg = bind_group(session, &session.pipes.refract.sample_layout, &inputs);
     let mut pass = begin_cleared_pass(
         &mut session.encoder,
+        "refract-sample",
         &view_of(&picture),
         wgpu::Color::TRANSPARENT,
     );

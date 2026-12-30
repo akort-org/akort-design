@@ -763,6 +763,7 @@ async fn render_display_list_to_texture_reported_with_cap(
     diagnostics: &mut Vec<CapabilityDiagnostic>,
     outcome: &mut GpuOutcome,
 ) -> DesignResult<PooledTexture> {
+    let _encode_span = crate::perf::span(crate::perf::Stage::GpuEncode);
     extend_diagnostics_dedup(diagnostics, dl.diagnostics.iter().cloned());
     let ctx = resources.ctx;
     let longest = ctx.limits.max_texture_dimension_2d;
@@ -838,6 +839,7 @@ async fn render_display_list_to_texture_reported_with_cap(
         // Submissions in flight still hold host budget and VRAM that the retry needs.
         wait_for_submitted_work_async(ctx).await?;
         resources.pool.trim();
+        super::pass_timer::reset();
         let smaller = match limit {
             VRAM_LIMIT => planner.smaller(&plan)?,
             WORK_LIMIT => planner.lighter(&plan)?,

@@ -6,6 +6,9 @@ use super::NATIVE_VRAM_BUDGET_BYTES;
 #[cfg(target_arch = "wasm32")]
 use super::WASM_VRAM_BUDGET_BYTES;
 use super::noise::NoiseTexture;
+use super::pass_timer::{
+    NOTE_TIMESTAMPS_UNAVAILABLE, TimestampDecision, decide_timestamps, unavailable_note_message,
+};
 use super::slices::ForcedSlices;
 pub use super::texture_pool::{PoolTextureFormat, PooledTexture, TextureKey, TexturePool};
 use crate::error::{DesignError, DesignResult};
@@ -280,30 +283,49 @@ impl GpuContext {
         compatible_surface: Option<&wgpu::Surface<'_>>,
     ) -> DesignResult<Self> {
         let SharedInstance { instance, in_use } = shared;
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface,
-                force_fallback_adapter: false,
-                ..Default::default()
-            })
-            .await
-            .map_err(|error| {
-                DesignError::UnsupportedFeature(format!("no usable GPU adapter: {error}"))
-            })?;
-        let adapter_info = adapter.get_info();
-        let (device, queue) = adapter
-            .request_device(&wgpu::DeviceDescriptor {
-                required_limits: required_limits(&adapter.limits()),
-                ..Default::default()
-            })
-            .await
-            .map_err(|error| {
-                DesignError::Render(format!(
-                    "GPU device request failed on adapter `{}`: {error}",
-                    adapter_info.name
-                ))
-            })?;
+        let (adapter, adapter_info) = {
+            let _span = crate::perf::span(crate::perf::Stage::GpuAdapterInit);
+            let adapter = instance
+                .request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface,
+                    force_fallback_adapter: false,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|error| {
+                    DesignError::UnsupportedFeature(format!("no usable GPU adapter: {error}"))
+                })?;
+            let adapter_info = adapter.get_info();
+            (adapter, adapter_info)
+        };
+        let required_features =
+            match decide_timestamps(crate::perf::is_active(), adapter.features()) {
+                TimestampDecision::Enable => wgpu::Features::TIMESTAMP_QUERY,
+                TimestampDecision::Unavailable => {
+                    crate::perf::note(NOTE_TIMESTAMPS_UNAVAILABLE, || {
+                        unavailable_note_message(&adapter_info.name, adapter_info.backend)
+                    });
+                    wgpu::Features::empty()
+                }
+                TimestampDecision::Inactive => wgpu::Features::empty(),
+            };
+        let (device, queue) = {
+            let _span = crate::perf::span(crate::perf::Stage::GpuDeviceInit);
+            adapter
+                .request_device(&wgpu::DeviceDescriptor {
+                    required_features,
+                    required_limits: required_limits(&adapter.limits()),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|error| {
+                    DesignError::Render(format!(
+                        "GPU device request failed on adapter `{}`: {error}",
+                        adapter_info.name
+                    ))
+                })?
+        };
 
         let uncaptured_error = ErrorSlot::default();
         let error_slot = Arc::clone(&uncaptured_error);
@@ -392,6 +414,7 @@ impl GpuContext {
         &self,
         commands: impl IntoIterator<Item = wgpu::CommandBuffer>,
     ) -> Option<wgpu::SubmissionIndex> {
+        crate::perf::count(crate::perf::Counter::GpuSubmissions, 1);
         let submission = self.queue.submit(commands);
         let epoch = self.submissions.close_epoch();
         let submissions = self.submissions.clone();
@@ -504,6 +527,7 @@ impl GpuVramBudget {
             ) {
                 Ok(_) => {
                     counters.peak.fetch_max(next, Ordering::AcqRel);
+                    crate::perf::count(crate::perf::Counter::PeakVramBytes, next);
                     return Ok(VramReservation {
                         counters: Arc::clone(counters),
                         bytes,

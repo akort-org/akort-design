@@ -205,12 +205,14 @@ pub(super) fn cleared(target: &wgpu::TextureView) -> Option<wgpu::RenderPassColo
 /// Starts a pass that clears `target`, its only attachment.
 pub(super) fn clearing_pass<'e>(
     encoder: &'e mut wgpu::CommandEncoder,
-    label: &str,
+    label: &'static str,
     target: &wgpu::TextureView,
 ) -> wgpu::RenderPass<'e> {
+    let ts = super::super::pass_timer::next(label);
     encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
         label: Some(label),
         color_attachments: &[cleared(target)],
+        timestamp_writes: ts.writes(),
         ..Default::default()
     })
 }

@@ -755,6 +755,7 @@ impl WasmGpuRenderer {
             label: Some("canvas-present"),
         });
         {
+            let ts = super::pass_timer::next("canvas-present");
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("canvas-present"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -766,6 +767,7 @@ impl WasmGpuRenderer {
                         store: wgpu::StoreOp::Store,
                     },
                 })],
+                timestamp_writes: ts.writes(),
                 ..Default::default()
             });
             pass.set_pipeline(&self.present_pipeline);
@@ -774,7 +776,14 @@ impl WasmGpuRenderer {
             pass.draw(0..3, 0..1);
         }
         // Nothing can fail between the write and its submission, so writes never pile up.
-        queue.write_buffer(self.present_params.buffer(), 0, params.as_slice());
+        {
+            let _span = crate::perf::span(crate::perf::Stage::GpuUpload);
+            crate::perf::count(
+                crate::perf::Counter::BufferUploadBytes,
+                params.as_slice().len() as u64,
+            );
+            queue.write_buffer(self.present_params.buffer(), 0, params.as_slice());
+        }
         self.ctx.submit([encoder.finish()]);
         queue.present(canvas);
         Ok(())

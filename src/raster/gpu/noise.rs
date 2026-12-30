@@ -66,6 +66,11 @@ fn upload_tile(
         bytes_per_row: Some(side * TEXEL_BYTES as u32),
         rows_per_image: None,
     };
-    queue.write_texture(texture.as_image_copy(), &bytes, rows, texture.size());
+    {
+        let _span = crate::perf::span(crate::perf::Stage::GpuUpload);
+        crate::perf::count(crate::perf::Counter::TexturesUploaded, 1);
+        crate::perf::count(crate::perf::Counter::TextureUploadBytes, bytes.len() as u64);
+        queue.write_texture(texture.as_image_copy(), &bytes, rows, texture.size());
+    }
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }

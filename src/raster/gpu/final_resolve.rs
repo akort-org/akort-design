@@ -65,6 +65,8 @@ impl FinalResolvePipelines {
 }
 
 fn table_buffer(device: &wgpu::Device, rounding: FigmaRounding) -> TableBuffer {
+    let _span = crate::perf::span(crate::perf::Stage::GpuUpload);
+    crate::perf::count(crate::perf::Counter::BufferUploadBytes, TABLE_BYTES as u64);
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("pass-store-table"),
         size: TABLE_BYTES as u64,
@@ -147,6 +149,7 @@ pub(super) fn resolve_msaa_to_1x(
         } else {
             wgpu::LoadOp::Load
         };
+        let ts = super::pass_timer::next("final-resolve");
         let mut pass = session
             .encoder
             .begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -160,6 +163,7 @@ pub(super) fn resolve_msaa_to_1x(
                         store: wgpu::StoreOp::Store,
                     },
                 })],
+                timestamp_writes: ts.writes(),
                 ..Default::default()
             });
         pass.set_scissor_rect(x, y, sw, sh);

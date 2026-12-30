@@ -40,9 +40,10 @@ use super::utf::{
 use super::variables::{extract_alias_guid, variable_field_to_ir};
 use super::vertex_styles::{self, VertexData};
 use super::{
-    AKORT_FLIP_KEY, AKORT_ICON_NAME_KEY, AKORT_IMAGE_ASSET_KEY, AKORT_NODE_KIND_KEY,
-    AKORT_OVERRIDES_KEY, AKORT_SEMANTIC_ID_KEY, AKORT_SLOT_NAME_KEY, documentation, export_presets,
-    guides, pattern_sources, proportions, stroke_looks,
+    AKORT_FLIP_KEY, AKORT_ICON_NAME_KEY, AKORT_ICON_OUTLINE_KEY, AKORT_IMAGE_ASSET_KEY,
+    AKORT_NODE_KIND_KEY, AKORT_OVERRIDES_KEY, AKORT_SEMANTIC_ID_KEY, AKORT_SLOT_NAME_KEY,
+    documentation, export_presets, guides, icon_outline, pattern_sources, proportions,
+    stroke_looks,
 };
 
 /// Rounds the corners of paths that were read from the network, as the stored fill outline is rounded.
@@ -200,13 +201,20 @@ pub(super) fn project_node_record_from_nc(
     let is_state_group = nc.field("isStateGroup").and_then(KiwiValue::as_bool) == Some(true);
     let akort_kind_hint = read_akort_plugin(&plugins, AKORT_NODE_KIND_KEY);
 
-    // An icon has no outline in the file; one that got its own in Figma is a vector now.
+    // An icon has the outline that we wrote, or none in older files; one that got its own in Figma is a vector now.
     let has_outline = || {
         let fields = ["fillGeometry", "strokeGeometry", "vectorData"];
         fields.into_iter().any(|field| nc.field(field).is_some())
     };
+    let is_icon = akort_kind_hint == Some("icon")
+        && match read_akort_plugin(&plugins, AKORT_ICON_OUTLINE_KEY) {
+            Some(written) if has_outline() => {
+                icon_outline::is_as_written(nc, written, blobs, budget)?
+            }
+            _ => !has_outline(),
+        };
     let kind = match akort_kind_hint {
-        Some("icon") if !has_outline() => NodeKind::Icon,
+        Some("icon") if is_icon => NodeKind::Icon,
         Some("image") => NodeKind::Image,
         _ => match raw_type {
             "FRAME" if is_state_group => NodeKind::ComponentSet,
@@ -404,7 +412,9 @@ pub(super) fn project_node_record_from_nc(
         };
 
     let drawn_from_paths = matches!(kind, NodeKind::Vector | NodeKind::BooleanOperation);
-    let vector = if ctx.purpose == ImportPurpose::RenderOnly && !drawn_from_paths {
+    let vector = if kind == NodeKind::Icon {
+        None
+    } else if ctx.purpose == ImportPurpose::RenderOnly && !drawn_from_paths {
         let CornerRadii {
             top_left,
             top_right,

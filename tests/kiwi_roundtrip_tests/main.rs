@@ -11,6 +11,7 @@ mod first_version_project;
 mod geometry_vectors;
 mod gradient_tokens;
 mod guides;
+mod icon_outlines;
 mod image_names;
 mod instances;
 mod internal_components;

@@ -32,7 +32,7 @@ fn no_pass_of_a_morph_reads_more_than_256_texels_to_either_side() {
     let mut diagnostics = Vec::new();
     let mut session = GpuReplaySession::new(GpuReplayInputs {
         ctx: &gpu.ctx,
-        pipes: &gpu.pipes,
+        pipes: &mut gpu.pipes,
         vram: gpu.ctx.vram_budget(),
         pool: &mut gpu.pool,
         images: &mut gpu.images,
@@ -97,7 +97,7 @@ fn a_thick_stroke_of_a_boolean_is_as_wide_as_its_weight() {
         .unwrap();
         let resources = GpuReplayResources {
             ctx: &gpu.ctx,
-            pipes: &gpu.pipes,
+            pipes: &mut gpu.pipes,
             pool: &mut gpu.pool,
             images: &mut gpu.images,
             assets: &NoAssets,
@@ -227,7 +227,7 @@ fn boolean_bounds_at_far_page_origin_match_cpu_and_gpu() {
 
     let resources = GpuReplayResources {
         ctx: &gpu.ctx,
-        pipes: &gpu.pipes,
+        pipes: &mut gpu.pipes,
         pool: &mut gpu.pool,
         images: &mut gpu.images,
         assets: &NoAssets,
@@ -296,7 +296,7 @@ fn overlapping_glyph_run_at_far_page_origin_matches_cpu_and_gpu() {
 
     let resources = GpuReplayResources {
         ctx: &gpu.ctx,
-        pipes: &gpu.pipes,
+        pipes: &mut gpu.pipes,
         pool: &mut gpu.pool,
         images: &mut gpu.images,
         assets: &NoAssets,

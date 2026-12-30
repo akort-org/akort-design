@@ -224,6 +224,18 @@ fn copy_threads(bytes: usize) -> usize {
     (bytes / COPY_BYTES_PER_THREAD).clamp(1, MAX_COPY_THREADS)
 }
 
+fn spawn<'scope>(
+    scope: &'scope std::thread::Scope<'scope, '_>,
+    work: &'scope (impl Fn() + Sync),
+) -> std::io::Result<()> {
+    #[cfg(test)]
+    if tests::REFUSE_THREADS.get() {
+        return Err(std::io::ErrorKind::WouldBlock.into());
+    }
+    let builder = std::thread::Builder::new().name("readback-copy".to_owned());
+    builder.spawn_scoped(scope, work).map(drop)
+}
+
 /// Fills `tight` with the pixels of `padded` without the padding of its rows, converted if `straight` says how.
 fn copy_rows(
     padded: &[u8],
@@ -258,15 +270,24 @@ fn copy_rows(
     };
     let share = rows.div_ceil(copy_threads(layout.tight_bytes));
     let sources = padded.chunks(pitch.saturating_mul(share));
-    let mut shares = sources.zip(tight.chunks_mut(layout.row_bytes * share));
-    let own = shares.next();
-    std::thread::scope(|scope| {
-        for (padded, tight) in shares {
-            scope.spawn(move || copy(padded, tight));
-        }
-        if let Some((padded, tight)) = own {
+    let shares = Mutex::new(sources.zip(tight.chunks_mut(layout.row_bytes * share)));
+    let work = &|| {
+        let next = || shares.lock().unwrap_or_else(PoisonError::into_inner).next();
+        while let Some((padded, tight)) = next() {
             copy(padded, tight);
         }
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..copy_threads(layout.tight_bytes) {
+            // This thread copies whatever no other one takes, so a refused thread costs only time.
+            if let Err(error) = spawn(scope, work) {
+                crate::perf::note("ReadbackThreadRefused", || {
+                    format!("fewer threads copy the frame: {error}")
+                });
+                break;
+            }
+        }
+        work();
     });
     Ok(())
 }
@@ -517,6 +538,24 @@ mod tests {
             unpremultiply_pixels(&mut pixels, rounding);
             assert_eq!(pixels, straight(rounding));
         }
+    }
+
+    thread_local! {
+        pub(super) static REFUSE_THREADS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn refused_threads_leave_all_rows_to_the_caller() {
+        let layout = RowLayout::new(700, 1500).unwrap();
+        let bytes = 0..layout.staging_bytes;
+        let staging: Vec<u8> = bytes.map(|at| (at * at / 7 % 256) as u8).collect();
+        let copied = |refuse: bool| {
+            REFUSE_THREADS.set(refuse);
+            let tight = tight_rows(&staging, 700, 1500, layout.padded_bpr);
+            REFUSE_THREADS.set(false);
+            tight.unwrap()
+        };
+        assert!(copied(true) == copied(false));
     }
 
     /// Rows shared among threads, a last share that is shorter, and staging that is longer than needed.

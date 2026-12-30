@@ -408,7 +408,7 @@ mod native {
         runtime.images.begin_request();
         let resources = GpuReplayResources {
             ctx: &runtime.ctx,
-            pipes: &runtime.pipes,
+            pipes: &mut runtime.pipes,
             pool: &mut runtime.pool,
             images: &mut runtime.images,
             assets,

@@ -237,7 +237,7 @@ fn noise_all_variants_scales_1x_to_4x_and_slices_match_cpu_gpu() {
         let render_dl = |dl: &DisplayList, forced: Option<ForcedSlices>| -> RgbaImage {
             let mut ctx = GpuContext::new_headless_blocking().unwrap();
             ctx.forced_slices = forced;
-            let pipes = GpuPipelines::new(&ctx.device);
+            let mut pipes = GpuPipelines::new(&ctx.device);
             let mut pool = TexturePool::new(&ctx);
             let mut images = GpuImageCache::new(&ctx);
             let assets = TestAssets::default();
@@ -257,7 +257,7 @@ fn noise_all_variants_scales_1x_to_4x_and_slices_match_cpu_gpu() {
             let (pixels, res) = render_display_list_to_rgba_blocking(
                 GpuReplayResources {
                     ctx: &ctx,
-                    pipes: &pipes,
+                    pipes: &mut pipes,
                     pool: &mut pool,
                     images: &mut images,
                     assets: &assets,

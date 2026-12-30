@@ -163,7 +163,7 @@ impl std::io::Write for BudgetedVecWriter<'_> {
     }
 }
 
-/// How the pixels are packed; the pixels alone decide which one a picture gets.
+/// How the pixels are packed; the pixels and the memory budget decide which one a picture gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PngCodec {
     /// fdeflate, whose fixed code makes noise up to half as large again.
@@ -222,12 +222,14 @@ pub fn encode_rgba_png_deterministic_budgeted(
             rgba.pixels.len()
         )));
     }
-    if let Some(encoded) = encode_with(PngCodec::Fast, rgba, budget, expected)? {
-        return Ok(encoded);
-    }
-    crate::perf::note("PngCompactCodec", || {
-        format!("the fast PNG codec needs more than the {expected} bytes of the pixels")
-    });
+    let reason = match encode_with(PngCodec::Fast, rgba, budget, expected) {
+        Ok(Some(encoded)) => return Ok(encoded),
+        Ok(None) => format!("needs more than the {expected} bytes of the pixels"),
+        // Its longer file may be all that does not fit.
+        Err(error @ DesignError::LimitExceeded { .. }) => format!("ran out of memory ({error})"),
+        Err(error) => return Err(error),
+    };
+    crate::perf::note("PngCompactCodec", || format!("the fast PNG codec {reason}"));
     encode_with(PngCodec::Compact, rgba, budget, usize::MAX)?
         .ok_or_else(|| DesignError::Internal("PNG output length overflow".to_owned()))
 }

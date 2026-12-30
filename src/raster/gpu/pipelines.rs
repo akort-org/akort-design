@@ -1,7 +1,7 @@
 //! Render pipelines, bind group layouts and fallback bindings for the WGSL modules.
 //!
 //! Depth 0.0 means inside every active clip and 1.0 means outside; stencil is 0 between draws.
-//! `vs_stencil`/`vs_cover` pipelines read [`PosVertex`]; fullscreen ones draw vertices `0..3` bufferless.
+//! `vs_stencil`/`vs_cover` pipelines read [`PosVertex`](super::pack::PosVertex); fullscreen ones draw vertices `0..3` bufferless.
 //! Every bind group of a pipeline's layout must be set, using [`GpuDummies`] for unused slots.
 
 use std::num::NonZeroU64;

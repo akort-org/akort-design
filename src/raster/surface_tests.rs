@@ -124,6 +124,17 @@ fn every_budget_below_the_peak_fails_cleanly() {
     assert!(encode(&picture, scratch - 1).is_err());
 }
 
+/// Its residuals repeat, which only the compact codec makes use of.
+#[test]
+fn a_picture_whose_fast_file_exceeds_the_budget_still_gets_the_compact_one() {
+    let picture = image(1024, 1024, |x, y| [(22 * (x + y + 1) % 256) as u8; 4]);
+    let budget = RequestMemoryBudget::new(1 << 20);
+    let fast = encode_with(PngCodec::Fast, &picture, &budget, picture.pixels.len());
+    assert!(matches!(fast, Err(DesignError::LimitExceeded { .. })));
+    let (png, _) = encode(&picture, 1 << 20).unwrap();
+    assert_eq!(decoded(&png), picture.pixels);
+}
+
 #[test]
 fn every_length_limit_stops_the_fast_codec_cleanly() {
     let picture = flat(53, 31);

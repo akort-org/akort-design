@@ -91,6 +91,25 @@ fn a_double_size_frame_the_adapter_refuses_becomes_a_reported_1x_frame() {
     assert!(render(&mut rig, &dl).unwrap() == (double, plain_found));
 }
 
+/// Stands in for a pipeline whose own compilation ran out of memory, which wgpu keeps as an invalid handle.
+#[test]
+fn a_retry_never_draws_with_a_pipeline_that_failed_to_compile() {
+    let name = "a_retry_never_draws_with_a_pipeline";
+    let (Some(mut rig), Some(mut single)) = (Rig::new(name), Rig::new(name)) else {
+        return;
+    };
+    let dl = every_variant();
+    single.limit_texture_edge(2 * FRAME[0] - 1);
+    let (expected, _) = render(&mut single, &dl).unwrap();
+
+    rig.break_pipelines();
+    rig.ctx.memory().simulated.refuse_above(DEPTH_2X - 1);
+    let (pixels, found) = render(&mut rig, &dl).unwrap();
+    assert!(found.iter().any(|d| d.code == "GpuSupersampleFallback"));
+    assert!(pixels == expected);
+    ensure_healthy(&rig.ctx).unwrap();
+}
+
 #[test]
 fn a_frame_the_adapter_refuses_as_a_whole_is_drawn_in_slices_before_it_loses_quality() {
     // At 2x it has three tiles above each other.

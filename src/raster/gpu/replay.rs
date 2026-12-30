@@ -57,7 +57,7 @@ pub struct GpuReplayTarget {
 /// Long-lived GPU state plus the request's assets and host budget; VRAM is charged to `ctx`.
 pub struct GpuReplayResources<'a> {
     pub ctx: &'a GpuContext,
-    pub pipes: &'a GpuPipelines,
+    pub pipes: &'a mut GpuPipelines,
     pub pool: &'a mut TexturePool,
     pub images: &'a mut GpuImageCache,
     pub assets: &'a dyn AssetLookup,
@@ -609,7 +609,7 @@ fn replay_slice(
     let factor = attempt.factor();
     let inputs = GpuReplayInputs {
         ctx: resources.ctx,
-        pipes: resources.pipes,
+        pipes: &*resources.pipes,
         vram: resources.ctx.vram_budget(),
         pool: resources.pool,
         images: resources.images,
@@ -829,6 +829,8 @@ async fn render_display_list_to_texture_reported_with_cap(
         // Comes first, because a refused allocation can also surface as whatever failed after it.
         let (limit, reason) = if let Some(message) = ctx.take_out_of_memory() {
             *resources.images = GpuImageCache::new(ctx);
+            // One that failed to compile would stay invalid.
+            *resources.pipes = GpuPipelines::new(&ctx.device);
             (VRAM_LIMIT, out_of_memory_reason(&message))
         } else if let DesignError::LimitExceeded { limit, actual, max } = failed {
             (limit, limit_reason(limit, actual, max))

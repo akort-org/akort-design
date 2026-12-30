@@ -248,7 +248,7 @@ impl Gpu {
     fn resources(&mut self) -> GpuReplayResources<'_> {
         GpuReplayResources {
             ctx: &self.ctx,
-            pipes: &self.pipes,
+            pipes: &mut self.pipes,
             pool: &mut self.pool,
             images: &mut self.images,
             assets: &self.assets,

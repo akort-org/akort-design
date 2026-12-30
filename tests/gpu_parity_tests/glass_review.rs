@@ -147,7 +147,7 @@ fn scaled_glass_over_bar_with_slice_seam_at_rim_matches_whole_and_cpu() {
      -> RgbaImage {
         let mut ctx = GpuContext::new_headless_blocking().unwrap();
         ctx.forced_slices = forced;
-        let pipes = GpuPipelines::new(&ctx.device);
+        let mut pipes = GpuPipelines::new(&ctx.device);
         let mut pool = TexturePool::new(&ctx);
         let mut images = GpuImageCache::new(&ctx);
         let assets = TestAssets::default();
@@ -164,7 +164,7 @@ fn scaled_glass_over_bar_with_slice_seam_at_rim_matches_whole_and_cpu() {
         let (pixels, res) = render_display_list_to_rgba_blocking(
             GpuReplayResources {
                 ctx: &ctx,
-                pipes: &pipes,
+                pipes: &mut pipes,
                 pool: &mut pool,
                 images: &mut images,
                 assets: &assets,

@@ -81,10 +81,20 @@ impl Rig {
         self.images = GpuImageCache::new(&self.ctx);
     }
 
+    /// Leaves a pipeline that most frames draw with invalid.
+    pub(in crate::raster::gpu) fn break_pipelines(&mut self) {
+        use crate::raster::gpu::pipelines::{COLOR_FORMAT, LazyShader, Program, Target};
+        let device = &self.ctx.device;
+        let shader = LazyShader::new(device, "broken.wgsl", "fn vs_fullscreen( {");
+        let layout = device.create_pipeline_layout(&Default::default());
+        self.pipes.stencil_nonzero_4x = Program::fullscreen(&shader, &layout, "vs_fullscreen")
+            .pipeline("broken", "fs_broken", Target::msaa(COLOR_FORMAT));
+    }
+
     pub(in crate::raster) fn resources(&mut self) -> GpuReplayResources<'_> {
         GpuReplayResources {
             ctx: &self.ctx,
-            pipes: &self.pipes,
+            pipes: &mut self.pipes,
             pool: &mut self.pool,
             images: &mut self.images,
             assets: &NoAssets,

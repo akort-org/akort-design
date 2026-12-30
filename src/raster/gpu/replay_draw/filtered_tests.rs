@@ -102,7 +102,7 @@ fn render(
     let budget = RequestMemoryBudget::default();
     let resources = GpuReplayResources {
         ctx: &gpu.ctx,
-        pipes: &gpu.pipes,
+        pipes: &mut gpu.pipes,
         pool: &mut gpu.pool,
         images: &mut gpu.images,
         assets: &Photo::new(),

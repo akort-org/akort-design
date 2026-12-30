@@ -343,6 +343,7 @@ struct Scene {
 struct FrameCaches {
     pool: TexturePool,
     images: GpuImageCache,
+    pipes: GpuPipelines,
 }
 
 impl FrameCaches {
@@ -350,6 +351,7 @@ impl FrameCaches {
         Self {
             pool: TexturePool::new(ctx),
             images: GpuImageCache::new(ctx),
+            pipes: GpuPipelines::new(&ctx.device),
         }
     }
 }
@@ -370,7 +372,6 @@ pub struct WasmGpuRenderer {
     ctx: GpuContext,
     surface: wgpu::Surface<'static>,
     surface_format: wgpu::TextureFormat,
-    pipes: GpuPipelines,
     present_pipeline: wgpu::RenderPipeline,
     present_params: BudgetedBuffer,
     caches: RefCell<FrameCaches>,
@@ -501,24 +502,23 @@ impl WasmGpuRenderer {
             .ok_or_else(|| {
                 JsFailure::surface(format!("no 8-bit unorm canvas format among {formats:?}"))
             })?;
-        let (pipes, present_pipeline, present_params) = run_with_error_scopes(&ctx, async {
-            let pipes = GpuPipelines::new(&ctx.device);
-            let present_pipeline = pipes.create_present_pipeline(surface_format)?;
+        let (caches, present_pipeline, present_params) = run_with_error_scopes(&ctx, async {
+            let caches = FrameCaches::new(&ctx);
+            let present_pipeline = caches.pipes.create_present_pipeline(surface_format)?;
             let present_params = ctx.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("akort-present-params"),
                 size: CompositeUniform::SIZE as u64,
                 usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             })?;
-            Ok::<_, JsFailure>((pipes, present_pipeline, present_params))
+            Ok::<_, JsFailure>((caches, present_pipeline, present_params))
         })
         .await?;
         Ok(Self {
-            caches: RefCell::new(FrameCaches::new(&ctx)),
+            caches: RefCell::new(caches),
             ctx,
             surface,
             surface_format,
-            pipes,
             present_pipeline,
             present_params,
             turns: TurnQueue::default(),
@@ -547,8 +547,8 @@ impl WasmGpuRenderer {
         let mut frame = self.begin_frame().await?;
         let scene = self.record(source, node_id.as_deref(), scale)?;
         let mut diagnostics = self.adapter_diagnostics();
-        let resources = self.resources(&mut frame.caches, &scene);
         let outcome = run_with_error_scopes(&self.ctx, async {
+            let resources = self.resources(&mut frame.caches, &scene);
             let image = render_display_list_to_texture_async(
                 resources,
                 &scene.list,
@@ -556,7 +556,7 @@ impl WasmGpuRenderer {
                 &mut diagnostics,
             )
             .await?;
-            self.present(&image, &scene, &mut diagnostics)
+            self.present(&frame.caches.pipes, &image, &scene, &mut diagnostics)
         })
         .await;
         self.reset_on_failure(&mut frame.caches, outcome)?;
@@ -574,7 +574,7 @@ impl WasmGpuRenderer {
     ) -> GpuReplayResources<'a> {
         GpuReplayResources {
             ctx: &self.ctx,
-            pipes: &self.pipes,
+            pipes: &mut caches.pipes,
             pool: &mut caches.pool,
             images: &mut caches.images,
             assets: &scene.assets,
@@ -582,7 +582,7 @@ impl WasmGpuRenderer {
         }
     }
 
-    /// Drops the caches after a failure, because they may hold textures the browser made invalid.
+    /// Drops the caches after a failure, because they may hold textures and pipelines the browser made invalid.
     fn reset_on_failure<T>(
         &self,
         caches: &mut FrameCaches,
@@ -684,6 +684,7 @@ impl WasmGpuRenderer {
     /// Must run without awaiting, because the browser expires the canvas texture after this task.
     fn present(
         &self,
+        pipes: &GpuPipelines,
         image: &PooledTexture,
         scene: &Scene,
         diagnostics: &mut Vec<CapabilityDiagnostic>,
@@ -721,7 +722,7 @@ impl WasmGpuRenderer {
         );
         let canvas = self.acquire_canvas_texture(diagnostics)?;
 
-        let (layouts, dummies) = (&self.pipes.layouts, &self.pipes.dummies);
+        let (layouts, dummies) = (&pipes.layouts, &pipes.dummies);
         let source = image.texture().create_view(&Default::default());
         let output = canvas.texture.create_view(&Default::default());
         let uniforms = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -747,7 +748,7 @@ impl WasmGpuRenderer {
                 ),
                 bind_entry(
                     3,
-                    wgpu::BindingResource::Sampler(&self.pipes.linear_clamp_sampler),
+                    wgpu::BindingResource::Sampler(&pipes.linear_clamp_sampler),
                 ),
             ],
         });

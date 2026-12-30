@@ -75,7 +75,7 @@ impl Rig {
     fn render(&mut self, dl: &DisplayList) -> (Vec<u8>, Vec<CapabilityDiagnostic>) {
         let resources = GpuReplayResources {
             ctx: &self.ctx,
-            pipes: &self.pipes,
+            pipes: &mut self.pipes,
             pool: &mut self.pool,
             images: &mut self.images,
             assets: &NoAssets,

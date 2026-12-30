@@ -314,7 +314,7 @@ fn wavering_strokes_with_shadow_match_between_whole_frame_and_slices() {
     .0;
 
     let budget = RequestMemoryBudget::new(64 * 1024 * 1024);
-    let pipes = GpuPipelines::new(&ctx.device);
+    let mut pipes = GpuPipelines::new(&ctx.device);
     let mut pool = TexturePool::new(&ctx);
     let mut images = GpuImageCache::new(&ctx);
     let assets = NoAssets;
@@ -328,15 +328,15 @@ fn wavering_strokes_with_shadow_match_between_whole_frame_and_slices() {
         look: BlurLook::DEFAULT,
     };
 
-    let render = |ctx: &mut GpuContext,
-                  pool: &mut _,
-                  images: &mut GpuImageCache,
-                  forced: Option<ForcedSlices>| {
+    let mut render = |ctx: &mut GpuContext,
+                      pool: &mut _,
+                      images: &mut GpuImageCache,
+                      forced: Option<ForcedSlices>| {
         ctx.forced_slices = forced;
         let mut diags = Vec::new();
         let res = GpuReplayResources {
             ctx,
-            pipes: &pipes,
+            pipes: &mut pipes,
             pool,
             images,
             assets: &assets,

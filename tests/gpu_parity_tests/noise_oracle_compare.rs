@@ -682,7 +682,7 @@ fn noise_and_texture_parity_plain_clipped_rotated_scaled_1x_3x() {
 
     let mut slice_ctx = GpuContext::new_headless_blocking().unwrap();
     slice_ctx.forced_slices = Some(ForcedSlices::Grid([2, 2]));
-    let pipes = GpuPipelines::new(&slice_ctx.device);
+    let mut pipes = GpuPipelines::new(&slice_ctx.device);
     let mut pool = TexturePool::new(&slice_ctx);
     let mut images = GpuImageCache::new(&slice_ctx);
     let shaper = CosmicTextShaper::new();
@@ -758,7 +758,7 @@ fn noise_and_texture_parity_plain_clipped_rotated_scaled_1x_3x() {
                     let (pixels, res) = render_display_list_to_rgba_blocking(
                         GpuReplayResources {
                             ctx: &slice_ctx,
-                            pipes: &pipes,
+                            pipes: &mut pipes,
                             pool: &mut pool,
                             images: &mut images,
                             assets: &scene.assets,

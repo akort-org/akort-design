@@ -709,7 +709,7 @@ fn glass_slices_match_whole_frame_byte_for_byte() {
     let render = |dl: &DisplayList, forced: Option<ForcedSlices>| -> RgbaImage {
         let mut ctx = GpuContext::new_headless_blocking().unwrap();
         ctx.forced_slices = forced;
-        let pipes = GpuPipelines::new(&ctx.device);
+        let mut pipes = GpuPipelines::new(&ctx.device);
         let mut pool = TexturePool::new(&ctx);
         let mut images = GpuImageCache::new(&ctx);
         let assets = TestAssets::default();
@@ -726,7 +726,7 @@ fn glass_slices_match_whole_frame_byte_for_byte() {
         let (pixels, res) = render_display_list_to_rgba_blocking(
             GpuReplayResources {
                 ctx: &ctx,
-                pipes: &pipes,
+                pipes: &mut pipes,
                 pool: &mut pool,
                 images: &mut images,
                 assets: &assets,
@@ -886,7 +886,7 @@ fn glass_1000x1000_at_2x_reports_bounded_vram_and_cpu_memory() {
     let dl = b.finish();
 
     let ctx = GpuContext::new_headless_blocking().unwrap();
-    let pipes = GpuPipelines::new(&ctx.device);
+    let mut pipes = GpuPipelines::new(&ctx.device);
     let mut pool = TexturePool::new(&ctx);
     let mut images = GpuImageCache::new(&ctx);
     let assets = TestAssets::default();
@@ -907,7 +907,7 @@ fn glass_1000x1000_at_2x_reports_bounded_vram_and_cpu_memory() {
     let (_pixels, _res) = render_display_list_to_rgba_blocking(
         GpuReplayResources {
             ctx: &ctx,
-            pipes: &pipes,
+            pipes: &mut pipes,
             pool: &mut pool,
             images: &mut images,
             assets: &assets,

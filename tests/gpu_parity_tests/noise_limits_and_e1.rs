@@ -707,7 +707,7 @@ fn lattice_extents_and_memory_limits_hold() {
             .unwrap();
         let dl = b.finish();
         let ctx = _ctx;
-        let pipes = akort_design::raster::gpu::pipelines::GpuPipelines::new(&ctx.device);
+        let mut pipes = akort_design::raster::gpu::pipelines::GpuPipelines::new(&ctx.device);
         let mut pool = akort_design::raster::gpu::device::TexturePool::new(&ctx);
         let mut images = akort_design::raster::gpu::images::GpuImageCache::new(&ctx);
         let assets = super::TestAssets::default();
@@ -715,7 +715,7 @@ fn lattice_extents_and_memory_limits_hold() {
         let _ = akort_design::raster::gpu::replay::render_display_list_to_rgba_blocking(
             akort_design::raster::gpu::replay::GpuReplayResources {
                 ctx: &ctx,
-                pipes: &pipes,
+                pipes: &mut pipes,
                 pool: &mut pool,
                 images: &mut images,
                 assets: &assets,

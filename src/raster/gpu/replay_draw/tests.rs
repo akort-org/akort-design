@@ -148,7 +148,7 @@ pub(super) fn assert_parity(
     let Some(gpu) = gpu else { return };
     let resources = GpuReplayResources {
         ctx: &gpu.ctx,
-        pipes: &gpu.pipes,
+        pipes: &mut gpu.pipes,
         pool: &mut gpu.pool,
         images: &mut gpu.images,
         assets: &assets,

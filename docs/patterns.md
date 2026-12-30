@@ -313,6 +313,13 @@ akort-design render variants.akd --node access -o access.png
 - To reach a layer inside a nested instance, use a path: `override "glyph/icon-plus.glyph" ...`.
 - `check` requires PascalCase component names. Components in a set can use Figma-style names such as `Tone=Quiet` instead; an instance of the set then picks its variant with `override "Tone" = "Quiet"`.
 
+### When to reuse
+
+- States are variants, content is overrides. A tab bar needs 2 variants, `On` and `Off`, and each instance overrides its icon and label. Don't make 8 variants for 4 tabs.
+- Build from small nested components, like `IconPlus` in the button above. An instance can then swap one part and keep the rest.
+- For repeated shapes that should scale with their container, use instances of a small component. Use a `pattern` fill only when the tiles keep their size and a resize should add more of them.
+- For a gradient or border that several nodes share, use a `paint` style: `fill=@name` or `stroke=@name`.
+
 ## Glass card
 
 Look up the icon name first. If nothing matches, the command suggests similar names.
@@ -330,6 +337,7 @@ design "Night charge" version=1 {
         font="Inter" weight=600 size=72 line-height=80px letter-spacing=-4%
     text "title" font="Inter" weight=600 size=16 line-height=24px
     text "body" font="Inter" size=14 line-height=20px
+    paint "glass.edge" { fill #ffffff opacity=0.35 }
   }
 
   artboard "Charge" id="charge" w=480 h=480 clip=true {
@@ -341,9 +349,9 @@ design "Night charge" version=1 {
     }
 
     frame "Glass" id="glass" x=64 y=112 w=352 h=hug radius=24
-        layout=column gap=24 p=24 {
+        layout=column gap=24 p=24
+        stroke=@glass.edge stroke-width=1 stroke-align=inside {
       fill linear(#ffffff3d 0, #ffffff14 1) transform=[0, 1, 0, -1, 0, 1]
-      stroke #ffffff opacity=0.35 weight=1 align=inside
       backdrop-blur radius=32
       shadow y=24 blur=48 spread=-12 color=#04122680
 
@@ -373,6 +381,7 @@ design "Night charge" version=1 {
 }
 ```
 
+- The border is the shared style `glass.edge`, so every glass control can use `stroke=@glass.edge`. The style holds only the paints; width and alignment stay on the node.
 - Later siblings are drawn on top, so place the glass after the layers it blurs.
 - `check` warns that `Glass` and `Sun` overlap. That's intentional here.
 - Gradients run left to right by default. `transform=[0, 1, 0, -1, 0, 1]` makes them run top to bottom.

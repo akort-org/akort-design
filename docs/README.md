@@ -176,10 +176,13 @@ tokens "Theme" modes=[light, dark] {             // first mode = default
   space gutter = 16
   radius card = 12
 }
-styles { text "body" font="Inter" size=15 line-height=22px }
+styles {
+  text "body" font="Inter" size=15 line-height=22px
+  paint "edge" { fill linear(#ffffff80 0, #ffffff14 1) }
+}
 ```
 
-Use `color=$ink`, `p=$gutter`, `radius=$card`, `text-style=@body`.
+Use `color=$ink`, `p=$gutter`, `radius=$card`, `text-style=@body`, `stroke=@edge`.
 
 ### Components
 
@@ -196,17 +199,23 @@ instance "Save" id="save" component="button" w=fill {
 
 Component names are PascalCase. To use a variant from a `component-set`, pass the variant's id to the instance.
 
+### When to reuse
+
+- **States are variants, content is overrides.** Tabs need 2 variants, `On` and `Off`, plus an overridden icon and label; not 8 variants.
+- **Repeated shapes:** instances of a small nested `component` if they scale with their container. Use `fill pattern "tile-id"` only if tiles keep their size and a resize should add more.
+- **Repeated paints:** one `paint` style, used as `fill=@name` or `stroke=@name`. Stroke width and alignment stay on the node.
+
 ### Commands
 
 ```sh
-akort-design check a.akd                   # errors and lint findings
-akort-design lint a.akd --all              # every lint finding, style hints included
+akort-design check a.akd            # errors and lint findings
+akort-design lint a.akd --all       # every finding, style hints too
 akort-design render a.akd --node card -s 2 -o card.png
 akort-design render a.akd --mode Theme=dark -o dark.png
 akort-design inspect-at a.akd --x 40 --y 80 --depth all
-akort-design icons arrow                   # search icon names
-akort-design fmt a.akd --assign-ids        # format, add missing ids
-akort-design build a.akd -o a.fig          # .fig for Figma
+akort-design icons arrow            # search icon names
+akort-design fmt a.akd --assign-ids # format, add missing ids
+akort-design build a.akd -o a.fig   # .fig for Figma
 akort-design import a.fig -o a.akd
-akort-design --root . check screens/home.akd     # one file in a project
+akort-design --root . check screens/home.akd  # one project file
 ```

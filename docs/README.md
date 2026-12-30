@@ -155,7 +155,7 @@ radius=9999                                // pill
 stroke=$line stroke-width=1 stroke-align=inside
 rect "Box" id="box" w=80 h=80 {            // paints stack back to front
   fill linear(#ff7a59 0, $brand 1)         // left to right; below: downward
-  fill linear(#000000 0, #ffffff 1) transform=[0, 1, 0, -1, 0, 1]
+  fill linear(#000000 0, #ffffff 1) angle=180deg
   fill radial(#ffffff 0, #ffffff00 1) opacity=0.5
   fill image "assets/<sha256>.png" scale=fill    // or fit, crop, tile
   stroke $line weight=2 align=inside dash=[4, 4]

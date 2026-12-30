@@ -8,7 +8,7 @@ description: >-
   `.fig` design files, or extracting tokens or components from them.
 ---
 
-# akort-design (v1.4.0)
+# akort-design (v1.5.0)
 
 A headless design engine. You write `.akd` text files; `akort-design` builds `.fig`, PNG, and SVG files from them.
 

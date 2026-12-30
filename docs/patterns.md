@@ -342,16 +342,15 @@ design "Night charge" version=1 {
 
   artboard "Charge" id="charge" w=480 h=480 clip=true {
     fill #0b1f3a
-    fill linear(#0b1f3a 0, #14506b 0.55, #e58a5b 1)
-        transform=[0, 1, 0, -1, 0, 1]
+    fill linear(#0b1f3a 0, #14506b 0.55, #e58a5b 1) angle=180deg
     ellipse "Sun" id="sun" x=296 y=48 w=160 h=160 {
-      fill linear(#ffd9a0 0, #ff7a59 1) transform=[0, 1, 0, -1, 0, 1]
+      fill linear(#ffd9a0 0, #ff7a59 1) angle=180deg
     }
 
     frame "Glass" id="glass" x=64 y=112 w=352 h=hug radius=24
         layout=column gap=24 p=24
         stroke=@glass.edge stroke-width=1 stroke-align=inside {
-      fill linear(#ffffff3d 0, #ffffff14 1) transform=[0, 1, 0, -1, 0, 1]
+      fill linear(#ffffff3d 0, #ffffff14 1) angle=180deg
       backdrop-blur radius=32
       shadow y=24 blur=48 spread=-12 color=#04122680
 
@@ -384,7 +383,7 @@ design "Night charge" version=1 {
 - The border is the shared style `glass.edge`, so every glass control can use `stroke=@glass.edge`. The style holds only the paints; width and alignment stay on the node.
 - Later siblings are drawn on top, so place the glass after the layers it blurs.
 - `check` warns that `Glass` and `Sun` overlap. That's intentional here.
-- Gradients run left to right by default. `transform=[0, 1, 0, -1, 0, 1]` makes them run top to bottom.
+- Gradients run left to right by default. `angle=180deg` makes them run top to bottom.
 
 ## Debugging a render
 

@@ -246,6 +246,7 @@ fn many_long_straight_quadratics_shadow_renders_like_v110() {
     let dir = tempfile::TempDir::new().expect("tempdir");
     std::fs::write(dir.path().join("many_quad.akdesign"), src).expect("write");
     let engine = DesignEngine::new(dir.path()).expect("engine");
+    engine.set_png_compression(crate::raster::PngCompression::Compact);
     let req = RenderRequest {
         backend: RenderBackend::Cpu,
         list_cache: ListCacheMode::Off,

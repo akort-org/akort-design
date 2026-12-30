@@ -10,8 +10,7 @@ use crate::ir::{
 };
 use crate::kiwi::schema_table::KiwiValue;
 
-use super::stated_defaults::STATED_DEFAULTS_LEVEL;
-use super::{documentation, guides, stated_defaults};
+use super::{documentation, guides};
 
 mod unlevelled;
 
@@ -82,9 +81,6 @@ pub(super) fn completed(
     );
     if level < 9 && own.kind == NodeKind::Frame && stored.kind == NodeKind::Slice {
         own.kind = NodeKind::Slice;
-    }
-    if level < STATED_DEFAULTS_LEVEL {
-        stated_defaults::complete(&mut own, stored.stated_defaults);
     }
     (own != *node).then_some(own)
 }

@@ -268,7 +268,8 @@ fn a_merge_keeps_absent_references() {
     let (base, _) = import_fig(&source()).expect("import");
     let (mut ours, mut theirs) = (base.clone(), base.clone());
     let set = |doc: &mut AkDesignDocument, id: &str, opacity| {
-        doc.nodes.get_mut(&NodeId::new(id)).expect("layer").opacity = opacity;
+        let layer = doc.nodes.get_mut(&NodeId::new(id));
+        layer.expect("layer").state_opacity(opacity);
     };
     set(&mut ours, "1:20", 0.5);
     set(&mut theirs, "1:40", 0.25);

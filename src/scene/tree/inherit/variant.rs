@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::ir::binding::{BindingField, effective_binding};
-use crate::ir::{AutoLayout, CornerRadii, NodeRecord, Paint, PaintKind, SizingMode, Stroke};
+use crate::ir::{AutoLayout, NodeRecord, Paint, PaintKind, SizingMode, Stroke};
 
 use super::{LITERAL_EPSILON, OverrideFlags, adopt_stroke_geometry, select_bindings};
 use crate::scene::tree::{is_fill_binding_field, is_stroke_binding_field};
@@ -161,43 +161,6 @@ pub(super) fn rebase_on_variant(
         &old.proportions.ratio,
         &new.proportions.ratio,
     );
-    let (own, base) = (inst.corner_radii, old.corner_radii);
-    let mut radii = new.corner_radii;
-    for (field, own, base, new) in [
-        (
-            BindingField::CornerRadiusTopLeft,
-            own.top_left,
-            base.top_left,
-            &mut radii.top_left,
-        ),
-        (
-            BindingField::CornerRadiusTopRight,
-            own.top_right,
-            base.top_right,
-            &mut radii.top_right,
-        ),
-        (
-            BindingField::CornerRadiusBottomRight,
-            own.bottom_right,
-            base.bottom_right,
-            &mut radii.bottom_right,
-        ),
-        (
-            BindingField::CornerRadiusBottomLeft,
-            own.bottom_left,
-            base.bottom_left,
-            &mut radii.bottom_left,
-        ),
-    ] {
-        if !inst.stated_defaults.corner_radii {
-            def.number(field, own, base, new);
-        }
-    }
-    if !inst.stated_defaults.corner_radii {
-        inst.corner_radii = radii;
-        let is_sharp = radii == CornerRadii::default();
-        inst.stated_defaults.corner_radii = is_sharp && radii != new.corner_radii;
-    }
     follow(
         &mut inst.corner_smoothing,
         &old.corner_smoothing,
@@ -219,12 +182,6 @@ pub(super) fn rebase_on_variant(
     }
     rebase_strokes(&def, inst, old, new, flags);
 
-    if !flags.opacity_overridden && !inst.stated_defaults.opacity {
-        let own = inst.opacity;
-        inst.opacity = new.opacity;
-        def.number(BindingField::Opacity, own, old.opacity, &mut inst.opacity);
-        inst.stated_defaults.opacity = inst.opacity == 1.0 && inst.opacity != new.opacity;
-    }
     // The component's visibility reaches an instance only through a token.
     if def.is_copy(BindingField::Visible, false) {
         inst.visible = true;
@@ -384,7 +341,7 @@ fn rebase_strokes(
 mod tests {
     use super::super::{ComponentChange, inherit_component_properties};
     use super::*;
-    use crate::ir::{ColorRgba, LayoutMode, Padding, StrokeAlign};
+    use crate::ir::{ColorRgba, CornerRadii, LayoutMode, Padding, StrokeAlign};
 
     fn paint(hex: &str, token: Option<&str>) -> Paint {
         Paint {
@@ -461,6 +418,7 @@ mod tests {
         compiled.fills.clone_from(&authored.fills);
         compiled.height = 77.0;
         compiled.corner_radii.top_left = 1.0;
+        compiled.stated_look.add(BindingField::CornerRadiusTopLeft);
         compiled.auto_layout.as_mut().expect("layout").padding.left = 9.0;
 
         let mut want = new.clone();
@@ -469,6 +427,7 @@ mod tests {
         want.auto_layout.as_mut().expect("layout").padding.left = 9.0;
         assert_eq!(choose(&authored, &old, &new), want);
         want.corner_radii.top_left = 1.0;
+        want.stated_look = compiled.stated_look;
         assert_eq!(choose(&compiled, &old, &new), want);
     }
 

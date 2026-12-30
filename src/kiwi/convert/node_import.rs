@@ -938,7 +938,7 @@ pub(super) fn project_node_record_from_nc(
         stroke_look,
         auto_layout: layout.auto_layout,
         explicit_layout: crate::ir::ExplicitLayoutFields::default(),
-        stated_defaults: crate::ir::StatedDefaults::default(),
+        stated_look: crate::ir::StatedLook::default(),
         layout_sizing_h: layout.layout_sizing_h,
         layout_sizing_v: layout.layout_sizing_v,
         layout_grow: layout.layout_grow,
@@ -970,7 +970,11 @@ pub(super) fn project_node_record_from_nc(
         pinned_modes,
         style_refs,
     };
-    super::stated_defaults::read(&mut record, nc);
+    let is_known = symbol_guid.is_some_and(|guid| ctx.guid_to_node_id.contains_key(&guid));
+    super::stated_look::read(&mut record, nc, is_known);
+    if ctx.purpose == ImportPurpose::Editable {
+        super::stated_look::as_text(&mut record);
+    }
     Ok(record)
 }
 

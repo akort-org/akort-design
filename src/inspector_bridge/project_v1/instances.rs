@@ -151,9 +151,7 @@ pub(super) fn inherit_component_properties(
     if !effective_inst.clips_content {
         effective_inst.clips_content = resolved_comp.clips_content;
     }
-    if !effective_inst.states_corner_radii() {
-        effective_inst.corner_radii = resolved_comp.corner_radii;
-    }
+    effective_inst.copy_look_values(resolved_comp);
     if effective_inst.corner_smoothing == 0.0 {
         effective_inst.corner_smoothing = resolved_comp.corner_smoothing;
     }

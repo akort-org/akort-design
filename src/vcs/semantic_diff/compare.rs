@@ -272,7 +272,13 @@ fn diff_node_pair(
     push_prop_change(changes, key, "is_artboard", &b.is_artboard, &h.is_artboard);
     push_prop_change(changes, key, "visible", &b.visible, &h.visible);
     push_prop_change(changes, key, "locked", &b.locked, &h.locked);
-    push_prop_change(changes, key, "opacity", &b.opacity, &h.opacity);
+    push_prop_change(
+        changes,
+        key,
+        "opacity",
+        &b.shown_opacity(),
+        &h.shown_opacity(),
+    );
     push_prop_change(changes, key, "blend_mode", &b.blend_mode, &h.blend_mode);
     push_prop_change(
         changes,
@@ -295,15 +301,8 @@ fn diff_node_pair(
         changes,
         key,
         "corner_radii",
-        &b.corner_radii,
-        &h.corner_radii,
-    );
-    push_prop_change(
-        changes,
-        key,
-        "stated_defaults",
-        &b.stated_defaults,
-        &h.stated_defaults,
+        &b.shown_radii(),
+        &h.shown_radii(),
     );
     push_prop_change(
         changes,

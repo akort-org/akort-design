@@ -14,7 +14,7 @@ use crate::ir::{
     ProjectProvenance, ProjectSourceIndex, SharedStyle, SourceSpan, ThemeOverlay,
     VariableCollection, VariableValue, ViewportSpec, normalize_f32,
 };
-use crate::kiwi::convert::{name_stored_percent, state_stored_defaults};
+use crate::kiwi::convert::{name_stored_percent, settle_older_looks};
 use crate::layout::check_stated_matrix;
 use crate::limits::DesignLimits;
 use crate::linker::graph::ProjectGraph;
@@ -182,7 +182,7 @@ pub fn link_project(graph: ProjectGraph) -> DesignResult<LinkedProject> {
 }
 
 pub fn link_project_with_limits(
-    graph: ProjectGraph,
+    mut graph: ProjectGraph,
     limits: &DesignLimits,
 ) -> DesignResult<LinkedProject> {
     let _span = crate::perf::span(crate::perf::Stage::LinkGraph);
@@ -386,11 +386,15 @@ pub fn link_project_with_limits(
         collections: merged_collections,
         styles: merged_styles,
         code_connect,
-        preserved: graph.preservation.clone(),
+        preserved: graph.preservation.take(),
         provenance: Some(provenance),
     };
     name_stored_percent(&mut document, &limits)?;
-    state_stored_defaults(&mut document, &limits)?;
+    let older = graph.older_texts.iter();
+    let older = older.filter_map(|path| graph.modules.get(path));
+    let older = older.flat_map(|module| module.parsed.document.nodes.keys());
+    settle_older_looks(&mut document, &older.cloned().collect(), &limits)?;
+    graph.preservation.clone_from(&document.preserved);
 
     Ok(LinkedProject {
         document,

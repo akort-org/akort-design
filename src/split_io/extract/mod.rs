@@ -335,7 +335,7 @@ pub fn extract_component_with_limits(
     });
     validate_use_aliases(&owner_rel_path, &updated_owner.uses)?;
 
-    let instance_node = NodeRecord {
+    let mut instance_node = NodeRecord {
         id: root_node.id.clone(),
         source_id: root_node.source_id.clone(),
         wire_guid: root_node.wire_guid,
@@ -347,7 +347,6 @@ pub fn extract_component_with_limits(
         name: root_node.name.clone(),
         visible: root_node.visible,
         locked: root_node.locked,
-        opacity: root_node.opacity,
         blend_mode: root_node.blend_mode,
         transform: root_node.transform,
         width: root_node.width,
@@ -374,6 +373,9 @@ pub fn extract_component_with_limits(
         pinned_modes: root_node.pinned_modes.clone(),
         ..NodeRecord::default()
     };
+    if root_node.opacity != 1.0 {
+        instance_node.state_opacity(root_node.opacity);
+    }
     updated_owner
         .document
         .nodes

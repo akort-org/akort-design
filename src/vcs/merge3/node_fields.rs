@@ -10,7 +10,6 @@ use crate::vcs::MergeEntityKey;
 use super::conflict_values::{MergeState, opt_diff_value, parent_ref_diff_value};
 use super::index::{EntityOrigin, MergeDocIndex, MergedNodeEntry};
 use super::node_values::{has_pattern, in_map, merged_matrix, renamed_paints, renamed_strokes};
-use super::stated::merge_stated;
 use super::variants::{
     PROP_TARGET_PREFIX, component_named_by_target, is_valid_component_property_target,
     resolve_instance_target_component, scope_overrides_for_child, split_prop_override_target,
@@ -79,7 +78,7 @@ pub(super) fn node_semantically_equal(
         && a.matrix == b.matrix
         && a.constraints == b.constraints
         && a.corner_radii == b.corner_radii
-        && a.stated_defaults == b.stated_defaults
+        && a.stated_look == b.stated_look
         && f32_eq(a.corner_smoothing, b.corner_smoothing)
         && has_same_paints((a_idx, a), (b_idx, b))
         && a.stroke_weights == b.stroke_weights
@@ -669,7 +668,10 @@ pub(super) fn merge_three_nodes(
         },
     );
 
-    let (opacity, corner_radii, stated_defaults) = merge_stated(state, key, [b, o, t]);
+    let [base, ours, theirs] = [b, o, t].map(NodeRecord::shown_opacity);
+    let opacity = state.merge_field(key, "opacity", &base, &ours, &theirs);
+    let [base, ours, theirs] = [b, o, t].map(NodeRecord::shown_radii);
+    let radii = state.merge_field(key, "corner_radii", &base, &ours, &theirs);
     let mut record = NodeRecord {
         id: key_to_output_id
             .get(entity_key)
@@ -691,7 +693,6 @@ pub(super) fn merge_three_nodes(
         name: state.merge_field(key, "name", &b.name, &o.name, &t.name),
         visible: state.merge_field(key, "visible", &b.visible, &o.visible, &t.visible),
         locked: state.merge_field(key, "locked", &b.locked, &o.locked, &t.locked),
-        opacity,
         blend_mode: state.merge_field(
             key,
             "blend_mode",
@@ -722,8 +723,6 @@ pub(super) fn merge_three_nodes(
             &o.constraints,
             &t.constraints,
         ),
-        corner_radii,
-        stated_defaults,
         corner_smoothing: state.merge_field(
             key,
             "corner_smoothing",
@@ -946,9 +945,10 @@ pub(super) fn merge_three_nodes(
             &o.style_refs,
             &t.style_refs,
         ),
+        ..NodeRecord::default()
     };
     record.matrix = merged_matrix(&record, [o, t, b]);
-    record.normalize_stated_defaults();
+    record.set_shown_look(opacity, radii);
 
     MergedNodeEntry {
         record,

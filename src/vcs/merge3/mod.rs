@@ -9,7 +9,6 @@ mod preserved_baselines;
 mod preserved_wire;
 mod preserved_wire_store;
 mod resources;
-mod stated;
 mod variants;
 
 pub use conflict_values::{MergeConflict, MergeResult};

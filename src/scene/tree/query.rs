@@ -275,7 +275,6 @@ pub(super) fn empty_slot_override_name<'a>(
 pub(super) struct OverrideFlags {
     pub(super) fills_overridden: bool,
     pub(super) strokes_overridden: bool,
-    pub(super) opacity_overridden: bool,
     pub(super) size_overridden: bool,
     pub(super) component_swapped: bool,
     /// The instance comes from a render-only `.fig` import, whose record already states every value.
@@ -557,7 +556,6 @@ pub(super) fn apply_matching_overrides(
                 node.variable_bindings
                     .fields
                     .retain(|k, _| !is_opacity_binding_field(k));
-                flags.opacity_overridden = true;
             }
             OverrideValue::Size { width, height } => {
                 node.width = *width;

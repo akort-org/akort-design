@@ -690,7 +690,14 @@ pub(super) fn format_radius_attrs<'a>(
     emitted_bindings: &mut BTreeSet<&'a str>,
 ) {
     let r = node.corner_radii;
-    if !node.states_corner_radii() {
+    let is_instance = node.kind == NodeKind::Instance;
+    if is_instance && !node.states_corner_radii() {
+        return;
+    }
+    let is_sharp = r == CornerRadii::default();
+    let is_partial = is_instance && !node.stated_look.has_all_corners();
+    let states_sharp = is_instance && node.states_literal_corner();
+    if is_partial || (is_sharp && !states_sharp) {
         format_token_shorthand(out, node, emitted_bindings, "radius", "corner_radii");
         return;
     }

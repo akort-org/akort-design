@@ -253,6 +253,9 @@ impl<'a> Parser<'a> {
             made_ids = remap.into_values().collect();
         }
 
+        for node in self.doc.nodes.values_mut() {
+            node.state_bindings();
+        }
         self.doc.normalize();
         let kind = self.infer_module_kind();
 

@@ -8,7 +8,7 @@ use crate::ir::{
     AspectRatio, BlendMode, ColorRgba, ComponentPropDef, ComponentPropType, ConstraintAxis,
     END_RADIUS, Effect, EffectKind, EffectValue, EffectWord, GradientStop, HUE_METHODS, HueMethod,
     INTERPOLATION_SPACES, ImageScaleMode, InstanceOverride, LayerFontOverride, LayerOverride,
-    LayerTextBoxOverride, LetterSpacing, LineHeight, LinkOverride, MaskKind, NodeRecord,
+    LayerTextBoxOverride, LetterSpacing, LineHeight, LinkOverride, MaskKind, NodeKind, NodeRecord,
     OverrideValue, PATTERN_ALIGNMENTS, PATTERN_TILES, Paint, PaintKind, PatternAlignment,
     PatternTileType, PatternWords, PropertyValue, Proportions, RatioOverride, SizingMode, Stroke,
     StrokeAlign, StrokeCap, StrokeJoin, TextAutoResize, TextRun, Transform2D, names_of,
@@ -46,9 +46,10 @@ pub(super) fn format_node_geometry_attrs<'a>(
     if node.locked {
         out.push_str(" locked=true");
     }
-    if node.states_opacity() {
+    let states_default = node.kind == NodeKind::Instance && node.states_literal_opacity();
+    if node.states_opacity() && (states_default || normalize_f32(node.opacity) != 1.0) {
         let _ = write!(out, " opacity={}", fmt_f32(node.opacity));
-    } else {
+    } else if node.states_opacity() {
         format_token_shorthand(out, node, emitted_bindings, "opacity", "opacity");
     }
     if node.blend_mode != BlendMode::PassThrough {

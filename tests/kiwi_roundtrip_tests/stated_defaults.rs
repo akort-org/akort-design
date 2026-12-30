@@ -1,8 +1,6 @@
 //! `radius=0` and `opacity=1` on an instance are statements of their own, unlike an attribute that is not there.
 use akort_design::engine::DesignEngine;
-use akort_design::ir::{
-    AkDesignDocument, AssetStore, CornerRadii, NodeId, StatedDefaults, TEXT_LEVEL,
-};
+use akort_design::ir::{AkDesignDocument, AssetStore, CornerRadii, NodeId, StatedLook, TEXT_LEVEL};
 use akort_design::kiwi::{KiwiValue, compile_fig, import_fig};
 use akort_design::lang::AkDesignFormatter;
 use akort_design::traits::DesignFormatter as _;
@@ -187,13 +185,10 @@ fn the_formatter_keeps_what_an_instance_states_and_nothing_else() {
 }
 "##;
     let doc = parse(source);
-    let both = StatedDefaults {
-        opacity: true,
-        corner_radii: true,
-    };
-    assert_eq!(node(&doc, "both").stated_defaults, both);
+    assert!(node(&doc, "both").states_opacity() && node(&doc, "both").states_corner_radii());
+    assert!(!node(&doc, "zeros").states_opacity() && node(&doc, "zeros").states_corner_radii());
     for id in ["free", "r"] {
-        assert!(node(&doc, id).stated_defaults.is_empty(), "{id}");
+        assert!(node(&doc, id).stated_look.is_empty(), "{id}");
     }
     let text = format(&doc);
     let line = |id: &str| {
@@ -221,8 +216,8 @@ fn a_file_keeps_the_statements_and_an_import_builds_the_same_records() {
     let (imported, assets) = import_fig(&fig).expect("import");
     for (id, own) in &doc.nodes {
         assert_eq!(
-            node(&imported, id.as_str()).stated_defaults,
-            own.stated_defaults,
+            node(&imported, id.as_str()).stated_look,
+            own.stated_look,
             "{id}"
         );
     }
@@ -296,44 +291,56 @@ fn an_older_project_gets_its_statements_and_a_removed_one_is_gone() {
     let digests =
         |doc: &AkDesignDocument| akort_design::split_io::compute_baseline_digests(doc).nodes;
     let now = digests(&doc);
-    let id = NodeId::new("sharp");
-    doc.nodes.get_mut(&id).expect("sharp").stated_defaults = StatedDefaults::default();
+    // Version 1.4.0 kept every copy and no statement.
+    let ids = ["sharp", "copy"].map(NodeId::new);
+    for id in &ids {
+        doc.nodes.get_mut(id).expect("instance").stated_look = StatedLook::default();
+    }
+    let copy = doc.nodes.get_mut(&ids[1]).expect("copy");
+    (copy.opacity, copy.corner_radii) = (0.5, CornerRadii::uniform(12.0));
     let then = digests(&doc);
-    assert_ne!(now[&id], then[&id]);
 
-    let without = |own: &str| own.replace(" opacity=1", "").replace(" radius=0", "");
     rewrite(dir.path(), |name, own| {
-        if name.ends_with(".akd") {
-            assert!(
-                own.contains(" opacity=1") && own.contains(" radius=0"),
-                "{own}"
-            );
+        if !name.ends_with(".akd") {
+            return own;
         }
-        if name.ends_with(".akd") {
-            without(&own)
-        } else {
-            own
-        }
+        assert!(
+            own.contains(" opacity=1") && own.contains(" radius=0"),
+            "{own}"
+        );
+        own.replace(" opacity=1", "").replace(" radius=0", "")
     });
     assert_eq!(looks(&engine, "doc.akd", "sharp"), COPY, "removed by hand");
 
     rewrite(dir.path(), |name, own| {
         if name.ends_with(".akd") {
-            return own;
+            return own.replace("id=\"copy\"", "id=\"copy\" opacity=0.5 radius=12");
         }
         let level = |level: u32| format!(r#""text_level": {level}"#);
-        assert!(own.contains(&level(TEXT_LEVEL)) && own.contains(&now[&id]));
-        own.replace(&level(TEXT_LEVEL), &level(13))
-            .replace(&now[&id], &then[&id])
+        let own = own.replace(&level(TEXT_LEVEL), &level(13));
+        ids.iter().fold(own, |own, id| {
+            assert!(now[id] != then[id] && own.contains(&now[id]), "{id}");
+            own.replace(&now[id], &then[id])
+        })
     });
-    assert_eq!(
-        looks(&engine, "doc.akd", "sharp"),
-        SHARP,
-        "text of version 1.4.0"
-    );
-    let built = engine.compile_to_fig_reported("doc.akd", None, None);
-    let built = std::fs::read(dir.path().join(built.expect("build").0.path)).expect("read");
-    assert_eq!(wire_nodes(&built), wire_nodes(&source));
+    assert_eq!(looks(&engine, "doc.akd", "sharp"), SHARP, "version 1.4.0");
+    let built = |engine: &DesignEngine| {
+        let built = engine.compile_to_fig_reported("doc.akd", None, None);
+        std::fs::read(dir.path().join(built.expect("build").0.path)).expect("read")
+    };
+    assert_eq!(wire_nodes(&built(&engine)), wire_nodes(&source));
+
+    // Only the component changes, and what the text of its instance copies goes with it.
+    rewrite(dir.path(), |name, own| {
+        if !name.ends_with(".akd") {
+            return own;
+        }
+        let is_master = |line: &&str| line.contains("id=\"master\"");
+        let line = own.lines().find(is_master).expect("master").to_owned();
+        own.replace(&line, &line.replace("opacity=0.5", "opacity=0.25"))
+    });
+    assert_eq!(looks(&engine, "doc.akd", "copy"), [[0, 64]; 2]);
+    assert_eq!(looks(&engine, "doc.akd", "sharp"), SHARP);
 }
 
 #[test]
@@ -348,10 +355,10 @@ fn a_merge_keeps_a_statement_and_reports_two_that_differ() {
         let merged = merge_scenes(&free, ours, theirs).expect("merge");
         assert!(merged.conflicts.is_empty(), "{:?}", merged.conflicts);
         let own = node(&merged.document, "i");
-        assert_eq!(own.stated_defaults, node(&stated, "i").stated_defaults);
+        assert_eq!(own.stated_look, node(&stated, "i").stated_look);
     }
     let merged = merge_scenes(&stated, &stated, &free).expect("merge");
-    assert!(node(&merged.document, "i").stated_defaults.is_empty());
+    assert!(node(&merged.document, "i").stated_look.is_empty());
 
     let other = doc("radius=2 opacity=0.25");
     let merged = merge_scenes(&free, &other, &stated).expect("merge");
@@ -366,5 +373,5 @@ fn a_merge_keeps_a_statement_and_reports_two_that_differ() {
         (own.opacity, own.corner_radii),
         (0.25, CornerRadii::uniform(2.0))
     );
-    assert!(own.stated_defaults.is_empty());
+    assert!(own.states_opacity() && own.states_corner_radii());
 }

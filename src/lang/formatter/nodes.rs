@@ -282,7 +282,7 @@ fn format_node_once<'a>(
         .variable_bindings
         .fields
         .iter()
-        .filter(|(k, _)| !emitted_bindings.contains(k.as_str()))
+        .filter(|(k, _)| !emitted_bindings.contains(k.as_str()) && !node.is_copied_binding(k))
         .map(|(k, v)| (k.as_str(), v.as_str()))
         .collect();
 

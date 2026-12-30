@@ -12,6 +12,7 @@ use crate::ir::{
     DocumentColorProfile, ModuleKind, OverrideValue, Paint, PaintKind, ParseMode, ParsedModule,
     PreservedFigData, SharedPreservedFigData, WireGuid,
 };
+use crate::kiwi::convert::STATED_LOOK_LEVEL;
 use crate::kiwi::schema_table::{decode_binary_schema_with_limits, try_default_fig_schema};
 use crate::kiwi::stream::{
     compose_preserved_wire_stores, transcode_and_remap_derived_text,
@@ -61,6 +62,9 @@ pub struct ProjectGraph {
     pub asset_digests: BTreeMap<String, String>,
     pub total_files: usize,
     pub total_bytes: usize,
+    /// Modules whose text does not tell what an instance states from what its record copies.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub older_texts: BTreeSet<String>,
 }
 
 pub fn load_project_graph(
@@ -222,6 +226,7 @@ fn load_project_graph_impl(
         PRESERVATION_SIDECAR_PATH.to_owned()
     };
 
+    let mut text_levels: BTreeMap<String, u32> = BTreeMap::new();
     if fs.exists(&primary_sidecar)? {
         check_next_file_limit(total_files, &limits)?;
         if let Some((preserved, digest, byte_len)) =
@@ -230,6 +235,7 @@ fn load_project_graph_impl(
             record_file(&mut total_files, &mut total_bytes, byte_len, &limits)?;
             envelope_blobs.insert(primary_sidecar.clone(), EnvelopeBlobs::of(&preserved));
             sidecar_digests.insert(primary_sidecar.clone(), digest);
+            text_levels.insert(primary_sidecar.clone(), preserved.text_level);
             preservation = Some(preserved);
         }
     }
@@ -255,6 +261,7 @@ fn load_project_graph_impl(
         };
         record_file(&mut total_files, &mut total_bytes, byte_len, &limits)?;
         sidecar_digests.insert(normalized_ref.clone(), digest);
+        text_levels.insert(normalized_ref.clone(), preserved.text_level);
         let mut blobs = EnvelopeBlobs::of(&preserved);
         match &mut preservation {
             Some(existing) => {
@@ -265,6 +272,7 @@ fn load_project_graph_impl(
         envelope_blobs.insert(normalized_ref, blobs);
     }
 
+    let mut older_texts = BTreeSet::new();
     for (rel_path, module) in &mut modules {
         let named = match &module.parsed.preservation_ref {
             Some(ref_path) => Some(validate_rel_module_path(ref_path)?),
@@ -273,6 +281,11 @@ fn load_project_graph_impl(
             }
             None => None,
         };
+        let own_envelope = named.as_ref().unwrap_or(&primary_sidecar);
+        let level = text_levels.get(own_envelope);
+        if level.is_some_and(|level| *level < STATED_LOOK_LEVEL) {
+            older_texts.insert(rel_path.clone());
+        }
         let own = named.and_then(|path| envelope_blobs.get(&path));
         settle_module(&mut module.parsed, own)?;
     }
@@ -311,6 +324,7 @@ fn load_project_graph_impl(
         asset_digests,
         total_files,
         total_bytes,
+        older_texts,
     })
 }
 
@@ -880,112 +894,4 @@ fn resolve_asset_paths(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ir::{AkDesignDocument, ImportDiagnostics, NodeId, NodeRecord};
-
-    fn preserved(
-        node_id: &str,
-        own_code: &str,
-        guard: ReservationHandle,
-    ) -> SharedPreservedFigData {
-        let mut diagnostics = ImportDiagnostics::default();
-        diagnostics.record("Shared", "shared loss", Some("1:1"));
-        diagnostics.record("Shared", "shared loss", Some(node_id));
-        diagnostics.record(own_code, "own loss", Some(node_id));
-        let mut data =
-            SharedPreservedFigData::with_budget_guard(PreservedFigData::default(), guard);
-        data.set_import_diagnostics(diagnostics);
-        data
-    }
-
-    fn assert_merged(merged: &SharedPreservedFigData) {
-        let entries = merged.import_diagnostics().entries();
-        let codes: Vec<&str> = entries.keys().map(String::as_str).collect();
-        assert_eq!(codes, ["Left", "Right", "Shared"]);
-        assert_eq!(entries["Shared"].count, 4);
-        assert_eq!(entries["Shared"].sample_node_ids, ["1:1", "1:2", "1:3"]);
-    }
-
-    #[test]
-    fn merge_preserved_keeps_import_diagnostics_of_both_sides() {
-        let limits = DesignLimits::default();
-        let mut dst = preserved("1:2", "Left", ReservationHandle::empty());
-        let incoming = preserved("1:3", "Right", ReservationHandle::empty());
-        merge_preserved(&mut dst, incoming, None, &limits).unwrap();
-        assert_merged(&dst);
-
-        const OVERSIZED: usize = 1024 * 1024;
-        let budget = RequestMemoryBudget::default();
-        let guard = ReservationHandle::from(budget.try_reserve(OVERSIZED).unwrap());
-        let mut dst = preserved("1:2", "Left", guard);
-        let incoming = preserved("1:3", "Right", ReservationHandle::empty());
-        merge_preserved(&mut dst, incoming, Some(&budget), &limits).unwrap();
-        assert!(
-            dst.budget_guard().reserved_bytes() < OVERSIZED,
-            "an oversized guard must be rebuilt"
-        );
-        assert_merged(&dst);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn image_assets_count_as_files_but_not_as_project_bytes() {
-        struct MediaParser;
-        impl DesignParser for MediaParser {
-            fn parse(&self, _source: &str, _mode: ParseMode) -> DesignResult<ParsedModule> {
-                let mut document = AkDesignDocument::default();
-                let node = NodeRecord {
-                    id: NodeId::new("media"),
-                    image_asset: Some("assets/big.PNG".to_owned()),
-                    fills: vec![Paint {
-                        kind: PaintKind::Video {
-                            video_hash: "assets/clip.mp4".to_owned(),
-                            poster_hash: None,
-                        },
-                        ..Paint::default()
-                    }],
-                    ..NodeRecord::default()
-                };
-                document.nodes.insert(node.id.clone(), node);
-                Ok(ParsedModule {
-                    document,
-                    ..ParsedModule::default()
-                })
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("assets")).unwrap();
-        let image = vec![7_u8; 4096];
-        let files: [(&str, &[u8]); 3] = [
-            ("app.akdesign", b"x"),
-            ("assets/big.PNG", &image),
-            ("assets/clip.mp4", b"0123456789"),
-        ];
-        for (rel_path, bytes) in files {
-            std::fs::write(dir.path().join(rel_path), bytes).unwrap();
-        }
-        let fs = crate::fs::JailedFs::new(dir.path()).unwrap();
-        let load = |max_project_total_bytes: usize, max_project_files: usize| {
-            let limits = DesignLimits {
-                max_project_total_bytes,
-                max_project_files,
-                ..DesignLimits::default()
-            };
-            let mode = ParseMode::LosslessImport;
-            let entry = "app.akdesign";
-            load_project_graph_with_limits(&fs, &MediaParser, entry, mode, None, &limits, None)
-        };
-        let limit_of = |result: DesignResult<ProjectGraph>| match result {
-            Err(DesignError::LimitExceeded { limit, .. }) => limit,
-            other => panic!("{other:?}"),
-        };
-
-        let graph = load(11, 3).unwrap();
-        assert_eq!((graph.total_files, graph.total_bytes), (3, 11));
-        assert_eq!(graph.asset_digests["assets/big.PNG"], sha256_hex(&image));
-        assert_eq!(limit_of(load(10, 3)), "MAX_PROJECT_TOTAL_BYTES");
-        assert_eq!(limit_of(load(11, 2)), "MAX_PROJECT_FILES");
-    }
-}
+mod tests;

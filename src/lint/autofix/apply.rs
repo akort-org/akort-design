@@ -94,6 +94,7 @@ fn apply_fix_op_to_node(node: &mut NodeRecord, op: &LintFixOp) -> bool {
                 node.variable_bindings
                     .fields
                     .insert(key.to_owned(), tok.to_owned());
+                node.state_binding(key);
                 true
             }
         }

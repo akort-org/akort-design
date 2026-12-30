@@ -342,6 +342,7 @@ pub(super) fn canonicalize_node_for_raw_match(
         *img = resolve_imported_image_hash(img, wire_to_sha256);
     }
     rec.explicit_layout = Default::default();
+    super::stated_look::as_text(rec);
     rec.normalize();
 }
 

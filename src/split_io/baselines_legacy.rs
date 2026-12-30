@@ -29,9 +29,17 @@ impl<'a> LegacyDigestMatcher<'a> {
     }
 
     pub(crate) fn node_matches(&mut self, id: &NodeId, baseline: &str) -> bool {
-        let Some(node) = self.doc.nodes.get(id) else {
-            return false;
-        };
+        let node = self.doc.nodes.get(id);
+        node.is_some_and(|node| self.record_matches(node, baseline))
+    }
+
+    /// Whether `baseline` is a digest that any version so far took of `node`.
+    pub(crate) fn older_node_matches(&mut self, node: &NodeRecord, baseline: &str) -> bool {
+        let current = node_digest(self.doc, node, DigestMode::Current, &mut self.schema);
+        current.is_some_and(|digest| digest == baseline) || self.record_matches(node, baseline)
+    }
+
+    fn record_matches(&mut self, node: &NodeRecord, baseline: &str) -> bool {
         let (doc, schema) = (self.doc, &mut self.schema);
         let mut matches = |node: &NodeRecord, mode| {
             node_digest(doc, node, mode, schema).is_some_and(|digest| digest == baseline)
@@ -43,18 +51,6 @@ impl<'a> LegacyDigestMatcher<'a> {
             return true;
         }
         let mut older = node.clone();
-        // Before text level 14 a digest knew no stated default.
-        let preserved = doc.preserved.as_ref();
-        if !node.stated_defaults.is_empty() && preserved.is_some_and(|p| p.text_level < 14) {
-            older.stated_defaults = Default::default();
-            let modes = LEGACY_DIGEST_MODES.into_iter();
-            if modes
-                .chain([DigestMode::Current])
-                .any(|mode| matches(&older, mode))
-            {
-                return true;
-            }
-        }
         // Before text level 13 the percentage of a Figma file had the key of the fraction.
         let fields = &mut older.variable_bindings.fields;
         let Some(token) = fields.remove(OPACITY_PERCENT_KEY) else {

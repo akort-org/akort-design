@@ -6,14 +6,14 @@ use crate::ir::binding::{
     BindingField, BindingKeyTarget, binding_covers_field, binding_key, effective_binding,
 };
 use crate::ir::{
-    Align, AutoLayout, CornerRadii, Justify, LayoutMode, NodeRecord, Paint, PaintKind, SizingMode,
-    Stroke, StrokeLook, StrokeWeights,
+    Align, AutoLayout, Justify, LayoutMode, NodeRecord, Paint, PaintKind, SizingMode, Stroke,
+    StrokeLook, StrokeWeights,
 };
 
 use super::query::OverrideFlags;
 use super::{
-    is_effect_style_key, is_fill_binding_field, is_fill_style_key, is_opacity_binding_field,
-    is_radius_binding_field, is_size_binding_field, is_stroke_binding_field, is_stroke_style_key,
+    is_effect_style_key, is_fill_binding_field, is_fill_style_key, is_size_binding_field,
+    is_stroke_binding_field, is_stroke_style_key,
 };
 
 mod variant;
@@ -51,6 +51,9 @@ pub(super) fn inherit_component_properties(
             }
         }
     }
+    if !(flags.render_only && matches!(change, ComponentChange::None)) {
+        inst.drop_copied_look();
+    }
     match change {
         // The record is complete, so what looks unset here was cleared on purpose.
         ComponentChange::None if flags.render_only => return,
@@ -62,8 +65,10 @@ pub(super) fn inherit_component_properties(
                 render_only: false,
                 ..flags
             };
+            let look = inst.own_look();
             inherit_component_properties(inst, old, ComponentChange::None, completing);
             variant::rebase_on_variant(inst, old, comp, flags);
+            inst.set_own_look(look);
         }
     }
     // Everything that asks "what did the instance itself state?" runs before component values are copied in.
@@ -79,8 +84,6 @@ pub(super) fn inherit_component_properties(
         owns(inst, BindingField::Fill(0)),
         owns(inst, BindingField::Stroke(0)),
     );
-
-    let owns_opacity = owns(inst, BindingField::Opacity);
 
     inherit_auto_layout(
         &mut inst.auto_layout,
@@ -112,12 +115,7 @@ pub(super) fn inherit_component_properties(
     if inst.effects.is_empty() {
         inst.effects = comp.effects.clone();
     }
-    if !flags.opacity_overridden && !owns_opacity && !inst.states_opacity() {
-        inst.opacity = comp.opacity;
-    }
-    if !inst.states_corner_radii() {
-        inst.corner_radii = comp.corner_radii;
-    }
+    inst.copy_look_values(comp);
     if inst.corner_smoothing == 0.0 {
         inst.corner_smoothing = comp.corner_smoothing;
     }
@@ -163,7 +161,6 @@ pub(super) fn inherit_component_properties(
     for (field, token) in inherited_bindings {
         if (skip_fill_refs && is_fill_binding_field(&field))
             || (skip_stroke_refs && is_stroke_binding_field(&field))
-            || (flags.opacity_overridden && is_opacity_binding_field(&field))
             || (flags.size_overridden && is_size_binding_field(&field))
         {
             continue;
@@ -180,10 +177,8 @@ fn replace_swapped_out_component(
     flags: OverrideFlags,
 ) {
     inst.variable_bindings.fields.retain(|k, _| {
-        !(is_radius_binding_field(k)
-            || drives_auto_layout(k)
+        !(drives_auto_layout(k)
             || drives_stroke_weight(k)
-            || (flags.render_only && !flags.opacity_overridden && is_opacity_binding_field(k))
             || (!flags.fills_overridden && is_fill_binding_field(k))
             || (!flags.strokes_overridden && is_stroke_binding_field(k)))
     });
@@ -205,21 +200,10 @@ fn replace_swapped_out_component(
     inst.stroke_look = None;
     inst.unpainted_stroke_style = new.unpainted_stroke_style.clone();
     if flags.render_only {
-        if !flags.opacity_overridden {
-            inst.opacity = new.opacity;
-            inst.stated_defaults.opacity = false;
-        }
         inst.clips_content = new.clips_content;
-    } else if !flags.opacity_overridden
-        && old.is_some_and(|old| (inst.opacity - old.opacity).abs() <= LITERAL_EPSILON)
-        && !inst.stated_defaults.opacity
-    {
-        inst.opacity = 1.0;
     }
     inst.effects.clear();
     inst.style_refs.retain(|k, _| !is_effect_style_key(k));
-    inst.corner_radii = CornerRadii::default();
-    inst.stated_defaults.corner_radii = false;
     inst.corner_smoothing = 0.0;
     inst.auto_layout = None;
     if flags.size_overridden {
@@ -333,7 +317,7 @@ fn inheritable_bindings(inst: &NodeRecord, comp: &NodeRecord) -> Vec<(String, St
 }
 
 /// The bindings of `from` limited to the fields that `keeps` accepts.
-pub(super) fn select_bindings(
+pub(crate) fn select_bindings(
     from: &BTreeMap<String, String>,
     keeps: impl Fn(BindingField) -> bool,
 ) -> Vec<(String, String)> {
@@ -418,16 +402,6 @@ fn literal_overrides(inst: &NodeRecord, comp: &NodeRecord, field: BindingField) 
         let is_stated = own_al.mode != LayoutMode::None || own.abs() > LITERAL_EPSILON;
         is_stated && (own - base).abs() > LITERAL_EPSILON
     };
-    // Stated radii are a statement about all four corners, so a corner of 0 in them hides a token too.
-    let corner = |value: fn(&CornerRadii) -> f32| {
-        let (own, base) = (value(&inst.corner_radii), value(&comp.corner_radii));
-        let is_copy = inst.corner_radii == comp.corner_radii;
-        inst.stated_defaults.corner_radii
-            || (inst.states_corner_radii()
-                && !is_copy
-                && own.is_finite()
-                && (own == 0.0 || (own - base).abs() > LITERAL_EPSILON))
-    };
     let option = |value: fn(&NodeRecord) -> Option<f32>| {
         value(inst)
             .is_some_and(|own| value(comp).is_none_or(|base| (own - base).abs() > LITERAL_EPSILON))
@@ -468,11 +442,11 @@ fn literal_overrides(inst: &NodeRecord, comp: &NodeRecord, field: BindingField) 
         BindingField::PaddingLeft => {
             layout(|al| al.padding.left, inst.explicit_layout.padding_left)
         }
-        BindingField::CornerRadiusTopLeft => corner(|r| r.top_left),
-        BindingField::CornerRadiusTopRight => corner(|r| r.top_right),
-        BindingField::CornerRadiusBottomRight => corner(|r| r.bottom_right),
-        BindingField::CornerRadiusBottomLeft => corner(|r| r.bottom_left),
-        BindingField::Opacity => inst.stated_defaults.opacity || differs(1.0, &|n| n.opacity),
+        BindingField::Opacity
+        | BindingField::CornerRadiusTopLeft
+        | BindingField::CornerRadiusTopRight
+        | BindingField::CornerRadiusBottomRight
+        | BindingField::CornerRadiusBottomLeft => inst.stated_look.has(field),
         BindingField::Visible => !inst.visible && comp.visible,
         BindingField::StrokeWeight => {
             let base = comp

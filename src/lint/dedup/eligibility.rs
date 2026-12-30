@@ -192,7 +192,7 @@ fn check_arena_pair(
     {
         return Err(format!("{loc}: layout property differs"));
     }
-    if t.stated_defaults != c.stated_defaults {
+    if t.stated_look != c.stated_look {
         return Err(format!("{loc}: stated opacity or radius differs"));
     }
     if t.corner_radii != c.corner_radii || !f32_eq(t.corner_smoothing, c.corner_smoothing) {

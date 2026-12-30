@@ -14,7 +14,7 @@ use crate::opacity_tokens::{
 use crate::override_keys::{text, wire_nodes};
 use crate::preserved_roundtrip::{encode_test_fig, kv_obj};
 
-fn files_below(dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn files_below(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(dir).expect("read dir") {
         let path = entry.expect("entry").path();

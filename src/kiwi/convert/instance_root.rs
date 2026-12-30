@@ -11,7 +11,7 @@ use crate::scene::with_component_properties;
 use super::blob_table::rows_of;
 use super::layout::stack_fields;
 use super::utf::{guid_from_kiwi, guid_to_kiwi};
-use super::{export_presets, guides, proportions, stated_defaults};
+use super::{export_presets, guides, proportions, stated_look};
 
 const SIZE_TOLERANCE: f32 = 1e-4;
 pub(super) const RADIUS_FIELDS: &[&str] = &[
@@ -63,7 +63,7 @@ pub(super) fn write_root_row(
         nc.entry(field.to_owned()).or_insert_with(|| value.clone());
         changed.insert(field.to_owned(), value);
     }
-    stated_defaults::write(nc, &mut changed, node, component);
+    stated_look::write(nc, &mut changed, node, component);
     // Figma leaves an open lock out of the instance and states it in the row.
     if node.proportions.locked != component.proportions.locked {
         let locked = KiwiValue::Bool(node.proportions.locked);
@@ -136,10 +136,9 @@ fn changed_fields(
         (own.height, own.layout_sizing_v),
         (component.height, component.layout_sizing_v),
     );
-    let groups: [(bool, &[&str]); 14] = [
+    let groups: [(bool, &[&str]); 12] = [
         (!has_default_name(doc, node, component), &["name"]),
         (size_differs, &["size"]),
-        (own.opacity != component.opacity, &["opacity"]),
         (own.blend_mode != component.blend_mode, &["blendMode"]),
         (
             own.clips_content != component.clips_content,
@@ -147,7 +146,6 @@ fn changed_fields(
         ),
         (own.fills != component.fills, &["fillPaints"]),
         (own.effects != component.effects, &["effects"]),
-        (own.corner_radii != component.corner_radii, RADIUS_FIELDS),
         (
             own.corner_smoothing != component.corner_smoothing,
             &["cornerSmoothing"],

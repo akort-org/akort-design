@@ -48,6 +48,10 @@ pub(crate) fn stand_in(component: &NodeRecord) -> NodeRecord {
         ..NodeRecord::default()
     };
     copy_place(component, &mut own);
+    if own.opacity != 1.0 {
+        own.state_opacity(own.opacity);
+    }
+    own.state_bindings();
     own
 }
 

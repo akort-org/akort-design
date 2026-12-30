@@ -1,8 +1,8 @@
 use super::*;
 use crate::ir::wire_render_only::RetainedMessageBuilder;
 use crate::ir::{
-    AkDesignDocument, CompactWireStore, Effect, EffectKind, InstanceOverride, LayerOverride,
-    LayerVisualOverride, NodeId, NodeKind, OverrideValue, Padding, PreservedFigData,
+    AkDesignDocument, CompactWireStore, CornerRadii, Effect, EffectKind, InstanceOverride,
+    LayerOverride, LayerVisualOverride, NodeId, NodeKind, OverrideValue, Padding, PreservedFigData,
     SharedPreservedFigData, SourceId, StrokeAlign, UnpaintedStrokeStyle, VisualField, WireGuid,
 };
 use crate::limits::RequestMemoryBudget;
@@ -11,7 +11,6 @@ use crate::scene::expand_subtree;
 const SIZE: OverrideFlags = OverrideFlags {
     fills_overridden: false,
     strokes_overridden: false,
-    opacity_overridden: false,
     size_overridden: true,
     component_swapped: false,
     render_only: false,
@@ -178,10 +177,12 @@ fn swap_takes_unpainted_stroke_geometry_from_the_new_component() {
 }
 
 #[test]
-fn swap_takes_opacity_and_clip_from_the_new_component() {
+fn a_swap_takes_the_clip_and_what_the_instance_only_copies_from_the_new_component() {
     let look = |opacity, clips_content, token: Option<&str>| {
         let mut node = NodeRecord {
+            kind: NodeKind::Instance,
             opacity,
+            corner_radii: CornerRadii::uniform(opacity * 10.0),
             clips_content,
             ..NodeRecord::default()
         };
@@ -195,37 +196,30 @@ fn swap_takes_opacity_and_clip_from_the_new_component() {
         ..OverrideFlags::default()
     };
     let old = look(0.4, true, Some("old"));
-    for new in [
-        look(1.0, false, None),
-        look(0.7, true, None),
-        look(0.7, false, Some("new")),
-    ] {
-        let inst = swapped(old.clone(), &old, &new, render_only);
-        assert_eq!(inst.opacity, new.opacity);
-        assert_eq!(inst.clips_content, new.clips_content);
-        assert_eq!(inst.variable_bindings, new.variable_bindings);
+    for flags in [render_only, OverrideFlags::default()] {
+        for new in [
+            look(1.0, false, None),
+            look(0.7, true, None),
+            look(0.7, false, Some("new")),
+        ] {
+            let inst = swapped(old.clone(), &old, &new, flags);
+            assert_eq!(inst.opacity, new.opacity);
+            assert_eq!(inst.corner_radii, new.corner_radii);
+            assert_eq!(inst.variable_bindings, new.variable_bindings);
+            let clips = new.clips_content || !flags.render_only;
+            assert_eq!(inst.clips_content, clips);
+        }
+
+        let new = look(0.7, false, Some("new"));
+        for own in [look(0.4, true, Some("old")), look(1.0, true, None)] {
+            let mut own = own;
+            own.state_opacity(own.opacity);
+            own.state_corner_radii(CornerRadii::uniform(3.0));
+            let kept = swapped(own.clone(), &old, &new, flags);
+            assert_eq!(drawn(&kept), drawn(&own));
+            assert_eq!(kept.variable_bindings, own.variable_bindings);
+        }
     }
-
-    let stated = OverrideFlags {
-        opacity_overridden: true,
-        ..render_only
-    };
-    let new = look(0.7, false, Some("new"));
-    let inst = swapped(look(0.5, true, None), &old, &new, stated);
-    assert_eq!(inst.opacity, 0.5);
-    assert!(!inst.clips_content);
-    assert!(inst.variable_bindings.fields.is_empty());
-
-    // Authored nested instance keeps its own opacity, opacity binding, and clip on swap (F289).
-    let authored = look(0.25, true, Some("own"));
-    let kept = swapped(
-        authored.clone(),
-        &old,
-        &look(1.0, false, None),
-        OverrideFlags::default(),
-    );
-    assert_eq!((kept.opacity, kept.clips_content), (0.25, true));
-    assert_eq!(kept.variable_bindings, authored.variable_bindings);
 }
 
 #[test]
@@ -564,10 +558,10 @@ fn look(opacity: f32, radius: f32) -> NodeRecord {
     }
 }
 
-fn stated_defaults() -> NodeRecord {
-    let mut own = look(0.0, 9.0);
-    own.state_opacity(1.0);
-    own.state_corner_radii(CornerRadii::default());
+fn stated(opacity: f32, radius: f32) -> NodeRecord {
+    let mut own = look(opacity, radius);
+    own.state_opacity(opacity);
+    own.state_corner_radii(own.corner_radii);
     own
 }
 
@@ -576,59 +570,56 @@ fn drawn(node: &NodeRecord) -> (f32, CornerRadii) {
 }
 
 #[test]
-fn an_unset_opacity_and_radius_are_inherited_and_a_stated_one_replaces() {
+fn what_an_instance_states_replaces_and_the_rest_is_inherited_whatever_the_values() {
     let mut comp = look(0.5, 8.0);
-    let inherited = |own: &NodeRecord, comp: &NodeRecord| with_component_properties(own, comp);
-    let sharp = CornerRadii::default();
     for bound in [false, true] {
         if bound {
             bind(&mut comp, "opacity", "dim");
             bind(&mut comp, "corner_radii", "r");
         }
-        let unset = inherited(&look(1.0, 0.0), &comp);
-        assert_eq!(drawn(&unset), drawn(&comp));
-        assert_eq!(unset.variable_bindings, comp.variable_bindings);
-        let own = inherited(&stated_defaults(), &comp);
-        assert_eq!(drawn(&own), (1.0, sharp));
-        assert!(own.variable_bindings.fields.is_empty());
-        assert_eq!(inherited(&look(0.25, 0.0), &comp).opacity, 0.25);
+        for copy in [look(1.0, 0.0), look(0.5, 8.0), look(0.25, 3.0)] {
+            let own = with_component_properties(&copy, &comp);
+            assert_eq!(drawn(&own), drawn(&comp));
+            assert_eq!(own.variable_bindings, comp.variable_bindings);
+        }
+        for own in [stated(1.0, 0.0), stated(0.5, 8.0), stated(0.25, 3.0)] {
+            let out = with_component_properties(&own, &comp);
+            assert_eq!(drawn(&out), drawn(&own));
+            assert!(out.variable_bindings.fields.is_empty());
+        }
     }
 
     let mut token = look(1.0, 0.0);
     bind(&mut token, "opacity", "mine");
-    assert_eq!(inherited(&token, &look(0.5, 8.0)).opacity, 1.0);
+    bind(&mut token, "top_left_radius", "corner");
+    let copy = with_component_properties(&token, &comp);
+    assert_eq!(copy.variable_bindings, comp.variable_bindings);
+    token.state_bindings();
+    let own = with_component_properties(&token, &comp);
+    assert_eq!(own.opacity, 1.0);
+    let bound = |field| effective_binding(&own.variable_bindings.fields, field);
+    assert_eq!(bound(BindingField::Opacity), Some("mine"));
+    assert_eq!(bound(BindingField::CornerRadiusTopLeft), Some("corner"));
+    assert_eq!(bound(BindingField::CornerRadiusTopRight), Some("r"));
 }
 
 #[test]
-fn a_stated_corner_of_zero_hides_the_token_of_the_component() {
-    let mut comp = look(1.0, 0.0);
-    bind(&mut comp, "corner_radii", "r");
-    let mut own = look(1.0, 0.0);
-    own.state_corner_radii(CornerRadii {
-        top_left: 8.0,
-        ..CornerRadii::default()
-    });
-    let out = with_component_properties(&own, &comp);
-    assert_eq!(out.corner_radii, own.corner_radii);
-    assert!(out.variable_bindings.fields.is_empty());
-}
-
-#[test]
-fn stated_defaults_survive_a_variant_and_a_swap_keeps_the_opacity() {
+fn a_variant_and_a_swap_keep_what_the_instance_states() {
     let (old, new) = (look(0.5, 8.0), look(0.25, 4.0));
-    let changed = |own: &NodeRecord, change| {
-        let mut own = own.clone();
-        inherit_component_properties(&mut own, &new, change, OverrideFlags::default());
-        drawn(&own)
-    };
-    let variant = ComponentChange::Variant(&old);
-    let swap = ComponentChange::Swapped(Some(&old));
-    let sharp = CornerRadii::default();
-    for change in [variant, swap] {
-        assert_eq!(changed(&look(1.0, 0.0), change), drawn(&new));
-        assert_eq!(changed(&old, change), drawn(&new), "a copy of the old one");
+    for change in [
+        ComponentChange::Variant(&old),
+        ComponentChange::Swapped(Some(&old)),
+    ] {
+        let changed = |own: &NodeRecord| {
+            let mut own = own.clone();
+            inherit_component_properties(&mut own, &new, change, OverrideFlags::default());
+            drawn(&own)
+        };
+        for copy in [look(1.0, 0.0), old.clone()] {
+            assert_eq!(changed(&copy), drawn(&new));
+        }
+        for own in [stated(1.0, 0.0), stated(0.5, 8.0)] {
+            assert_eq!(changed(&own), drawn(&own));
+        }
     }
-    assert_eq!(changed(&stated_defaults(), variant), (1.0, sharp));
-    // As with a radius of 9, a swap takes the radii of the new component.
-    assert_eq!(changed(&stated_defaults(), swap), (1.0, new.corner_radii));
 }

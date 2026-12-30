@@ -15,6 +15,7 @@ use crate::ir::{
     FieldPresenceMask, ModuleKind, NodeId, ParsedModule, PluginDataRecord, PreservedFigData,
     RawBlobRef, RawWireField, SavedLayoutGeometry, SplitProject, WireGuid,
 };
+use crate::kiwi::convert::STATED_LOOK_LEVEL;
 use crate::kiwi::{WireStoreReader, decode_binary_schema_with_limits, try_default_fig_schema};
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 use crate::linker::{LoadedManifest, LoadedModule, MANIFEST_FILE, ProjectGraph, link_project};
@@ -679,6 +680,11 @@ fn reconstruct_pre_edit_document(project: &SplitProject) -> AkDesignDocument {
     };
     let topo_order = topo_sort_project_modules(&project.modules);
     let total_files = loaded_modules.len();
+    let level = project.preservation.as_ref().map(|p| p.text_level);
+    let older_texts = match level {
+        Some(level) if level < STATED_LOOK_LEVEL => project.modules.keys().cloned().collect(),
+        _ => BTreeSet::new(),
+    };
     let graph = ProjectGraph {
         manifest: LoadedManifest {
             manifest: project.manifest.clone(),
@@ -696,6 +702,7 @@ fn reconstruct_pre_edit_document(project: &SplitProject) -> AkDesignDocument {
         asset_digests: BTreeMap::new(),
         total_files,
         total_bytes: 0,
+        older_texts,
     };
     if let Ok(linked) = link_project(graph) {
         return linked.document;

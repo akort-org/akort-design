@@ -530,7 +530,7 @@ fn instance_inherits_component_layout_and_style_while_preserving_overrides() {
         vertical: ConstraintAxis::Max,
     };
     inst_inherit.rotation = 15.0;
-    inst_inherit.opacity = 0.75;
+    inst_inherit.state_opacity(0.75);
 
     let mut inst_override = make_node("inst-override", NodeKind::Instance, "Override");
     inst_override.parent = Some(NodeId::new("page-1"));

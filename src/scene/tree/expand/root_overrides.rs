@@ -34,7 +34,6 @@ pub(super) fn apply_all_but_layers(
         );
         all.fills_overridden |= flags.fills_overridden;
         all.strokes_overridden |= flags.strokes_overridden;
-        all.opacity_overridden |= flags.opacity_overridden;
         all.size_overridden |= flags.size_overridden;
         all.component_swapped |= flags.component_swapped;
         all.render_only |= flags.render_only;

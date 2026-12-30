@@ -84,7 +84,7 @@ fn literal_radius_drops_the_inherited_radius_binding() {
     for key in ["corner_radii", "corner_radius", "cornerRadius"] {
         let comp = bind(component(), &[(key, "r.md"), ("opacity", "o.dim")]);
         let mut inst = instance();
-        inst.corner_radii = CornerRadii::uniform(4.0);
+        inst.state_corner_radii(CornerRadii::uniform(4.0));
         let eff = effective(comp.clone(), inst);
         assert_eq!(tokens(&eff, CORNERS), [None; 4], "{key}");
         assert_eq!(eff.corner_radii, CornerRadii::uniform(4.0));
@@ -100,44 +100,46 @@ fn literal_radius_drops_the_inherited_radius_binding() {
 }
 
 #[test]
-fn one_literal_corner_keeps_the_other_three_bound() {
-    let mut comp = bind(
+fn one_bound_corner_keeps_the_other_three_bound() {
+    let comp = bind(
         component(),
         &[("corner_radii", "r.md"), ("topRightRadius", "r.lg")],
     );
-    comp.corner_radii = CornerRadii::uniform(8.0);
-    let mut inst = instance();
-    inst.corner_radii = CornerRadii {
-        top_left: 4.0,
-        ..comp.corner_radii
-    };
+    let mut inst = bind(instance(), &[("topLeftRadius", "r.own")]);
+    inst.state_bindings();
     assert_eq!(
         tokens(&effective(comp, inst), CORNERS),
-        [None, Some("r.lg"), Some("r.md"), Some("r.md")]
+        [Some("r.own"), Some("r.lg"), Some("r.md"), Some("r.md")]
     );
 }
 
 #[test]
-fn stated_radii_hide_the_token_where_a_corner_is_zero() {
-    let comp = bind(component(), &[("corner_radii", "r.md")]);
-    let mut inst = instance();
-    inst.corner_radii.top_left = 4.0;
-    let eff = effective(comp, inst.clone());
-    assert_eq!(tokens(&eff, CORNERS), [None; 4]);
-    assert_eq!(eff.corner_radii, inst.corner_radii);
+fn stated_radii_hide_every_token_whatever_their_values() {
+    let mut comp = bind(component(), &[("corner_radii", "r.md")]);
+    comp.corner_radii = CornerRadii::uniform(12.0);
+    for top_left in [0.0, 4.0, 12.0] {
+        let mut inst = instance();
+        inst.state_corner_radii(CornerRadii {
+            top_left,
+            ..CornerRadii::uniform(12.0)
+        });
+        let eff = effective(comp.clone(), inst.clone());
+        assert_eq!(tokens(&eff, CORNERS), [None; 4]);
+        assert_eq!(eff.corner_radii, inst.corner_radii);
+    }
 }
 
 #[test]
-fn literal_equal_to_the_component_is_not_an_override() {
+fn radii_that_are_not_stated_are_a_copy() {
     let mut comp = bind(component(), &[("corner_radii", "r.md")]);
     comp.corner_radii = CornerRadii::uniform(8.0);
-    let mut inst = instance();
-    inst.corner_radii = CornerRadii::uniform(8.0);
-    assert_eq!(
-        tokens(&effective(comp, inst), CORNERS),
-        [Some("r.md"); 4],
-        "imported instances repeat the component's resolved value"
-    );
+    for copy in [0.0, 8.0, 3.0] {
+        let mut inst = instance();
+        inst.corner_radii = CornerRadii::uniform(copy);
+        let eff = effective(comp.clone(), inst);
+        assert_eq!(tokens(&eff, CORNERS), [Some("r.md"); 4]);
+        assert_eq!(eff.corner_radii, comp.corner_radii);
+    }
 }
 
 #[test]

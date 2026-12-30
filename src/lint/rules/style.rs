@@ -1,5 +1,7 @@
 //! Style-consistency findings, always traced back to the node whose author wrote the value.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::ir::binding::BindingField;
 use crate::ir::{
     AkDesignDocument, ExpandedInstance, InstanceOverride, Justify, LayoutBox, LayoutMode, NodeId,
@@ -50,7 +52,7 @@ pub(crate) enum StyleFix {
     },
 }
 
-/// A style issue of one occurrence, attributed to the node that states the value.
+/// A style issue of the node that states the values, with the occurrences that show one of them.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct StyleFinding {
     pub(crate) rule: &'static str,
@@ -58,29 +60,51 @@ pub(crate) struct StyleFinding {
     pub(crate) message: String,
     pub(crate) hint: String,
     pub(crate) fixes: Vec<StyleFix>,
+    pub(crate) occurrences: usize,
 }
 
 /// The node a value was written on, and whether an override of that instance states it.
+#[derive(Clone, Copy)]
 struct Author<'a> {
     id: &'a NodeId,
     name: &'a str,
     overridden: bool,
 }
 
-/// One fractional number an author wrote.
-struct FractionalField {
-    label: &'static str,
+/// Fields that one finding may name together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum FieldGroup {
+    Pixels,
+    Gap,
+    CounterGap,
+    Padding,
+    Radius,
+}
+
+/// One flagged field of one occurrence.
+pub(crate) struct StyleValue<'a> {
+    author: Author<'a>,
+    group: FieldGroup,
+    /// Place of the field among those of its node.
+    order: usize,
+    key: &'static str,
     property: &'static str,
     value: f32,
+    token: Option<(&'a str, f32)>,
     bound: bool,
 }
 
-/// Fields of one author that share one flagged value.
+impl StyleValue<'_> {
+    /// The node that states the value.
+    pub(crate) fn node_id(&self) -> &NodeId {
+        self.author.id
+    }
+}
+
+/// Fields of one author and group; outside [`FieldGroup::Pixels`] they share their value.
 struct FlaggedFields<'a> {
     author: Author<'a>,
-    value: f32,
-    token: Option<(&'a str, f32)>,
-    fields: Vec<(&'static str, &'static str)>,
+    fields: Vec<StyleValue<'a>>,
 }
 
 pub(crate) struct StyleChecker<'a> {
@@ -106,12 +130,12 @@ impl<'a> StyleChecker<'a> {
         }
     }
 
-    /// Findings of the enabled pixel, spacing and radius rules on one occurrence.
-    pub(crate) fn check(
-        &self,
-        inst: &ExpandedInstance,
+    /// Values of one occurrence that the enabled pixel, spacing and radius rules flag.
+    pub(crate) fn check<'n>(
+        &'n self,
+        inst: &'n ExpandedInstance,
         layout_box: Option<LayoutBox>,
-    ) -> Vec<StyleFinding> {
+    ) -> Vec<StyleValue<'n>> {
         let mut out = Vec::new();
         if matches!(
             inst.effective_node.kind,
@@ -134,12 +158,66 @@ impl<'a> StyleChecker<'a> {
         out
     }
 
-    /// Findings of `rule` on every occurrence, for planning fixes.
+    /// Findings on every occurrence, for planning fixes.
     pub(crate) fn check_all(&self) -> Vec<StyleFinding> {
-        let instances = self.resolved.instances.iter();
-        instances
-            .flat_map(|(occ, inst)| self.check(inst, self.resolved.layout.get(occ).copied()))
-            .collect()
+        let instances = self.resolved.instances.iter().enumerate();
+        let values = instances.flat_map(|(at, (occ, inst))| {
+            let values = self.check(inst, self.resolved.layout.get(occ).copied());
+            values.into_iter().map(move |value| (at, value))
+        });
+        self.findings(values)
+    }
+
+    /// Joins the values of all occurrences, so that each field of an author is in one finding only.
+    pub(crate) fn findings<'n>(
+        &self,
+        values: impl IntoIterator<Item = (usize, StyleValue<'n>)>,
+    ) -> Vec<StyleFinding> {
+        type Key<'n> = (FieldGroup, &'n NodeId, bool, &'n str, i64);
+        type Fields<'n> = BTreeMap<(usize, i64), StyleValue<'n>>;
+        let mut groups: BTreeMap<Key<'n>, (Fields<'n>, BTreeSet<usize>)> = BTreeMap::new();
+        for (occurrence, value) in values {
+            let author = value.author;
+            let number = (value.value / SAME_VALUE).round() as i64;
+            let shared = if value.group == FieldGroup::Pixels {
+                0
+            } else {
+                number
+            };
+            let key = (
+                value.group,
+                author.id,
+                author.overridden,
+                author.name,
+                shared,
+            );
+            let (fields, occurrences) = groups.entry(key).or_default();
+            fields.entry((value.order, number)).or_insert(value);
+            occurrences.insert(occurrence);
+        }
+        let findings = groups
+            .into_iter()
+            .filter_map(|(key, (fields, occurrences))| {
+                let fields: Vec<StyleValue<'n>> = fields.into_values().collect();
+                let author = fields.first()?.author;
+                let flagged = FlaggedFields { author, fields };
+                let (rule, message, text, fixes) = match key.0 {
+                    FieldGroup::Pixels => flagged.pixel_finding(),
+                    FieldGroup::Radius => self.radius_finding(&flagged),
+                    FieldGroup::Gap | FieldGroup::CounterGap | FieldGroup::Padding => {
+                        self.spacing_finding(&flagged)
+                    }
+                };
+                Some(StyleFinding {
+                    rule,
+                    node_id: author.id.clone(),
+                    message,
+                    hint: hint(&author, text),
+                    fixes,
+                    occurrences: occurrences.len(),
+                })
+            });
+        findings.collect()
     }
 
     fn parent_of(&self, inst: &ExpandedInstance) -> Option<&'a ExpandedInstance> {
@@ -227,83 +305,60 @@ impl<'a> StyleChecker<'a> {
         }
     }
 
-    fn check_pixels(&self, inst: &ExpandedInstance, bx: &LayoutBox, out: &mut Vec<StyleFinding>) {
+    fn check_pixels<'n>(
+        &'n self,
+        inst: &'n ExpandedInstance,
+        bx: &LayoutBox,
+        out: &mut Vec<StyleValue<'n>>,
+    ) {
         let parent = self.parent_of(inst).map(|parent| &parent.effective_node);
         let stored = self.stored_node(inst);
-        let mut found: Vec<(Author<'_>, Vec<FractionalField>)> = Vec::new();
-        let own = || Author {
-            id: &inst.source_node_id,
-            name: &stored.name,
-            overridden: false,
+        let mut push = |author, order, key, property, value, bound| {
+            out.push(StyleValue {
+                author,
+                group: FieldGroup::Pixels,
+                order,
+                key,
+                property,
+                value,
+                token: None,
+                bound,
+            });
         };
         // Positions are never inherited, so the stored offset is what the author wrote.
         if !parent_controls_child_position(&inst.effective_node, parent) {
-            let offset = |label, property, value| FractionalField {
-                label,
-                property,
-                value,
-                bound: false,
+            let author = Author {
+                id: &inst.source_node_id,
+                name: &stored.name,
+                overridden: false,
             };
-            let mut offsets = vec![
-                offset("x", "transform.m02", stored.transform.m02),
-                offset("y", "transform.m12", stored.transform.m12),
+            let offsets = [
+                ("x", "transform.m02", stored.transform.m02),
+                ("y", "transform.m12", stored.transform.m12),
             ];
-            offsets.retain(|field| is_fractional(field.value));
-            if !offsets.is_empty() {
-                found.push((own(), offsets));
+            for (order, (key, property, value)) in offsets.into_iter().enumerate() {
+                if is_fractional(value) {
+                    push(author, order, key, property, value, false);
+                }
             }
         }
         let laid_out = parent
             .and_then(|parent| parent.auto_layout.as_ref())
             .is_some_and(|al| al.mode != LayoutMode::None)
             && !inst.effective_node.layout_positioning_absolute;
-        for axis in [Axis::Width, Axis::Height] {
-            let Some((author, value)) = self.authored_size(inst, axis, axis.of_box(bx), laid_out)
-            else {
-                continue;
-            };
-            let field = FractionalField {
-                label: axis.property(),
-                property: axis.property(),
-                value,
-                bound: has_binding(&inst.effective_node, axis.binding()),
-            };
-            match found
-                .iter_mut()
-                .find(|(known, _)| known.id == author.id && known.overridden == author.overridden)
+        for (order, axis) in [(2, Axis::Width), (3, Axis::Height)] {
+            if let Some((author, value)) = self.authored_size(inst, axis, axis.of_box(bx), laid_out)
             {
-                Some((_, fields)) => fields.push(field),
-                None => found.push((author, vec![field])),
+                let bound = has_binding(&inst.effective_node, axis.binding());
+                push(
+                    author,
+                    order,
+                    axis.property(),
+                    axis.property(),
+                    value,
+                    bound,
+                );
             }
-        }
-        for (author, fields) in found {
-            let values: Vec<String> = fields
-                .iter()
-                .map(|field| format!("{}={:.2}", field.label, field.value))
-                .collect();
-            // A bound size comes from its token, so changing the literal would do nothing.
-            let fixes = fields
-                .iter()
-                .filter(|field| !field.bound && !author.overridden)
-                .map(|field| StyleFix::Set {
-                    property: field.property,
-                    current: field.value,
-                    target: field.value.round(),
-                });
-            out.push(StyleFinding {
-                rule: RULE_PIXEL_PERFECT,
-                node_id: author.id.clone(),
-                message: format!(
-                    "Node `{}` has fractional layout values: {}",
-                    author.name,
-                    values.join(", ")
-                ),
-                hint: hint(
-                    &author,
-                    "Snap coordinates and dimensions to whole pixels".to_owned(),
-                ),
-                fixes: fixes.collect(),
-            });
         }
     }
 
@@ -323,9 +378,11 @@ impl<'a> StyleChecker<'a> {
             return None;
         }
         if has_binding(effective, axis.binding()) {
+            let mut sources = self.sources(inst).into_iter();
+            let source = sources.find(|node| has_binding(node, axis.binding()));
             let author = Author {
-                id: &inst.source_node_id,
-                name: &effective.name,
+                id: source.map_or(&inst.source_node_id, |node| &node.id),
+                name: source.map_or(&effective.name, |node| &node.name),
                 overridden: false,
             };
             return is_fractional(drawn).then_some((author, drawn));
@@ -362,7 +419,7 @@ impl<'a> StyleChecker<'a> {
         (is_fractional(value) && !axis.is_computed(node) && !replaced).then_some((author, value))
     }
 
-    fn check_spacing(&self, inst: &ExpandedInstance, out: &mut Vec<StyleFinding>) {
+    fn check_spacing<'n>(&'n self, inst: &'n ExpandedInstance, out: &mut Vec<StyleValue<'n>>) {
         let node = &inst.effective_node;
         let grid = self.config.effective_spacing_grid(None);
         let Some(al) = node.auto_layout.as_ref() else {
@@ -371,7 +428,6 @@ impl<'a> StyleChecker<'a> {
         if al.mode == LayoutMode::None || !is_valid_spacing_grid(grid) {
             return;
         }
-        let mut found: Vec<FlaggedFields<'_>> = Vec::new();
         for (index, (spec, value)) in spacing_fields_for(al).into_iter().enumerate() {
             // The layout computes the gap of `justify=between` and ignores the stored one.
             let computed = spec.field == BindingField::Gap && al.justify == Justify::SpaceBetween;
@@ -389,56 +445,51 @@ impl<'a> StyleChecker<'a> {
             let author = self.author(inst, value, &read, &|ov| {
                 states_spacing(ov, spec.field, value)
             });
-            let is_padding = |key: &str| key.starts_with("padding.");
-            let known = found.iter_mut().find(|known| {
-                known.author.id == author.id
-                    && same(known.value, value)
-                    && is_padding(spec.bind_key)
-                    && known.fields.iter().all(|(key, _)| is_padding(key))
-            });
-            match known {
-                Some(known) => known.fields.push((spec.bind_key, spec.field_prop)),
-                None => found.push(FlaggedFields {
-                    author,
-                    value,
-                    token: self.spacing_tokens.find(value, GRID_TOLERANCE),
-                    fields: vec![(spec.bind_key, spec.field_prop)],
-                }),
-            }
-        }
-        for flagged in found {
-            let label = labels(&flagged.fields, "padding");
-            let value = flagged.value;
-            let snapped = nearest_grid_value(value, grid);
-            let text = match flagged.token {
-                Some((token, _)) => format!("Bind {label} to spacing token `{token}`"),
-                None => format!("Snap {label} to {snapped}px (grid step {grid}px)"),
-            };
-            out.push(StyleFinding {
-                rule: RULE_CONSISTENT_SPACING,
-                node_id: flagged.author.id.clone(),
-                message: format!(
-                    "Node `{}` has off-grid {label} value {value:.2}px (expected multiple of {grid}px)",
-                    flagged.author.name
-                ),
-                hint: hint(&flagged.author, text),
-                fixes: flagged.fixes(Some(snapped)),
+            out.push(StyleValue {
+                author,
+                group: match spec.field {
+                    BindingField::Gap => FieldGroup::Gap,
+                    BindingField::CounterAxisSpacing => FieldGroup::CounterGap,
+                    _ => FieldGroup::Padding,
+                },
+                order: index,
+                key: spec.bind_key,
+                property: spec.field_prop,
+                value,
+                token: self.spacing_tokens.find(value, GRID_TOLERANCE),
+                bound: false,
             });
         }
     }
 
-    fn check_radii(
-        &self,
-        inst: &ExpandedInstance,
+    fn spacing_finding(&self, flagged: &FlaggedFields<'_>) -> FindingParts {
+        let grid = self.config.effective_spacing_grid(None);
+        let label = flagged.labels("padding");
+        let (value, token) = flagged.shared();
+        let snapped = nearest_grid_value(value, grid);
+        let text = match token {
+            Some((token, _)) => format!("Bind {label} to spacing token `{token}`"),
+            None => format!("Snap {label} to {snapped}px (grid step {grid}px)"),
+        };
+        let message = format!(
+            "Node `{}` has off-grid {label} value {value:.2}px (expected multiple of {grid}px)",
+            flagged.author.name
+        );
+        let fixes = flagged.fixes(Some(snapped));
+        (RULE_CONSISTENT_SPACING, message, text, fixes)
+    }
+
+    fn check_radii<'n>(
+        &'n self,
+        inst: &'n ExpandedInstance,
         layout_box: Option<LayoutBox>,
-        out: &mut Vec<StyleFinding>,
+        out: &mut Vec<StyleValue<'n>>,
     ) {
         let node = &inst.effective_node;
         let (width, height) =
             layout_box.map_or((node.width, node.height), |bx| (bx.width, bx.height));
         let half = width.min(height) / 2.0;
         let tolerance = self.config.radius_match_tolerance;
-        let mut found: Vec<FlaggedFields<'_>> = Vec::new();
         for (corner, (spec, radius)) in radius_fields_for(&node.corner_radii)
             .into_iter()
             .enumerate()
@@ -461,54 +512,52 @@ impl<'a> StyleChecker<'a> {
             }
             let read = |node: &NodeRecord| Some(radius_fields_for(&node.corner_radii)[corner].1);
             let author = self.author(inst, radius, &read, &|ov| states_radius(ov, corner, radius));
-            let field = (spec.bind_key, spec.field_prop);
-            match found
-                .iter_mut()
-                .find(|known| known.author.id == author.id && same(known.value, radius))
-            {
-                Some(known) => known.fields.push(field),
-                None => found.push(FlaggedFields {
-                    author,
-                    value: radius,
-                    token,
-                    fields: vec![field],
-                }),
-            }
-        }
-        for flagged in found {
-            let label = labels(&flagged.fields, "corner_radius");
-            let (name, radius) = (flagged.author.name, flagged.value);
-            let corners = if flagged.fields.len() == 4 {
-                String::new()
-            } else {
-                format!(" at {}", label.replace("corner_radius.", ""))
-            };
-            let nearest = nearest_scale_value(radius, &self.config.radius_scale)
-                .filter(|_| !self.is_on_radius_scale(radius));
-            let (message, text) = match (flagged.token, nearest) {
-                (Some((token, _)), _) => (
-                    format!(
-                        "Node `{name}` radius {radius:.1}px{corners} is unbound and matches token `{token}`"
-                    ),
-                    format!("Bind {label} to token `{token}`"),
-                ),
-                (None, Some(nearest)) => (
-                    format!("Node `{name}` radius {radius:.1}px{corners} is off the radius scale"),
-                    format!("Snap {label} to nearest scale value {nearest:.0}px"),
-                ),
-                (None, None) => (
-                    format!("Node `{name}` radius {radius:.1}px{corners} is off the radius scale"),
-                    "Add a value to `radius_scale`, which is empty".to_owned(),
-                ),
-            };
-            out.push(StyleFinding {
-                rule: RULE_CONSISTENT_RADIUS,
-                node_id: flagged.author.id.clone(),
-                message,
-                hint: hint(&flagged.author, text),
-                fixes: flagged.fixes(nearest),
+            out.push(StyleValue {
+                author,
+                group: FieldGroup::Radius,
+                order: corner,
+                key: spec.bind_key,
+                property: spec.field_prop,
+                value: radius,
+                token,
+                bound: false,
             });
         }
+    }
+
+    fn radius_finding(&self, flagged: &FlaggedFields<'_>) -> FindingParts {
+        let label = flagged.labels("corner_radius");
+        let (radius, token) = flagged.shared();
+        let name = flagged.author.name;
+        let corners = if flagged.fields.len() == 4 {
+            String::new()
+        } else {
+            format!(" at {}", label.replace("corner_radius.", ""))
+        };
+        let nearest = nearest_scale_value(radius, &self.config.radius_scale)
+            .filter(|_| !self.is_on_radius_scale(radius));
+        let (message, text) = match (token, nearest) {
+            (Some((token, _)), _) => (
+                format!(
+                    "Node `{name}` radius {radius:.1}px{corners} is unbound and matches token `{token}`"
+                ),
+                format!("Bind {label} to token `{token}`"),
+            ),
+            (None, Some(nearest)) => (
+                format!("Node `{name}` radius {radius:.1}px{corners} is off the radius scale"),
+                format!("Snap {label} to nearest scale value {nearest:.0}px"),
+            ),
+            (None, None) => (
+                format!("Node `{name}` radius {radius:.1}px{corners} is off the radius scale"),
+                "Add a value to `radius_scale`, which is empty".to_owned(),
+            ),
+        };
+        (
+            RULE_CONSISTENT_RADIUS,
+            message,
+            text,
+            flagged.fixes(nearest),
+        )
     }
 
     /// Whether `radius` rounds its node fully at the size written next to it, whatever this occurrence is scaled to.
@@ -563,24 +612,66 @@ impl<'a> StyleChecker<'a> {
     }
 }
 
-impl FlaggedFields<'_> {
+/// Rule, message, hint and fixes of a finding.
+type FindingParts = (&'static str, String, String, Vec<StyleFix>);
+
+impl<'a> FlaggedFields<'a> {
+    /// The value and the token that every field has.
+    fn shared(&self) -> (f32, Option<(&'a str, f32)>) {
+        (self.fields[0].value, self.fields[0].token)
+    }
+
+    /// The keys in backticks, or `all` where the four sides or corners agree.
+    fn labels(&self, all: &str) -> String {
+        if self.fields.len() == 4 {
+            return format!("`{all}`");
+        }
+        let keys = self.fields.iter().map(|field| format!("`{}`", field.key));
+        keys.collect::<Vec<_>>().join(", ")
+    }
+
+    fn pixel_finding(&self) -> FindingParts {
+        let values = self.fields.iter();
+        let values = values.map(|field| format!("{}={:.2}", field.key, field.value));
+        let message = format!(
+            "Node `{}` has fractional layout values: {}",
+            self.author.name,
+            values.collect::<Vec<_>>().join(", ")
+        );
+        // A bound size comes from its token, so changing the literal would do nothing.
+        let literals = self.fields.iter().filter(|field| !field.bound);
+        let fixes = literals
+            .filter(|_| !self.author.overridden)
+            .map(|field| StyleFix::Set {
+                property: field.property,
+                current: field.value,
+                target: field.value.round(),
+            });
+        (
+            RULE_PIXEL_PERFECT,
+            message,
+            "Snap coordinates and dimensions to whole pixels".to_owned(),
+            fixes.collect(),
+        )
+    }
+
     /// Fixes for the authored node; an override has none, since no edit of a node can reach it.
     fn fixes(&self, snapped: Option<f32>) -> Vec<StyleFix> {
         if self.author.overridden {
             return Vec::new();
         }
-        let fix = |&(bind_key, property): &(&'static str, &'static str)| match self.token {
+        let fix = |field: &StyleValue<'a>| match field.token {
             Some((token, token_value)) => Some(StyleFix::Bind {
-                bind_key,
-                property,
-                current: self.value,
+                bind_key: field.key,
+                property: field.property,
+                current: field.value,
                 token: token.to_owned(),
                 token_value,
                 otherwise: snapped,
             }),
             None => snapped.map(|target| StyleFix::Set {
-                property,
-                current: self.value,
+                property: field.property,
+                current: field.value,
                 target,
             }),
         };
@@ -632,15 +723,6 @@ impl Axis {
 
 fn same(a: f32, b: f32) -> bool {
     (a - b).abs() <= SAME_VALUE
-}
-
-/// The keys in backticks, or `all` where the four sides or corners agree.
-fn labels(fields: &[(&'static str, &'static str)], all: &str) -> String {
-    if fields.len() == 4 {
-        return format!("`{all}`");
-    }
-    let keys: Vec<String> = fields.iter().map(|(key, _)| format!("`{key}`")).collect();
-    keys.join(", ")
 }
 
 fn hint(author: &Author<'_>, text: String) -> String {

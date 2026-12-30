@@ -4,6 +4,7 @@ use crate::ir::{
     AkDesignDocument, LintIssue, LintSeverity, NodeId, NodeKind, NodeRecord, OccurrenceId,
     ProjectSourceIndex, ResolvedView,
 };
+use crate::lint::LintScope;
 use crate::lint::rules::{
     LintConfig, RULE_NO_DUPLICATE_SUBTREE, RULE_PREFER_EXISTING_COMPONENT, make_issue,
     node_location,
@@ -166,7 +167,11 @@ pub(super) fn run_lint_duplicates(
     source_index: Option<&ProjectSourceIndex>,
     config: &LintConfig,
     max_nodes: usize,
+    scope: Option<&LintScope>,
 ) -> Vec<LintIssue> {
+    let in_scope = |copy: &CandidateRoot<'_>| {
+        scope.is_none_or(|scope| scope.covers(copy.occ_id, copy.source_id.as_str()))
+    };
     let run_prefer = config.is_rule_enabled(RULE_PREFER_EXISTING_COMPONENT);
     let run_dup = config.is_rule_enabled(RULE_NO_DUPLICATE_SUBTREE);
     if !run_prefer && !run_dup {
@@ -297,7 +302,7 @@ pub(super) fn run_lint_duplicates(
                             } else {
                                 format!(" with {} override(s)", overrides.len())
                             };
-                            issues.push(make_issue(
+                            issues.extend(in_scope(cand).then(|| make_issue(
                                 RULE_PREFER_EXISTING_COMPONENT,
                                 LintSeverity::Error,
                                 Some(cand.source_id),
@@ -310,7 +315,7 @@ pub(super) fn run_lint_duplicates(
                                 Some(format!(
                                     "Replace with `instance` of `{qualified}`{ov_note}"
                                 )),
-                            ));
+                            )));
                             cand_arena.collect_descendants(cand.node_idx, &mut covered);
                             matched_eligible = true;
                             break;
@@ -323,7 +328,7 @@ pub(super) fn run_lint_duplicates(
                     }
                 }
                 if !matched_eligible && let Some((qualified, reason)) = first_ineligible {
-                    issues.push(make_issue(
+                    issues.extend(in_scope(cand).then(|| make_issue(
                         RULE_PREFER_EXISTING_COMPONENT,
                         LintSeverity::Info,
                         Some(cand.source_id),
@@ -334,7 +339,7 @@ pub(super) fn run_lint_duplicates(
                             cand_root_node.name
                         ),
                         Some("Refactor shared parts manually or extend the component contract".to_owned()),
-                    ));
+                    )));
                 }
             }
 
@@ -350,7 +355,7 @@ pub(super) fn run_lint_duplicates(
                 if let OverrideEligibility::Ineligible { reason } =
                     check_arena_eligibility(comp_arena, 0, cand_arena, cand.node_idx)
                 {
-                    issues.push(make_issue(
+                    issues.extend(in_scope(cand).then(|| make_issue(
                         RULE_PREFER_EXISTING_COMPONENT,
                         LintSeverity::Info,
                         Some(cand.source_id),
@@ -361,7 +366,7 @@ pub(super) fn run_lint_duplicates(
                             cand_root_node.name
                         ),
                         Some("Review whether shared styling can be aligned manually".to_owned()),
-                    ));
+                    )));
                 }
             }
         }
@@ -463,21 +468,24 @@ pub(super) fn run_lint_duplicates(
                 })
                 .collect();
 
-            issues.push(make_issue(
-                RULE_NO_DUPLICATE_SUBTREE,
-                severity,
-                Some(tmpl.source_id),
-                doc,
-                source_index,
-                format!(
-                    "Duplicate {}-node subtree `{}` appears {} times {scope_label} at [{}]",
-                    tmpl.node_count,
-                    tmpl_node.name,
-                    active.len(),
-                    locations.join(", ")
-                ),
-                Some(fix_hint),
-            ));
+            let any_in_scope = active.iter().any(|&member| in_scope(&candidates[member]));
+            issues.extend(any_in_scope.then(|| {
+                make_issue(
+                    RULE_NO_DUPLICATE_SUBTREE,
+                    severity,
+                    Some(tmpl.source_id),
+                    doc,
+                    source_index,
+                    format!(
+                        "Duplicate {}-node subtree `{}` appears {} times {scope_label} at [{}]",
+                        tmpl.node_count,
+                        tmpl_node.name,
+                        active.len(),
+                        locations.join(", ")
+                    ),
+                    Some(fix_hint),
+                )
+            }));
 
             for &member_idx in &active {
                 let member = &candidates[member_idx];

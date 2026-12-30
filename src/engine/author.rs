@@ -20,6 +20,7 @@ use crate::lint::autofix::apply_fix_plan_to_modules;
 use crate::lint::rules::detect_overlaps_scoped_with_limits;
 use crate::lint::{
     LintConfig, LintReport, apply_fix_plan, generate_fix_plan_with_config, lint_view,
+    lint_view_scoped,
 };
 use crate::split_io::split_import::{
     plan_single_file_import_with_budget, split_import_with_budget,
@@ -31,7 +32,9 @@ use crate::variables::{
     TokenExportFormat, enumerate_mode_matrices, export_tokens_with_overlay, resolve_tokens,
 };
 
-use super::filter::{collect_overlap_scope_occurrence_ids, resolve_split_project_node_id};
+use super::filter::{
+    collect_overlap_scope_occurrence_ids, lint_scope, resolve_split_project_node_id,
+};
 use super::format::format_loaded_module;
 use super::load::{is_fig_path, parse_mode_for_validation};
 use super::{
@@ -804,7 +807,7 @@ impl DesignEngine {
         base_overlay: Option<&ThemeOverlay>,
         base_theme_sha256: Option<&str>,
         opts: &MatrixSweepOptions,
-        overlap_scope_node_id: Option<&str>,
+        scope_node_id: Option<&str>,
         budget: &RequestMemoryBudget,
         limits: &DesignLimits,
     ) -> DesignResult<MatrixSweepReport> {
@@ -917,16 +920,29 @@ impl DesignEngine {
                 } else {
                     (None, Vec::new())
                 };
-                let lint = lint_config.as_ref().map(|cfg| {
-                    lint_view(&linked.document, &resolved, Some(&linked.source_index), cfg)
-                });
+                let lint = match lint_config.as_ref() {
+                    Some(cfg) => {
+                        let scope = match scope_node_id {
+                            Some(raw) => Some(lint_scope(&linked.document, &resolved, raw)?),
+                            None => None,
+                        };
+                        Some(lint_view_scoped(
+                            &linked.document,
+                            &resolved,
+                            Some(&linked.source_index),
+                            cfg,
+                            scope.as_ref(),
+                        ))
+                    }
+                    None => None,
+                };
                 let overlaps = if opts.check_overlaps {
                     let mut overlap_cfg = lint_config.clone().unwrap_or_default();
                     if lint_config.is_none() {
                         overlap_cfg.max_overlap_checks = effective_limits.max_overlap_checks;
                         overlap_cfg.max_overlap_reports = effective_limits.max_overlap_reports;
                     }
-                    let scope_keys = match overlap_scope_node_id {
+                    let scope_keys = match scope_node_id {
                         Some(target_raw) => Some(collect_overlap_scope_occurrence_ids(
                             &linked.document,
                             &resolved,

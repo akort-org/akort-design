@@ -12,16 +12,16 @@ use crate::ir::{
 };
 use crate::limits::RequestMemoryBudget;
 use crate::lint::rules::detect_overlaps_scoped_with_limits;
-use crate::lint::{LintConfig, LintPreset, LintReport, OverlapAnalysis, lint_view};
+use crate::lint::{LintConfig, LintPreset, LintReport, OverlapAnalysis, lint_view_scoped};
 use crate::raster::{DiffBounds, diff_rgba_with_bounds_precharged};
 use crate::scene::emit_metadata_xml_with_limits;
 use crate::traits::DesignService;
 use crate::variables::resolve::get_variable_defs_mcp_with_limits;
 
 use super::filter::{
-    collect_overlap_scope_occurrence_ids, collect_subtree_filter_keys, encode_mcp_png_block,
-    filter_lint_report, parse_lint_preset, parse_mode_string_for_doc, parse_viewport_size_str,
-    resolve_metadata_root_id, validate_render_request,
+    collect_overlap_scope_occurrence_ids, encode_mcp_png_block, lint_scope, parse_lint_preset,
+    parse_mode_string_for_doc, parse_viewport_size_str, resolve_metadata_root_id,
+    validate_render_request,
 };
 use super::{
     DesignEngine, DiffPixelInputs, ListCacheMode, MatrixSweepCell, MatrixSweepOptions,
@@ -87,36 +87,15 @@ impl DesignEngine {
                     check_overlaps: false,
                     compile_fig: false,
                 };
-                let mut report = self.sweep_matrix_for_linked_with_limits(
+                let report = self.sweep_matrix_for_linked_with_limits(
                     &linked,
                     eff_overlay.as_ref(),
                     theme_sha256.as_deref(),
                     &sweep_opts,
-                    None,
+                    node_id,
                     &effective_budget,
                     &peek.effective_limits,
                 )?;
-                if let Some(target_raw) = node_id {
-                    let resolved_base = self.resolve_linked_view_with_limits(
-                        &linked.document,
-                        None,
-                        None,
-                        &peek.effective_limits,
-                    )?;
-                    let lint_keys =
-                        collect_subtree_filter_keys(&linked.document, &resolved_base, target_raw)?;
-                    let overlap_keys = collect_overlap_scope_occurrence_ids(
-                        &linked.document,
-                        &resolved_base,
-                        target_raw,
-                    )?;
-                    for cell in &mut report.cells {
-                        if let Some(lint) = &mut cell.lint {
-                            filter_lint_report(lint, &lint_keys, &overlap_keys);
-                        }
-                    }
-                }
-
                 let mut total_errors = 0usize;
                 let mut total_warnings = 0usize;
                 let mut total_info = 0usize;
@@ -154,19 +133,17 @@ impl DesignEngine {
                 None,
                 &peek.effective_limits,
             )?;
-            let mut lint = lint_view(
+            let scope = match node_id {
+                Some(raw) => Some(lint_scope(&linked.document, &resolved, raw)?),
+                None => None,
+            };
+            let lint = lint_view_scoped(
                 &linked.document,
                 &resolved,
                 Some(&linked.source_index),
                 &lint_config,
+                scope.as_ref(),
             );
-            if let Some(target_raw) = node_id {
-                let lint_keys =
-                    collect_subtree_filter_keys(&linked.document, &resolved, target_raw)?;
-                let overlap_keys =
-                    collect_overlap_scope_occurrence_ids(&linked.document, &resolved, target_raw)?;
-                filter_lint_report(&mut lint, &lint_keys, &overlap_keys);
-            }
             let summary = format!(
                 "Lint `{file}`: {} error(s), {} warning(s), {} info",
                 lint.error_count, lint.warning_count, lint.info_count

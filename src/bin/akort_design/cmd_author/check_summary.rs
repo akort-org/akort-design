@@ -12,8 +12,13 @@ const EXAMPLES: usize = 2;
 /// Overlapping pairs under one parent from which one line stands for all of them.
 const GROUPED_PAIRS: usize = 3;
 
-/// Correctness findings with crowded overlaps grouped, then the style hints per rule; `show_all` lists all one by one.
-pub(super) fn findings_report(report: &LintReport, show_all: bool, all_command: &str) -> String {
+/// Validation and correctness findings with crowded overlaps grouped, then the style hints per rule; `show_all` lists all one by one.
+pub(super) fn findings_report(
+    validation: &[LintIssue],
+    report: &LintReport,
+    show_all: bool,
+    all_command: &str,
+) -> String {
     // A style finding that fails the run, as with `--preset strict`, is never only counted.
     let is_hint =
         |issue: &LintIssue| is_style_rule(&issue.rule) && issue.severity != LintSeverity::Error;
@@ -23,6 +28,9 @@ pub(super) fn findings_report(report: &LintReport, show_all: bool, all_command: 
         .flat_map(|group| group.issues.iter().map(move |&at| (at, group)))
         .collect();
     let mut out = String::new();
+    for issue in validation {
+        write_issue(&mut out, issue);
+    }
     for (at, issue) in report.issues.iter().enumerate() {
         match group_of.get(&at) {
             Some(group) if group.issues[0] == at => write_group(&mut out, report, group),
@@ -178,7 +186,7 @@ mod tests {
     }
 
     fn lines(report: &LintReport, show_all: bool) -> Vec<String> {
-        let text = findings_report(report, show_all, "LINT");
+        let text = findings_report(&[], report, show_all, "LINT");
         text.lines().map(|line| line.trim().to_owned()).collect()
     }
 

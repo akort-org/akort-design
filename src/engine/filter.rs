@@ -4,11 +4,11 @@ use base64::Engine as _;
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    AkDesignDocument, CapabilityDiagnostic, LintSeverity, McpContentBlock, NodeId, OccurrenceId,
-    ResolvedView, SplitProject, ThemeOverlay, ViewportSpec,
+    AkDesignDocument, CapabilityDiagnostic, McpContentBlock, NodeId, OccurrenceId, ResolvedView,
+    SplitProject, ThemeOverlay, ViewportSpec,
 };
 use crate::limits::DesignLimits;
-use crate::lint::{LintPreset, LintReport, OverlapAnalysis};
+use crate::lint::{LintPreset, LintScope};
 use crate::raster::frame::{DrawnFrame, FrameHead, FrameTap};
 use crate::raster::{PixelLimit, RasterOptions, Rasterizer, pixel_limit};
 use crate::scene::subtree_ids;
@@ -260,57 +260,55 @@ pub(super) fn build_parity_overlay(
     }))
 }
 
-pub(super) fn collect_subtree_filter_keys(
+/// What a lint of the node, page or occurrence `raw_id` covers.
+pub(super) fn lint_scope(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
     raw_id: &str,
-) -> DesignResult<BTreeSet<String>> {
+) -> DesignResult<LintScope> {
     let target_id = resolve_target_node_id(doc, resolved, raw_id)?;
-    let mut keys = BTreeSet::new();
-    keys.insert(raw_id.to_owned());
-    keys.insert(target_id.0.clone());
-
-    let mut node_ids = BTreeSet::new();
-    if let Some(page) = doc.pages.iter().find(|p| p.id == target_id) {
-        for root_child in &page.root_children {
-            if doc.nodes.contains_key(root_child) {
-                for nid in subtree_ids(doc, root_child)? {
-                    node_ids.insert(nid);
-                }
-            }
+    let mut nodes = BTreeSet::new();
+    let mut add_subtree = |id: &NodeId| -> DesignResult<()> {
+        let subtree = subtree_ids(doc, id)?;
+        nodes.extend(subtree.into_iter().map(|id| id.as_str().to_owned()));
+        Ok(())
+    };
+    let occurrences = if let Some(page) = doc.pages.iter().find(|p| p.id == target_id) {
+        let children = page.root_children.iter();
+        for child in children.filter(|child| doc.nodes.contains_key(*child)) {
+            add_subtree(child)?;
         }
+        collect_overlap_scope_occurrence_ids(doc, resolved, raw_id)?
     } else if doc.nodes.contains_key(&target_id) {
-        for nid in subtree_ids(doc, &target_id)? {
-            node_ids.insert(nid);
-        }
-    }
+        add_subtree(&target_id)?;
+        let instances = resolved.instances.iter();
+        let shown = instances.filter(|(_, inst)| inst.source_node_id == target_id);
+        with_descendants(resolved, shown.map(|(occ, _)| occ.clone()).collect())
+    } else {
+        // An occurrence such as `screen/card/title`, which is no node of the document.
+        with_descendants(resolved, vec![OccurrenceId::new(raw_id)])
+    };
+    Ok(LintScope { occurrences, nodes })
+}
 
-    for nid in &node_ids {
-        keys.insert(nid.0.clone());
-        if let Some(node) = doc.nodes.get(nid)
-            && let Some(sid) = &node.source_id
-        {
-            keys.insert(sid.as_str().to_owned());
-        }
-    }
-
-    let prefix = format!("{raw_id}/");
+/// `roots` and every occurrence below them.
+fn with_descendants(resolved: &ResolvedView, roots: Vec<OccurrenceId>) -> BTreeSet<String> {
+    let mut children_by_parent: BTreeMap<&OccurrenceId, Vec<&OccurrenceId>> = BTreeMap::new();
     for (occ_id, inst) in &resolved.instances {
-        if node_ids.contains(&inst.source_node_id)
-            || occ_id.as_str() == raw_id
-            || occ_id.as_str().starts_with(&prefix)
-        {
-            keys.insert(occ_id.as_str().to_owned());
-            keys.insert(inst.source_node_id.0.clone());
-            // Findings on what an instance inherits name the component that states it.
-            keys.extend(inst.component_id.iter().map(|id| id.0.clone()));
-            if let Some(sid) = &inst.effective_node.source_id {
-                keys.insert(sid.as_str().to_owned());
-            }
+        if let Some(parent) = inst.parent.as_ref() {
+            children_by_parent.entry(parent).or_default().push(occ_id);
         }
     }
-
-    Ok(keys)
+    let mut keys = BTreeSet::new();
+    let mut stack = roots;
+    while let Some(occ) = stack.pop() {
+        if !keys.insert(occ.as_str().to_owned()) {
+            continue;
+        }
+        let children = children_by_parent.get(&occ).into_iter().flatten();
+        stack.extend(children.map(|child| (*child).clone()));
+    }
+    keys
 }
 
 pub(super) fn collect_overlap_scope_occurrence_ids(
@@ -318,13 +316,6 @@ pub(super) fn collect_overlap_scope_occurrence_ids(
     resolved: &ResolvedView,
     raw_id: &str,
 ) -> DesignResult<BTreeSet<String>> {
-    let mut children_by_parent: BTreeMap<&OccurrenceId, Vec<&OccurrenceId>> = BTreeMap::new();
-    for (occ_id, inst) in &resolved.instances {
-        if let Some(parent) = inst.parent.as_ref() {
-            children_by_parent.entry(parent).or_default().push(occ_id);
-        }
-    }
-
     let mut root_occs: Vec<OccurrenceId> = Vec::new();
     let direct_occ = OccurrenceId::new(raw_id);
     if resolved.instances.contains_key(&direct_occ) {
@@ -390,58 +381,7 @@ pub(super) fn collect_overlap_scope_occurrence_ids(
         return Ok(BTreeSet::new());
     }
 
-    let mut keys = BTreeSet::new();
-    let mut stack = root_occs;
-    while let Some(occ) = stack.pop() {
-        if !keys.insert(occ.as_str().to_owned()) {
-            continue;
-        }
-        if let Some(children) = children_by_parent.get(&occ) {
-            for child in children {
-                if !keys.contains(child.as_str()) {
-                    stack.push((*child).clone());
-                }
-            }
-        }
-    }
-
-    Ok(keys)
-}
-
-pub(super) fn filter_lint_report(
-    report: &mut LintReport,
-    lint_keys: &BTreeSet<String>,
-    overlap_keys: &BTreeSet<String>,
-) {
-    report.issues.retain(|issue| {
-        issue
-            .node_id
-            .as_deref()
-            .is_some_and(|nid| lint_keys.contains(nid))
-    });
-    // Their positions point into the unfiltered issues.
-    report.overlap_groups.clear();
-    filter_overlap_analysis(&mut report.overlaps, overlap_keys);
-
-    let mut errors = 0usize;
-    let mut warnings = 0usize;
-    let mut infos = 0usize;
-    for issue in &report.issues {
-        match issue.severity {
-            LintSeverity::Error => errors += 1,
-            LintSeverity::Warning => warnings += 1,
-            LintSeverity::Info => infos += 1,
-        }
-    }
-    report.error_count = errors;
-    report.warning_count = warnings;
-    report.info_count = infos;
-}
-
-fn filter_overlap_analysis(overlaps: &mut OverlapAnalysis, keys: &BTreeSet<String>) {
-    overlaps
-        .reports
-        .retain(|r| keys.contains(r.a.as_str()) || keys.contains(r.b.as_str()));
+    Ok(with_descendants(resolved, root_occs))
 }
 
 pub(super) fn encode_mcp_png_block(

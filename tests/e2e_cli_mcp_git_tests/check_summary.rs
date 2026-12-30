@@ -163,3 +163,26 @@ fn a_cut_overlap_check_says_that_its_counts_are_minimums() {
         assert!(text.contains("counts are minimums"), "{text}");
     }
 }
+
+#[test]
+fn check_prints_and_counts_validation_warnings() {
+    let dir = TempDir::new().expect("tempdir");
+    let source = CLEAN.replace("size=16", "size=16 link-to=\"missing\"");
+    write_file(dir.path(), "d.akdesign", source.as_bytes());
+    let root = dir.path().to_str().expect("UTF-8 root");
+    let json = run_akort_ok(&["--root", root, "--json", "check", "d.akdesign"]).stdout;
+    let report: Value = serde_json::from_str(&json).expect("JSON");
+    assert_eq!(
+        report["validation_issues"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(report["lint"]["warning_count"], 0);
+    let text = run_akort_ok(&["--root", root, "check", "d.akdesign"]).stdout;
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert_eq!(lines[0], "OK `d.akdesign`: 0 errors, 1 warnings, 0 info");
+    assert!(
+        lines[1].starts_with("[link-target-missing] Warning: "),
+        "{text}"
+    );
+}

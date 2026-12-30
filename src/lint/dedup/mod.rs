@@ -11,6 +11,7 @@ use crate::ir::{
     ResolvedView,
 };
 use crate::limits::{DesignLimits, MAX_NODES};
+use crate::lint::LintScope;
 use crate::lint::rules::LintConfig;
 
 pub use eligibility::{OverrideEligibility, check_override_eligibility};
@@ -408,13 +409,19 @@ pub fn lint_duplicates(
     source_index: Option<&ProjectSourceIndex>,
     config: &LintConfig,
 ) -> Vec<LintIssue> {
-    lint_duplicates_with_limits(
-        doc,
-        resolved,
-        source_index,
-        config,
-        &DesignLimits::default(),
-    )
+    lint_duplicates_scoped(doc, resolved, source_index, config, None)
+}
+
+/// [`lint_duplicates`], keeping only findings with a copy inside `scope`.
+pub(crate) fn lint_duplicates_scoped(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    source_index: Option<&ProjectSourceIndex>,
+    config: &LintConfig,
+    scope: Option<&LintScope>,
+) -> Vec<LintIssue> {
+    let max_nodes = DesignLimits::default().clamped_to_hard_ceilings().max_nodes;
+    match_components::run_lint_duplicates(doc, resolved, source_index, config, max_nodes, scope)
 }
 
 pub fn lint_duplicates_with_limits(
@@ -425,5 +432,12 @@ pub fn lint_duplicates_with_limits(
     limits: &DesignLimits,
 ) -> Vec<LintIssue> {
     let limits = limits.clamped_to_hard_ceilings();
-    match_components::run_lint_duplicates(doc, resolved, source_index, config, limits.max_nodes)
+    match_components::run_lint_duplicates(
+        doc,
+        resolved,
+        source_index,
+        config,
+        limits.max_nodes,
+        None,
+    )
 }

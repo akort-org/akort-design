@@ -13,11 +13,13 @@ pub mod contrast;
 pub mod dedup;
 pub mod rules;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
-use crate::ir::{AkDesignDocument, LintIssue, LintSeverity, ProjectSourceIndex, ResolvedView};
+use crate::ir::{
+    AkDesignDocument, LintIssue, LintSeverity, OccurrenceId, ProjectSourceIndex, ResolvedView,
+};
 
 pub use autofix::{apply_fix_plan, generate_fix_plan, generate_fix_plan_with_config};
 pub use contrast::{
@@ -78,6 +80,33 @@ impl LintReport {
     }
 }
 
+/// The part of a view that a lint of one node covers.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct LintScope {
+    /// Occurrences of the node and of everything below them.
+    pub(crate) occurrences: BTreeSet<String>,
+    /// The node and everything written below it.
+    pub(crate) nodes: BTreeSet<String>,
+}
+
+impl LintScope {
+    /// Whether a finding about `node` on `occ` belongs to the scope.
+    pub(crate) fn covers(&self, occ: &OccurrenceId, node: &str) -> bool {
+        self.occurrences.contains(occ.as_str()) || self.nodes.contains(node)
+    }
+
+    /// The nodes whose stated input the scope shows, for findings without an occurrence.
+    fn shown_nodes(&self, resolved: &ResolvedView) -> BTreeSet<String> {
+        let mut out = self.nodes.clone();
+        let instances = resolved.instances.iter();
+        for (_, inst) in instances.filter(|(occ, _)| self.occurrences.contains(occ.as_str())) {
+            out.insert(inst.source_node_id.as_str().to_owned());
+            out.extend(inst.component_id.iter().map(|id| id.as_str().to_owned()));
+        }
+        out
+    }
+}
+
 /// Evaluates all enabled lint rules and duplicate-subtree checks against a resolved view.
 ///
 /// Uses `source_index` when available to attach file paths and line numbers to reported issues.
@@ -89,14 +118,31 @@ pub fn lint_view(
     source_index: Option<&ProjectSourceIndex>,
     config: &LintConfig,
 ) -> LintReport {
-    let (mut issues, overlaps) = rules::run_rules(doc, resolved, source_index, config);
-    issues.extend(dedup::lint_duplicates(doc, resolved, source_index, config));
-    issues.extend(rules::ignored_input_issues(
+    lint_view_scoped(doc, resolved, source_index, config, None)
+}
+
+/// [`lint_view`] of `scope` only, applied before findings are joined and counted.
+pub(crate) fn lint_view_scoped(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    source_index: Option<&ProjectSourceIndex>,
+    config: &LintConfig,
+    scope: Option<&LintScope>,
+) -> LintReport {
+    let (mut issues, overlaps) = rules::run_rules(doc, resolved, source_index, config, scope);
+    issues.extend(dedup::lint_duplicates_scoped(
         doc,
         resolved,
         source_index,
         config,
+        scope,
     ));
+    let mut ignored = rules::ignored_input_issues(doc, resolved, source_index, config);
+    if let Some(scope) = scope {
+        let shown = scope.shown_nodes(resolved);
+        ignored.retain(|issue| issue.node_id.as_ref().is_some_and(|id| shown.contains(id)));
+    }
+    issues.extend(ignored);
 
     issues.sort_by(|a, b| {
         a.severity

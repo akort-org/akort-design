@@ -21,7 +21,7 @@ use akort_design::assets::ValidationMode;
 use akort_design::engine::{CommitReport, DesignEngine, MatrixSweepOptions};
 use akort_design::error::{DesignError, DesignResult};
 use akort_design::fs::{FileSection, JailedFs};
-use akort_design::ir::{CompiledFigArtifact, ThemeOverlay, ViewportSpec};
+use akort_design::ir::{CompiledFigArtifact, LintSeverity, ThemeOverlay, ViewportSpec};
 use akort_design::limits::DesignLimits;
 use akort_design::lint::{LintConfig, LintPreset};
 use akort_design::variables::TokenExportFormat;
@@ -101,12 +101,15 @@ fn run_check(cmd: &ParsedCmd) -> DesignResult<u8> {
             profile.as_ref(),
         )?;
     } else {
+        let validation = &r.validation.issues;
+        let count = |severity| validation.iter().filter(|i| i.severity == severity).count();
         println!(
             "OK `{rel}`: 0 errors, {} warnings, {} info",
-            r.lint.warning_count, r.lint.info_count
+            r.lint.warning_count + count(LintSeverity::Warning),
+            r.lint.info_count + count(LintSeverity::Info)
         );
         let lint = lint_command(cmd, None);
-        print!("{}", findings_report(&r.lint, false, &lint));
+        print!("{}", findings_report(validation, &r.lint, false, &lint));
     }
     Ok(0)
 }
@@ -413,7 +416,7 @@ fn run_lint(cmd: &ParsedCmd) -> DesignResult<u8> {
         print_json(&r)?;
     } else {
         let command = lint_command(cmd, cmd.opt("--preset"));
-        print!("{}", findings_report(&r, cmd.has("--all"), &command));
+        print!("{}", findings_report(&[], &r, cmd.has("--all"), &command));
         println!(
             "Lint `{rel}`: {} error(s), {} warning(s), {} info",
             r.error_count, r.warning_count, r.info_count

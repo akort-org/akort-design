@@ -259,3 +259,51 @@ fn lint_scoped_to_an_instance_keeps_what_it_inherits() {
     assert_eq!(issue.node_id.as_deref(), Some("chip"));
     assert!(radius.next().is_none(), "nothing outside the instance");
 }
+
+#[test]
+fn a_partly_overridden_value_stays_one_finding_of_its_source() {
+    let components = r##"
+    component "Chip" id="chip" x=0 y=0 w=61.5 h=60.5 radius=[13, 13, 13, 13] layout=row p=9 {
+      rect "Dot" id="chip.dot" w=20 h=20 fill=#000000
+    }"##;
+    let screen = r#"
+      instance "Height" id="use.h" component="chip" x=10 y=10 h=60 pl=8
+      instance "Width" id="use.w" component="chip" x=10 y=100 w=60"#;
+    assert_eq!(
+        found(components, screen),
+        [
+            "consistent-radius chip: radius 13.0px is off the radius scale (3 occurrences)",
+            "consistent-spacing chip: has off-grid `padding` value 9.00px (expected multiple of 4px) (3 occurrences)",
+            "pixel-perfect chip: has fractional layout values: width=61.50, height=60.50 (3 occurrences)",
+        ]
+    );
+}
+
+#[test]
+fn a_fractional_token_is_reported_where_it_is_bound() {
+    let (_dir, engine) = {
+        let dir = TempDir::new().expect("tempdir");
+        let source = r##"design "D" version=1 {
+  tokens "Size" {
+    size chip = 61.5
+  }
+  page "Main" id="page.main" {
+    component "Chip" id="chip" x=0 y=0 w=$Size.chip h=60 {
+      rect "Dot" id="chip.dot" x=0 y=0 w=20 h=20 fill=#000000
+    }
+    artboard "Screen" id="screen" x=0 y=400 w=400 h=400 fill=#ffffff {
+      instance "A" id="use.a" component="chip" x=10 y=10
+      instance "B" id="use.b" component="chip" x=10 y=100
+    }
+  }
+}
+"##;
+        std::fs::write(dir.path().join(FILE), source).expect("write");
+        let engine = DesignEngine::new(dir.path()).expect("engine");
+        (dir, engine)
+    };
+    let issues = style_issues(&engine);
+    assert_eq!(issues.len(), 1, "{issues:?}");
+    assert_eq!(issues[0].node_id.as_deref(), Some("chip"));
+    assert!(issues[0].message.ends_with("width=61.50 (3 occurrences)"));
+}

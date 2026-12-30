@@ -1,8 +1,9 @@
 use crate::ir::binding::BindingField;
 use crate::ir::{
-    AkDesignDocument, BlendMode, LayoutMode, LintIssue, LintSeverity, NodeKind, ProjectSourceIndex,
-    ResolvedView, SharedStyle, SharedStyleKind, TextStyle,
+    AkDesignDocument, BlendMode, LayoutMode, LintIssue, LintSeverity, NodeKind, OccurrenceId,
+    ProjectSourceIndex, ResolvedView, SharedStyle, SharedStyleKind, TextStyle,
 };
+use crate::lint::LintScope;
 use crate::lint::contrast::ContrastRule;
 
 use super::{
@@ -10,7 +11,7 @@ use super::{
     RULE_MIN_TEXT_SIZE, RULE_NO_DETACHED_OPACITY, RULE_NO_EMPTY_FRAMES, RULE_NO_HARDCODED_COLORS,
     RULE_NO_HIDDEN_LAYERS, RULE_NO_OVERLAPPING_SIBLINGS, RULE_NO_PARENT_OVERFLOW,
     RULE_NO_PLACEHOLDER_NAMES, RULE_NO_REDUNDANT_GROUPS, RULE_NO_ZERO_SIZE, RULE_TOUCH_TARGET_SIZE,
-    RULE_WCAG_CONTRAST, StyleChecker, collect_color_tokens, compute_depths, detect_overlaps,
+    RULE_WCAG_CONTRAST, StyleChecker, collect_color_tokens, compute_depths, detect_overlaps_scoped,
     find_matching_color_token, find_matching_text_style, has_binding, has_text_color_binding,
     has_uncovered_text, has_visible_effects, has_visible_fills, has_visible_strokes,
     is_interactive_node, is_placeholder_name, make_issue, run_covers_text, sibling_overlap_issues,
@@ -21,8 +22,12 @@ pub(crate) fn run_rules(
     resolved: &ResolvedView,
     source_index: Option<&ProjectSourceIndex>,
     config: &LintConfig,
+    scope: Option<&LintScope>,
 ) -> (Vec<LintIssue>, OverlapAnalysis) {
     let mut issues = Vec::new();
+    // Where the issues of each occurrence start.
+    let mut starts: Vec<(usize, &OccurrenceId)> = Vec::new();
+    let mut style_values = Vec::new();
     let color_tokens = collect_color_tokens(resolved);
     let style = StyleChecker::new(doc, resolved, config);
     let text_styles: Vec<(&str, &SharedStyle, &TextStyle)> = doc
@@ -39,13 +44,14 @@ pub(crate) fn run_rules(
     let depths = compute_depths(resolved);
     let contrast_rule = ContrastRule::new(doc, resolved);
 
-    for (occ_id, inst) in &resolved.instances {
+    for (at, (occ_id, inst)) in resolved.instances.iter().enumerate() {
         let node = &inst.effective_node;
         let source_id = &inst.source_node_id;
         let is_doc_root = matches!(node.kind, NodeKind::Document | NodeKind::Canvas);
         if is_doc_root {
             continue;
         }
+        starts.push((issues.len(), occ_id));
 
         if config.is_rule_enabled(RULE_NO_HIDDEN_LAYERS) && !node.visible {
             issues.push(make_issue(
@@ -128,17 +134,11 @@ pub(crate) fn run_rules(
             .map(|bx| (bx.width, bx.height))
             .unwrap_or((node.width, node.height));
 
-        for finding in style.check(inst, layout_box) {
-            issues.push(make_issue(
-                finding.rule,
-                config.effective_severity(LintSeverity::Warning),
-                Some(&finding.node_id),
-                doc,
-                source_index,
-                finding.message,
-                Some(finding.hint),
-            ));
-        }
+        let values = style.check(inst, layout_box).into_iter();
+        let values = values.filter(|value| {
+            scope.is_none_or(|scope| scope.covers(occ_id, value.node_id().as_str()))
+        });
+        style_values.extend(values.map(|value| (at, value)));
 
         if config.is_rule_enabled(RULE_NO_ZERO_SIZE)
             && node.kind != NodeKind::Line
@@ -404,10 +404,26 @@ pub(crate) fn run_rules(
         }
     }
 
+    if let Some(scope) = scope {
+        keep_in_scope(&mut issues, &starts, scope);
+    }
+    for finding in style.findings(style_values) {
+        let issue = make_issue(
+            finding.rule,
+            config.effective_severity(LintSeverity::Warning),
+            Some(&finding.node_id),
+            doc,
+            source_index,
+            finding.message,
+            Some(finding.hint),
+        );
+        issues.extend(std::iter::repeat_n(issue, finding.occurrences));
+    }
+
     let check_overlaps = config.is_rule_enabled(RULE_NO_OVERLAPPING_SIBLINGS);
     let check_overflow = config.is_rule_enabled(RULE_NO_PARENT_OVERFLOW);
     let overlaps = if check_overlaps || check_overflow {
-        detect_overlaps(doc, resolved, config)
+        detect_overlaps_scoped(doc, resolved, config, scope.map(|scope| &scope.occurrences))
     } else {
         OverlapAnalysis::default()
     };
@@ -443,4 +459,25 @@ pub(crate) fn run_rules(
     }
 
     (issues, overlaps)
+}
+
+/// Drops the issues of occurrences outside `scope`; `starts` gives the first issue of each occurrence.
+fn keep_in_scope(
+    issues: &mut Vec<LintIssue>,
+    starts: &[(usize, &OccurrenceId)],
+    scope: &LintScope,
+) {
+    let mut starts = starts.iter().peekable();
+    let mut current = None;
+    let mut at = 0usize;
+    issues.retain(|issue| {
+        while let Some((_, occ)) = starts.next_if(|(start, _)| *start <= at) {
+            current = Some(*occ);
+        }
+        at += 1;
+        let node = issue.node_id.as_deref();
+        current
+            .zip(node)
+            .is_some_and(|(occ, node)| scope.covers(occ, node))
+    });
 }

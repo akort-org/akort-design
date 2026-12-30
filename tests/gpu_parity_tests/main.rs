@@ -1,6 +1,10 @@
 #![forbid(unsafe_code)]
 
 #[cfg(feature = "gpu")]
+#[allow(dead_code)]
+#[path = "../support/gradient_angle.rs"]
+mod angled;
+#[cfg(feature = "gpu")]
 mod backend_contract;
 #[cfg(feature = "gpu")]
 mod blend_cells;
@@ -22,6 +26,8 @@ mod glass_effect;
 mod glass_review;
 #[cfg(feature = "gpu")]
 mod glass_shapes;
+#[cfg(feature = "gpu")]
+mod gradient_angle;
 #[cfg(feature = "gpu")]
 mod large_edges;
 #[cfg(feature = "gpu")]

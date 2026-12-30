@@ -1,11 +1,14 @@
 #![forbid(unsafe_code)]
 
 mod alpha_and_strokes;
+#[path = "../support/gradient_angle.rs"]
+mod angled;
 mod budgets_limits;
 mod common;
 mod display_list_parity;
 mod effects_masks;
 mod figma_bytes;
+mod gradient_angle;
 mod gradients_blends;
 mod line_and_crop;
 mod paint_order;

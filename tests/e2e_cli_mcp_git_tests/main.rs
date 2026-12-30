@@ -6,6 +6,8 @@ mod check_summary;
 mod cli_mcp;
 mod font_emoji;
 mod git_recover;
+#[cfg(feature = "gpu")]
+mod gradient_angle;
 mod grouped_warnings;
 mod icons;
 mod id_agreement;
@@ -14,6 +16,9 @@ mod inspect;
 mod page_token_warning;
 mod png_compression;
 mod render_batch;
+#[cfg(feature = "gpu")]
+#[path = "../support/skip.rs"]
+mod skip;
 mod source_ext;
 mod sync_back;
 mod token_alpha;

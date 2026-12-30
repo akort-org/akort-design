@@ -32,6 +32,7 @@ pub fn is_style_rule(rule_id: &str) -> bool {
 
 const GRID_TOLERANCE: f32 = 1e-2;
 const SAME_VALUE: f32 = 1e-3;
+const MAX_RADIUS_SNAP_DISTANCE: f32 = 2.0;
 
 /// One automatic change to the authored node of a [`StyleFinding`].
 #[derive(Debug, Clone, PartialEq)]
@@ -539,27 +540,32 @@ impl<'a> StyleChecker<'a> {
         };
         let nearest = nearest_scale_value(radius, &self.config.radius_scale)
             .filter(|_| !self.is_on_radius_scale(radius));
-        let (message, text) = match (token, nearest) {
+        let snapped = nearest.filter(|&target| (radius - target).abs() <= MAX_RADIUS_SNAP_DISTANCE);
+        let (message, text) = match (token, snapped) {
             (Some((token, _)), _) => (
                 format!(
                     "Node `{name}` radius {radius:.1}px{corners} is unbound and matches token `{token}`"
                 ),
                 format!("Bind {label} to token `{token}`"),
             ),
-            (None, Some(nearest)) => (
+            (None, Some(target)) => (
                 format!("Node `{name}` radius {radius:.1}px{corners} is off the radius scale"),
-                format!("Snap {label} to nearest scale value {nearest:.0}px"),
+                format!("Snap {label} to nearest scale value {target:.0}px"),
+            ),
+            (None, None) if self.config.radius_scale.is_empty() => (
+                format!("Node `{name}` radius {radius:.1}px{corners} is off the radius scale"),
+                "Add a value to `radius_scale`, which is empty".to_owned(),
             ),
             (None, None) => (
                 format!("Node `{name}` radius {radius:.1}px{corners} is off the radius scale"),
-                "Add a value to `radius_scale`, which is empty".to_owned(),
+                format!("Add {radius}px to `radius_scale` or bind {label} to a radius token"),
             ),
         };
         (
             RULE_CONSISTENT_RADIUS,
             message,
             text,
-            flagged.fixes(nearest),
+            flagged.fixes(snapped),
         )
     }
 

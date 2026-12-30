@@ -7,6 +7,7 @@ mod dedup_merkle;
 mod ignored_input;
 mod manifest_lint;
 mod overlaps;
+mod radius_autofix;
 mod regressions;
 mod reuse;
 mod rules_contrast;

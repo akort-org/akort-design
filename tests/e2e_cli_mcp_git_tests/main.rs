@@ -12,6 +12,7 @@ mod import_gitignore;
 mod inspect;
 mod render_batch;
 mod source_ext;
+mod sync_back;
 
 use std::collections::BTreeMap;
 use std::fs;

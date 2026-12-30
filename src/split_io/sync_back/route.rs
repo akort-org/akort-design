@@ -9,8 +9,8 @@ use crate::ir::{
 };
 use crate::linker::strip_collection_prefix;
 use crate::source_path::{SOURCE_EXT, strip_source_ext};
-use crate::split_io::disambiguate_filename;
 use crate::split_io::split_import::ComponentPlaces;
+use crate::split_io::{declared_pages, disambiguate_filename};
 
 pub(super) struct ProjectIndex {
     pub node_id_to_module: BTreeMap<NodeId, String>,
@@ -163,7 +163,7 @@ pub(super) fn build_project_index(project: &SplitProject) -> ProjectIndex {
         if module.kind == ModuleKind::Page || rel_path.starts_with("pages/") {
             index.page_modules.push(rel_path.clone());
         }
-        for page in &module.document.pages {
+        for page in declared_pages(module) {
             index
                 .page_id_to_module
                 .entry(page.id.clone())

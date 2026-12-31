@@ -332,12 +332,31 @@ fn tight_budget_below_full_workers_renders_identical_blur_bytes() {
         ("backdrop-canvas", backdrop_dl(false)),
         ("backdrop-redrawn", backdrop_dl(true)),
     ] {
+        let full_session = crate::perf::ProfileSession::start("full-blur");
         let (full_bytes, full_peak) = render_with_budget(&dl, 64 * 1024 * 1024).expect(name);
+        let full_profile = full_session.finish();
+        assert!(
+            !full_profile
+                .notes
+                .iter()
+                .any(|n| n.code == "CpuBlurBudgetFallback"),
+            "{name}: unexpected CpuBlurBudgetFallback under generous budget: {:?}",
+            full_profile.notes
+        );
         // Strictly below the full-worker peak, forcing fewer workers (and/or direct show_tables or on-the-fly products).
         let tight_cap = full_peak - 32 * 1024;
+        let tight_session = crate::perf::ProfileSession::start("tight-blur");
         let (tight_bytes, tight_peak) = render_with_budget(&dl, tight_cap).unwrap_or_else(|err| {
             panic!("{name}: expected tight budget {tight_cap} (full {full_peak}) to fit: {err:?}")
         });
+        let tight_profile = tight_session.finish();
+        assert!(
+            tight_profile
+                .notes
+                .iter()
+                .any(|n| n.code == "CpuBlurBudgetFallback"),
+            "{name}: expected CpuBlurBudgetFallback profile note under tight budget"
+        );
         assert!(
             tight_peak < full_peak,
             "{name}: expected tight peak {tight_peak} < full peak {full_peak}"

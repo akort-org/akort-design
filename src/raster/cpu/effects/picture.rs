@@ -104,7 +104,16 @@ impl CpuTinySkiaBackend<'_> {
                 len += 1;
             }
         }
-        self.reserve_fitting(&candidates[..len])
+        let (opts, res) = self.reserve_fitting(&candidates[..len])?;
+        if opts.max_workers < top || (is_opaque && !opts.cache_products) {
+            crate::perf::note("CpuBlurBudgetFallback", || {
+                format!(
+                    "CPU blur scaled down under memory budget (workers {} -> {}, cache_products={})",
+                    top, opts.max_workers, opts.cache_products
+                )
+            });
+        }
+        Ok((opts, res))
     }
 
     /// Fills an empty layer at `view` with the commands `range` of `dl` as Figma blurs them, in its own pictures.
@@ -216,6 +225,21 @@ impl CpuTinySkiaBackend<'_> {
         candidates[len] = (0, 0);
         len += 1;
         let (workers, _rows_res) = self.reserve_fitting(&candidates[..len])?;
+        if workers < max_workers {
+            crate::perf::note("CpuBlurBudgetFallback", || {
+                if workers == 0 {
+                    format!(
+                        "CPU blur readout fell back to zero-heap direct evaluation under memory budget (wanted {} worker(s))",
+                        max_workers
+                    )
+                } else {
+                    format!(
+                        "CPU blur readout scaled down under memory budget (workers {} -> {})",
+                        max_workers, workers
+                    )
+                }
+            });
+        }
         if workers == 0 {
             show_tables_direct(
                 tables,

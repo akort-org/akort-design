@@ -19,6 +19,7 @@ use crate::ir::{
 };
 use crate::scene::tree::is_stroke_style_key;
 
+pub(crate) use bindings::resolve_occurrence_token_ref;
 pub use bindings::{
     effective_modes_for_node, resolve_document_bindings, resolve_document_bindings_with_limits,
     resolve_node_value, resolve_shared_style, resolve_token_ref, resolve_tokens,

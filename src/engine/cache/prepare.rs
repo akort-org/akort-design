@@ -182,7 +182,12 @@ fn should_populate_geometry(
             {
                 return true;
             }
-            if !is_inst_ancestor {
+            if !is_inst_ancestor
+                && !matches!(
+                    parent_exp.effective_node.kind,
+                    NodeKind::BooleanOperation | NodeKind::Group
+                )
+            {
                 break;
             }
             cur_parent = parent_exp.parent.as_ref();

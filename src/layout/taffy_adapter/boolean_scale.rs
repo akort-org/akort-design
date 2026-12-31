@@ -3,12 +3,13 @@
 use super::resolve_occ::{resolve_occurrence, resolve_occurrence_node};
 use super::style_map::is_auto_layout;
 use super::transforms::{is_resized, sanitize_coord, sanitize_non_neg};
+use crate::ir::binding::{BindingField, binding_covers_field, effective_binding};
 use crate::ir::{
     AkDesignDocument, Constraints, NodeId, NodeKind, NodeRecord, OccurrenceId, ResolvedView,
-    SizingMode, normalize_f32,
+    SizingMode, VariableValue, normalize_f32,
 };
 use crate::layout::bounds::{build_local_transform2d, transform_point_2d, transformed_rect_aabb};
-use crate::scene::tree::is_size_binding_field;
+use crate::variables::resolve::resolve_occurrence_token_ref;
 
 /// Entries of a rotation below this are zero, and factors this close (relatively) are equal.
 const TURN_EPSILON: f32 = 1e-4;
@@ -106,16 +107,42 @@ fn reference_size(
     let Some(shown) = resolved.instances.get(occ_id) else {
         return own;
     };
-    let Some(authored) = doc.nodes.get(&shown.source_node_id) else {
+    let Some(authored_node) = doc.nodes.get(&shown.source_node_id) else {
         return own;
     };
-    let authored = [authored.width, authored.height].map(sanitize_non_neg);
+    let authored = [authored_node.width, authored_node.height].map(sanitize_non_neg);
     let effective = [shown.effective_node.width, shown.effective_node.height];
+    let active_modes = if !resolved.active_modes.is_empty() {
+        &resolved.active_modes
+    } else {
+        &resolved.tokens.active_modes
+    };
+    let authored_bound = |field: BindingField| -> Option<f32> {
+        let token_ref = effective_binding(&authored_node.variable_bindings.fields, field)?;
+        match resolve_occurrence_token_ref(
+            doc,
+            occ_id,
+            &resolved.instances,
+            active_modes,
+            token_ref,
+        ) {
+            Ok(VariableValue::Float(value)) => {
+                let bound = sanitize_non_neg(value);
+                (bound > 0.0).then_some(bound)
+            }
+            _ => None,
+        }
+    };
+    let fields = [BindingField::Width, BindingField::Height];
     [0, 1].map(|axis| {
         if authored[axis] > 0.0 {
             authored[axis]
         } else if effective[axis] > 0.0 {
-            0.0
+            authored_bound(fields[axis]).unwrap_or(0.0)
+        } else if effective_binding(&shown.effective_node.variable_bindings.fields, fields[axis])
+            != effective_binding(&authored_node.variable_bindings.fields, fields[axis])
+        {
+            authored_bound(fields[axis]).unwrap_or(own[axis])
         } else {
             // Nothing but a variable states this side, so the operands were placed at its value.
             own[axis]
@@ -160,6 +187,20 @@ fn extent_of_children(
     extent
 }
 
+/// Whether `key` binds a width, height, size shorthand, or min/max size limit.
+fn is_size_or_limit_binding(key: &str) -> bool {
+    [
+        BindingField::Width,
+        BindingField::Height,
+        BindingField::MinWidth,
+        BindingField::MaxWidth,
+        BindingField::MinHeight,
+        BindingField::MaxHeight,
+    ]
+    .into_iter()
+    .any(|field| binding_covers_field(key, field))
+}
+
 /// Whether layout can give a boolean, or a group inside one, another size than it states; instance overrides aside.
 pub(crate) fn layout_may_resize(node: &NodeRecord, parent: Option<&NodeRecord>) -> bool {
     let limits = [
@@ -177,7 +218,7 @@ pub(crate) fn layout_may_resize(node: &NodeRecord, parent: Option<&NodeRecord>) 
             .variable_bindings
             .fields
             .keys()
-            .any(|key| is_size_binding_field(key))
+            .any(|key| is_size_or_limit_binding(key))
         || parent.is_some_and(is_auto_layout)
 }
 

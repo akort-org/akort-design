@@ -70,3 +70,39 @@ fn one_factor_is_exact_at_any_angle_and_two_are_a_skew() {
         assert!(!is_exact(&node, [4.0, 1.0]), "{rotation}");
     }
 }
+
+#[test]
+fn layout_may_resize_counts_min_max_and_size_bindings() {
+    for key in [
+        "width",
+        "WIDTH",
+        "height",
+        "HEIGHT",
+        "size",
+        "min_width",
+        "minWidth",
+        "MIN_WIDTH",
+        "max_width",
+        "maxWidth",
+        "MAX_WIDTH",
+        "min_height",
+        "minHeight",
+        "MIN_HEIGHT",
+        "max_height",
+        "maxHeight",
+        "MAX_HEIGHT",
+    ] {
+        let mut node = rect([0.0, 0.0, 40.0, 40.0], 0.0);
+        node.variable_bindings
+            .fields
+            .insert(key.to_owned(), "$limit".to_owned());
+        assert!(layout_may_resize(&node, None), "{key}");
+    }
+    for key in ["fill", "opacity", "padding", "corner_radius"] {
+        let mut node = rect([0.0, 0.0, 40.0, 40.0], 0.0);
+        node.variable_bindings
+            .fields
+            .insert(key.to_owned(), "$tok".to_owned());
+        assert!(!layout_may_resize(&node, None), "{key}");
+    }
+}

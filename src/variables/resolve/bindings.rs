@@ -89,6 +89,25 @@ pub fn resolve_token_ref(
     Ok(value)
 }
 
+pub(crate) fn resolve_occurrence_token_ref(
+    doc: &AkDesignDocument,
+    occ_id: &OccurrenceId,
+    instances: &BTreeMap<OccurrenceId, ExpandedInstance>,
+    active_modes: &BTreeMap<String, String>,
+    raw_ref: &str,
+) -> DesignResult<VariableValue> {
+    let overlay = (!active_modes.is_empty()).then(|| ThemeOverlay {
+        active_modes: active_modes.clone(),
+        ..ThemeOverlay::default()
+    });
+    let ctx = ResolveCtx::new(doc, overlay.as_ref())?;
+    let parent_map = build_parent_map(doc);
+    let modes =
+        effective_modes_for_occurrence(doc, occ_id, instances, overlay.as_ref(), &parent_map)?;
+    let (_, value) = ctx.resolve_token_ref_str(raw_ref, &modes)?;
+    Ok(value)
+}
+
 pub fn resolve_shared_style(
     doc: &AkDesignDocument,
     style_name: &str,

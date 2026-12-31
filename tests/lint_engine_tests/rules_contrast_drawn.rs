@@ -135,3 +135,39 @@ fn a_bound_layer_and_mask_beside_the_text_count_as_drawn() {
         assert_follows_the_token(DARK_ONLY, LIGHT_ONLY, &masked);
     }
 }
+
+#[test]
+fn nested_ancestors_with_outer_hidden_by_token_per_mode() {
+    let layers = format!(
+        "frame \"Outer\" id=\"outer\" x=0 y=0 w=300 h=120 visible=true {{\n      bind visible $shown\n      frame \"Inner\" id=\"inner\" x=10 y=10 w=280 h=100 visible=true {{\n        {}\n        text \"Second\" id=\"second\" x=10 y=40 size=14 color=#eeeeee\n      }}\n    }}",
+        text("", "")
+    );
+    let found = messages(LIGHT_ONLY, &layers, None);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().all(|m| !m.contains("[mode")), "{found:?}");
+    assert!(messages(LIGHT_ONLY, &layers, Some("dark")).is_empty());
+
+    let found = messages(DARK_ONLY, &layers, None);
+    assert_eq!(found.len(), 2, "{found:?}");
+    assert!(found.iter().all(|m| m.ends_with(DARK)), "{found:?}");
+    assert!(messages(DARK_ONLY, &layers, Some("light")).is_empty());
+}
+
+#[test]
+fn outside_stroke_bound_weight_reaches_over_text_in_other_mode() {
+    let token = "number border = 0 dark=40";
+    let layers = concat!(
+        "text \"Label\" id=\"label\" x=100 y=20 size=14 color=#111111\n",
+        "    rect \"Neighbour\" id=\"neighbour\" x=10 y=10 w=60 h=60 fill=#000000 {\n",
+        "      stroke #000000 weight=0 align=outside\n",
+        "      bind stroke_weight $border\n",
+        "    }",
+    );
+    let found = messages(token, layers, None);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].ends_with(DARK), "{found:?}");
+    assert!(messages(token, layers, Some("light")).is_empty());
+    let dark = messages(token, layers, Some("dark"));
+    assert_eq!(dark.len(), 1, "{dark:?}");
+    assert!(!dark[0].contains("[mode"), "{dark:?}");
+}

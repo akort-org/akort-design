@@ -304,3 +304,40 @@ fn another_mode_switches_the_whole_view_and_leaves_no_trace() {
         assert_eq!(view, before);
     }
 }
+
+#[test]
+fn scoped_lint_reports_fallback_even_when_outside_node_pins_that_mode() {
+    let tokens = "tokens \"Theme\" modes=[light, dark] default=light {
+    color ink = #111111
+    color paper = #ffffff dark=#eeeeee
+  }";
+    let layers = concat!(
+        "text \"Outside\" id=\"outside\" x=10 y=10 size=14 color=$ink mode=\"Theme:dark\"\n",
+        "    text \"Inside\" id=\"inside\" x=10 y=50 size=14 color=$ink",
+    );
+    let (_dir, engine) = engine_of(&[(FILE, &screen(tokens, "fill=$paper", layers))]);
+    let params = VerifyDesignParams::Lint {
+        node_id: Some("inside".to_owned()),
+        preset: None,
+        theme_mode: None,
+        all_modes: false,
+        all_viewports: false,
+        max_matrix: None,
+    };
+    let result = engine.verify_design(FILE, &params).expect("mcp lint");
+    let McpStructuredContent::VerifyLint(lint) = result.structured_content() else {
+        panic!("expected VerifyLint, got {:?}", result.structured_content());
+    };
+    let warnings: Vec<&str> = lint
+        .issues
+        .iter()
+        .filter(|i| i.rule == RULE_WCAG_CONTRAST)
+        .map(|i| i.message.as_str())
+        .collect();
+    assert!(
+        warnings
+            .iter()
+            .any(|m| m.contains("VariableModeFallback") && m.contains("[mode Theme=dark]")),
+        "expected dark-mode fallback warning inside scope, got {warnings:?}"
+    );
+}

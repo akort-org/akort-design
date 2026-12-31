@@ -6,7 +6,7 @@ use crate::ir::{
     PaintKind, ResolvedView, TextPaintSource, TextRun, TextStyle, VariableValue,
     node_text_paint_source, split_ref,
 };
-use crate::layout::{materialize_node_bindings, resolve_occurrence};
+use crate::layout::{materialize_node_bindings, resolve_occurrence_node};
 
 mod area;
 mod compose;
@@ -402,8 +402,15 @@ fn drawn_node<'a>(
     materialize_node_bindings(node, occ_id, inst.map(|own| &own.source_node_id), resolved)
 }
 
+#[cfg(test)]
+thread_local! {
+    static DRAWN_OPACITY_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The opacity that a layer is drawn with, zero for a hidden one.
 fn drawn_opacity(occ_id: &OccurrenceId, node: &NodeRecord, resolved: &ResolvedView) -> f32 {
+    #[cfg(test)]
+    DRAWN_OPACITY_EVALS.with(|count| count.set(count.get() + 1));
     let drawn = drawn_node(occ_id, node, resolved);
     if drawn.visible {
         drawn.opacity.clamp(0.0, 1.0)
@@ -424,12 +431,12 @@ pub fn has_visible_ancestor_chain(
 }
 
 /// Text of a component definition that paints nothing behind it: only an instance knows its backdrop.
-pub(crate) fn has_unknown_backdrop(
-    occ_id: &OccurrenceId,
+fn is_unknown_backdrop(
+    ancestors: &[(OccurrenceId, &NodeRecord)],
+    page_bg: Option<ColorRgba>,
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
 ) -> bool {
-    let (ancestors, page_bg) = collect_ancestors_and_backdrop(occ_id, doc, resolved);
     let outermost = ancestors
         .iter()
         .rev()
@@ -443,15 +450,14 @@ pub(crate) fn has_unknown_backdrop(
             .any(|(occ, node)| paints_backdrop(occ, node, doc, resolved))
 }
 
-/// Whether the renderers draw any fill of this node. Unlike `resolve_node_fill_stack` this counts
-/// every kind of paint and takes the opacity they use, where a bound colour's alpha replaces it.
+/// Whether the renderers draw any fill of this node without building its child list.
 fn paints_backdrop(
     occ_id: &OccurrenceId,
     node: &NodeRecord,
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
 ) -> bool {
-    let Some(drawn) = resolve_occurrence(doc, resolved, occ_id, &node.id) else {
+    let Some(drawn) = resolve_occurrence_node(doc, resolved, occ_id, &node.id) else {
         return true;
     };
     let token_alpha = |token: &Option<String>| {
@@ -461,11 +467,10 @@ fn paints_backdrop(
         color.map_or(0.0, |color| color.a)
     };
     // The renderers draw the asset of an image node that states no fills.
-    let is_bare_image = drawn.node.kind == NodeKind::Image
-        && drawn.node.fills.is_empty()
-        && drawn.node.image_asset.is_some();
+    let is_bare_image =
+        drawn.kind == NodeKind::Image && drawn.fills.is_empty() && drawn.image_asset.is_some();
     is_bare_image
-        || drawn.node.fills.iter().any(|paint| {
+        || drawn.fills.iter().any(|paint| {
             let inked = match &paint.kind {
                 PaintKind::Solid { color, token_ref } => {
                     color.a > 0.0 || token_alpha(token_ref) > 0.0

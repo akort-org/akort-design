@@ -228,10 +228,12 @@ impl<'a> Scene<'a> {
             for (position, &child) in children.order.iter().enumerate() {
                 self.layers[child].position = position;
             }
-            let Layer { inst, place, .. } = &self.layers[at];
+            let Layer {
+                occ, inst, place, ..
+            } = &self.layers[at];
             let [w, h] = place.size;
-            let node = &inst.effective_node;
-            let (x, y, w, h) = compute_transformed_render_bounds(node, place.world, w, h, &below);
+            let node = drawn_node(occ, &inst.effective_node, self.resolved);
+            let (x, y, w, h) = compute_transformed_render_bounds(&node, place.world, w, h, &below);
             self.layers[at].bounds = [x, y, x + w, y + h];
             self.layers[at].children = children;
         }

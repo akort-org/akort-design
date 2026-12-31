@@ -133,7 +133,7 @@ impl DesignEngine {
         if !doc.collections.iter().any(|own| has_choice(&own)) {
             return Ok(found);
         }
-        let known: BTreeSet<(String, String)> = view.diagnostics.iter().map(what_it_says).collect();
+        let known = scoped_diagnostics(&view.diagnostics, request.scope);
         let reachable = reachable_collections(doc, request.overlay)?;
         // One collection moves at a time, so k collections of m modes cost k*(m-1) passes, not the m^k of a matrix.
         for (key, col) in doc.collections.iter().filter(has_choice) {
@@ -248,23 +248,33 @@ fn what_it_says(diagnostic: &CapabilityDiagnostic) -> (String, String) {
     (diagnostic.code.clone(), diagnostic.message.clone())
 }
 
+/// Diagnostics of `scope`, without ignored-input ones that have lint rules of their own.
+fn scoped_diagnostics(
+    diagnostics: &[CapabilityDiagnostic],
+    scope: Option<&LintScope>,
+) -> BTreeSet<(String, String)> {
+    diagnostics
+        .iter()
+        .filter(|own| {
+            scope.is_none_or(|scope| {
+                own.node_id
+                    .as_deref()
+                    .is_some_and(|id| scope.covers(&OccurrenceId::new(id), id))
+            })
+        })
+        .filter(|own| IgnoredKind::from_code(&own.code).is_none())
+        .map(what_it_says)
+        .collect()
+}
+
 /// What `diagnostics` say about `scope` that the base view does not, once each.
-///
-/// Ignored input is left out, because it has lint rules of its own.
 fn new_diagnostics(
     diagnostics: &[CapabilityDiagnostic],
     known: &BTreeSet<(String, String)>,
     scope: Option<&LintScope>,
 ) -> BTreeSet<(String, String)> {
-    let is_covered = |own: &&CapabilityDiagnostic| {
-        scope.is_none_or(|scope| {
-            let node = own.node_id.as_deref();
-            node.is_some_and(|id| scope.covers(&OccurrenceId::new(id), id))
-        })
-    };
-    let own = diagnostics.iter().filter(is_covered);
-    own.filter(|own| IgnoredKind::from_code(&own.code).is_none())
-        .map(what_it_says)
+    scoped_diagnostics(diagnostics, scope)
+        .into_iter()
         .filter(|own| !known.contains(own))
         .collect()
 }

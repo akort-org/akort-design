@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
-    ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, ParsedModule, UseDecl,
-    is_file_reference,
+    ModuleKind, NodeId, NodeKind, NodeRecord, OverrideValue, ParsedModule, ProjectManifest,
+    UseDecl, is_file_reference,
 };
 use crate::split_io::token_refs::{
     edit_node_token_refs, edit_page_token_refs, edit_ref_base, page_token_refs,
@@ -13,6 +13,11 @@ use crate::split_io::{
 };
 
 pub(crate) const SYMBOL_ONLY_PAGE_ALIAS_PREFIX: &str = "ref_";
+
+/// A sync by v1.5.0 or older could leave `page_root_order` out; its aliases still tell which masters lie on a page.
+pub(crate) fn aliases_place_masters(manifest: &ProjectManifest, is_preserved: bool) -> bool {
+    is_preserved && manifest.page_root_order.is_empty()
+}
 
 pub(crate) fn qualify_token_ref(
     raw: &str,

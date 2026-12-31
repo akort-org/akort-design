@@ -212,3 +212,32 @@ fn a_split_import_draws_and_builds_the_same_page() {
         assert_eq!(old, render(split.path(), file, "cpu", &["--direct"]));
     }
 }
+
+/// v1.5.0 and older could leave the list of the roots out of the manifest.
+#[test]
+fn an_extract_in_a_project_without_a_list_puts_no_master_on_the_page() {
+    let source = "design \"D\" version=1 {\n  page \"Main\" id=\"main\" {\n    section \"Box\" id=\"box\" x=0 y=0 w=100 h=50 {\n      frame \"Shell\" id=\"shell\" x=10 y=5 w=80 h=40 fill=#ffffff {\n        frame \"Loose\" id=\"loose\" x=10 y=5 w=60 h=20 fill=#ff0000\n      }\n    }\n    rect \"R\" id=\"r\" x=0 y=0 w=10 h=10 fill=#0000ff\n  }\n}\n";
+    let (dir, split) = (TempDir::new().expect("dir"), TempDir::new().expect("dir"));
+    write_file(dir.path(), "d.akd", source.as_bytes());
+    built(dir.path(), "d.akd");
+    let fig = dir.path().join("built.fig");
+    let root = split.path();
+    run_akort_ok(&["import", utf8(&fig), "--split", "-o", utf8(root)]);
+    let manifest = fs::read_to_string(root.join("akdesign.toml")).expect("manifest");
+    let (kept, _) = manifest.split_once("[page_root_order]").expect("a list");
+    write_file(root, "akdesign.toml", kept.as_bytes());
+
+    let before = render(root, PAGE, "cpu", &[]);
+    let to = "components/loose-box.akd";
+    akort(
+        root,
+        &["extract", "loose", "--to", to, "--name", "LooseBox"],
+    );
+    let page = fs::read_to_string(root.join(PAGE)).expect("page");
+    assert!(page.contains("as ref_loose-box"), "{page}");
+    let doc = built(root, ".");
+    let roots = doc.pages[0].root_children.iter().map(|id| &doc.nodes[id]);
+    let kinds: Vec<NodeKind> = roots.map(|node| node.kind).collect();
+    assert_eq!(kinds, [NodeKind::Section, NodeKind::Rectangle]);
+    assert_eq!(render(root, PAGE, "cpu", &[]), before);
+}

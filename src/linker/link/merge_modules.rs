@@ -3,17 +3,17 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::error::{DesignError, DesignResult};
 use crate::ir::{
-    ModuleKind, NodeId, NodeKind, NodeRecord, PageMeta, SharedStyle, SourceSpan,
+    ModuleKind, NodeId, NodeKind, NodeRecord, PageMeta, SharedStyle, SourceSpan, UseDecl,
     VariableCollection, VariableType, VariableValue, authored_ref, join_ref, split_ref,
     split_scoped_id,
 };
 use crate::linker::graph::{LoadedModule, ProjectGraph, is_synthetic_default_page};
 use crate::linker::manifest::MANIFEST_FILE;
-use crate::split_io::split_import::SYMBOL_ONLY_PAGE_ALIAS_PREFIX;
+use crate::split_io::split_import::{SYMBOL_ONLY_PAGE_ALIAS_PREFIX, aliases_place_masters};
 
 use super::refs::{
     resolve_color_token_ref, resolve_token_ref_parts, rewrite_effect_tokens, rewrite_guide_tokens,
-    rewrite_paint_tokens, rewrite_text_style_tokens,
+    rewrite_paint_tokens, rewrite_text_style_tokens, try_find_component_in_module,
 };
 
 pub(super) fn merge_module_collections(
@@ -275,41 +275,61 @@ pub(super) fn assemble_pages(
         }
     }
 
-    let page_root_order = &graph.manifest.manifest.page_root_order;
-    // A sync by v1.5.0 or older could leave the list out; its aliases still tell which masters lie on the page.
-    let aliases_place_masters = page_root_order.is_empty() && graph.preservation.is_some();
-    for (rel_path, page) in &mut collected_pages {
-        let Some(page_mod) = graph.modules.get(rel_path) else {
-            continue;
-        };
-        if page_mod.kind != ModuleKind::Page {
-            continue;
-        }
-        let stated = StatedRoots::of_page(rel_path, page, page_root_order, nodes);
-        for use_decl in &page_mod.parsed.uses {
-            let Some(target_mod) = graph.modules.get(&use_decl.module_path) else {
-                continue;
-            };
-            if !matches!(target_mod.kind, ModuleKind::Screen | ModuleKind::Component)
-                || !packed_modules.contains(&use_decl.module_path)
-            {
-                continue;
-            }
-            for root_id in collect_packed_module_roots(target_mod, nodes) {
-                let lies_on_page = if target_mod.kind == ModuleKind::Screen {
-                    true
-                } else if aliases_place_masters {
-                    !use_decl.alias.starts_with(SYMBOL_ONLY_PAGE_ALIAS_PREFIX)
-                } else {
-                    stated
-                        .as_ref()
-                        .is_some_and(|stated| stated.rank(&root_id).is_some())
+    let manifest = &graph.manifest.manifest;
+    let page_root_order = &manifest.page_root_order;
+    if aliases_place_masters(manifest, graph.preservation.is_some()) {
+        // A page with an instance of a master takes it only when no page without one does.
+        for skips_instanced in [true, false] {
+            for (rel_path, page) in &mut collected_pages {
+                let Some(uses) = PageUses::of(rel_path, graph, packed_modules) else {
+                    continue;
                 };
-                if lies_on_page && claimed.insert(root_id.clone()) {
-                    page.root_children.push(root_id);
+                let instanced = if skips_instanced {
+                    collect_page_instanced_component_modules(
+                        rel_path,
+                        uses.page_mod,
+                        graph,
+                        alias_tables,
+                    )
+                } else {
+                    BTreeSet::new()
+                };
+                for (use_decl, target_mod) in uses.targets() {
+                    if target_mod.kind == ModuleKind::Component
+                        && (use_decl.alias.starts_with(SYMBOL_ONLY_PAGE_ALIAS_PREFIX)
+                            || instanced.contains(&use_decl.module_path))
+                    {
+                        continue;
+                    }
+                    for root_id in collect_packed_module_roots(target_mod, nodes) {
+                        if claimed.insert(root_id.clone()) {
+                            page.root_children.push(root_id);
+                        }
+                    }
                 }
             }
         }
+    } else {
+        for (rel_path, page) in &mut collected_pages {
+            let Some(uses) = PageUses::of(rel_path, graph, packed_modules) else {
+                continue;
+            };
+            let stated = StatedRoots::of_page(rel_path, page, page_root_order, nodes);
+            let is_stated =
+                |id: &NodeId| stated.as_ref().is_some_and(|list| list.rank(id).is_some());
+            for (_, target_mod) in uses.targets() {
+                for root_id in collect_packed_module_roots(target_mod, nodes) {
+                    let lies_on_page = target_mod.kind == ModuleKind::Screen || is_stated(&root_id);
+                    if lies_on_page && claimed.insert(root_id.clone()) {
+                        page.root_children.push(root_id);
+                    }
+                }
+            }
+        }
+    }
+
+    for (rel_path, page) in &mut collected_pages {
+        let stated = StatedRoots::of_page(rel_path, page, page_root_order, nodes);
         reorder_page_root_children(page, stated.as_ref(), nodes);
     }
 
@@ -374,6 +394,36 @@ pub(super) fn assemble_pages(
 
 fn is_parser_synthesized_order_key(key: &str) -> bool {
     key.len() == 6 && key.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The screens and components that a file in `pages/` imports.
+struct PageUses<'a> {
+    page_mod: &'a LoadedModule,
+    graph: &'a ProjectGraph,
+    packed_modules: &'a BTreeSet<String>,
+}
+
+impl<'a> PageUses<'a> {
+    fn of(
+        rel_path: &str,
+        graph: &'a ProjectGraph,
+        packed_modules: &'a BTreeSet<String>,
+    ) -> Option<Self> {
+        let page_mod = graph.modules.get(rel_path)?;
+        (page_mod.kind == ModuleKind::Page).then_some(Self {
+            page_mod,
+            graph,
+            packed_modules,
+        })
+    }
+
+    fn targets(&self) -> impl Iterator<Item = (&'a UseDecl, &'a LoadedModule)> {
+        let (graph, packed) = (self.graph, self.packed_modules);
+        let uses = self.page_mod.parsed.uses.iter();
+        uses.filter(|decl| packed.contains(&decl.module_path))
+            .filter_map(|decl| Some((decl, graph.modules.get(&decl.module_path)?)))
+            .filter(|(_, target)| matches!(target.kind, ModuleKind::Screen | ModuleKind::Component))
+    }
 }
 
 /// The roots that `page_root_order` in the manifest lists for one page.
@@ -445,6 +495,65 @@ fn reorder_page_root_children(
         indexed.sort_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(&b.1)));
         page.root_children = indexed.into_iter().map(|(_, _, id)| id).collect();
     }
+}
+
+fn collect_page_instanced_component_modules(
+    rel_path: &str,
+    page_mod: &LoadedModule,
+    graph: &ProjectGraph,
+    alias_tables: &BTreeMap<String, BTreeMap<String, String>>,
+) -> BTreeSet<String> {
+    let mod_aliases = alias_tables.get(rel_path);
+    let used_component_paths: Vec<&str> = page_mod
+        .parsed
+        .uses
+        .iter()
+        .filter_map(|u| {
+            graph
+                .modules
+                .get(&u.module_path)
+                .filter(|m| m.kind == ModuleKind::Component)
+                .map(|_| u.module_path.as_str())
+        })
+        .collect();
+
+    let mut instanced_targets: BTreeSet<String> = BTreeSet::new();
+    for node in page_mod.parsed.document.nodes.values() {
+        if node.kind != NodeKind::Instance {
+            continue;
+        }
+        let Some(comp_id) = &node.component_id else {
+            continue;
+        };
+        let raw = comp_id.as_str();
+        if let Some((_, target_path)) = split_scoped_id(raw) {
+            if used_component_paths.contains(&target_path.as_str()) {
+                instanced_targets.insert(target_path);
+            }
+            continue;
+        }
+        if let Some((prefix, _)) = raw.split_once("::")
+            && let Some(target_path) = mod_aliases.and_then(|m| m.get(prefix))
+        {
+            instanced_targets.insert(target_path.clone());
+            continue;
+        }
+        if let Some((prefix, _)) = raw.split_once('.')
+            && let Some(target_path) = mod_aliases.and_then(|m| m.get(prefix))
+        {
+            instanced_targets.insert(target_path.clone());
+            continue;
+        }
+        for &target_path in &used_component_paths {
+            if matches!(
+                try_find_component_in_module(target_path, raw, graph),
+                Ok(Some(_))
+            ) {
+                instanced_targets.insert(target_path.to_owned());
+            }
+        }
+    }
+    instanced_targets
 }
 
 fn collect_packed_module_roots(

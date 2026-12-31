@@ -1,7 +1,7 @@
 //! Which layers of the files that a page imports lie on the page.
 
 use akort_design::fs::{JailedFs, WorkspaceFs as _};
-use akort_design::ir::{AkDesignDocument, NodeId, ParseMode, PreservedFigData};
+use akort_design::ir::{AkDesignDocument, NodeId, PageMeta, ParseMode, PreservedFigData};
 use akort_design::lang::AkDesignParser;
 use akort_design::linker::{
     MANIFEST_FILE, PRESERVATION_SIDECAR_PATH, link_project, load_project_graph,
@@ -24,8 +24,6 @@ fn page(uses: &str, button: &str) -> String {
 const ALL_USES: &str = "use \"components/badge.akd\" as badge\nuse \"components/button.akd\" as btn\nuse \"screens/settings.akd\" as settings\n";
 
 fn link(manifest: &str, page: &str, entry: &str, is_preserved: bool) -> AkDesignDocument {
-    let dir = TempDir::new().expect("temp dir");
-    let fs = JailedFs::new(dir.path()).expect("jailed fs");
     let files = [
         (MANIFEST_FILE, manifest),
         ("components/button.akd", BUTTON),
@@ -34,7 +32,13 @@ fn link(manifest: &str, page: &str, entry: &str, is_preserved: bool) -> AkDesign
         ("screens/settings.akd", SETTINGS),
         (PAGE, page),
     ];
-    for (path, body) in files {
+    link_files(&files, entry, is_preserved)
+}
+
+fn link_files(files: &[(&str, &str)], entry: &str, is_preserved: bool) -> AkDesignDocument {
+    let dir = TempDir::new().expect("temp dir");
+    let fs = JailedFs::new(dir.path()).expect("jailed fs");
+    for (path, body) in files.iter().copied() {
         fs.write_atomic(path, body.as_bytes()).expect("write");
     }
     if is_preserved {
@@ -92,8 +96,61 @@ fn a_list_for_another_page_places_nothing_here() {
 #[test]
 fn aliases_place_masters_in_a_synced_project_without_a_list() {
     let doc = link(PLAIN, &page(ALL_USES, "btn"), PAGE, true);
-    assert_eq!(roots(&doc), ["home", "badge", "button", "settings"]);
+    assert_eq!(roots(&doc), ["home", "badge", "settings", "button"]);
     let uses = ALL_USES.replace("as btn", "as ref_button");
     let doc = link(PLAIN, &page(&uses, "ref_button"), PAGE, true);
     assert_eq!(roots(&doc), ["home", "badge", "settings"]);
+}
+
+/// Two pages that both import `badge`; `uses` tells which of them have an instance of it.
+fn two_pages(uses: [bool; 2], is_preserved: bool) -> Vec<Vec<String>> {
+    let body = |id: &str, has_instance: bool| {
+        let instance = if has_instance {
+            format!("  instance \"I\" id=\"{id}-i\" component=\"badge.badge\"\n")
+        } else {
+            String::new()
+        };
+        format!(
+            "use \"components/badge.akd\" as badge\npage \"{id}\" id=\"{id}\" {{\n  rect \"R\" id=\"{id}-r\" w=5 h=5\n{instance}}}\n"
+        )
+    };
+    let [first, second] = [body("a", uses[0]), body("b", uses[1])];
+    let files = [
+        (
+            MANIFEST_FILE,
+            "name = \"app\"\npages = [\"pages/a.akd\", \"pages/b.akd\"]\n",
+        ),
+        ("components/badge.akd", BADGE),
+        ("pages/a.akd", &first),
+        ("pages/b.akd", &second),
+    ];
+    let doc = link_files(&files, MANIFEST_FILE, is_preserved);
+    let roots = |page: &PageMeta| page.root_children.iter().map(NodeId::to_string).collect();
+    doc.pages.iter().map(roots).collect()
+}
+
+#[test]
+fn by_alias_a_page_without_an_instance_takes_the_master_first() {
+    assert_eq!(
+        two_pages([true, false], true),
+        [vec!["a-r", "a-i"], vec!["b-r", "badge"]]
+    );
+    assert_eq!(
+        two_pages([true, true], true),
+        [vec!["a-r", "a-i", "badge"], vec!["b-r", "b-i"]]
+    );
+    assert_eq!(
+        two_pages([true, false], false),
+        [vec!["a-r", "a-i"], vec!["b-r"]]
+    );
+}
+
+#[test]
+fn the_manifest_orders_a_page_in_a_screen_file() {
+    let manifest = "name = \"app\"\n[rules]\nmax_artboards_per_screen = 2\n[page_root_order]\nscreen = [\"b\", \"a\"]\n";
+    let screen = "page \"Screen\" id=\"screen\" {\n  artboard \"A\" id=\"a\" w=10 h=10\n  artboard \"B\" id=\"b\" w=10 h=10\n}\n";
+    let files = [(MANIFEST_FILE, manifest), ("screens/two.akd", screen)];
+    for entry in ["screens/two.akd", MANIFEST_FILE] {
+        assert_eq!(roots(&link_files(&files, entry, false)), ["b", "a"]);
+    }
 }

@@ -21,7 +21,9 @@ use crate::limits::DesignLimits;
 use crate::linker::graph::{classify_module_path, validate_folder_dag_edge};
 use crate::linker::scope::{localize_selected_modules, scope_modules};
 use crate::source_path::{ensure_free_of_twin, is_source_path, strip_source_ext};
-use crate::split_io::split_import::disambiguate_alias;
+use crate::split_io::split_import::{
+    SYMBOL_ONLY_PAGE_ALIAS_PREFIX, aliases_place_masters, disambiguate_alias,
+};
 use crate::split_io::{disambiguate_source_id, is_kebab_case, is_pascal_case};
 use crate::traits::DesignFormatter;
 
@@ -380,7 +382,14 @@ fn extract_modules(
         .iter()
         .map(|decl| decl.alias.clone())
         .collect();
-    let alias = disambiguate_alias(kebab_stem, &mut used_aliases);
+    let is_placed_by_alias = updated_owner.kind == ModuleKind::Page
+        && aliases_place_masters(&project.manifest, project.preservation.is_some());
+    let prefix = if is_placed_by_alias {
+        SYMBOL_ONLY_PAGE_ALIAS_PREFIX
+    } else {
+        ""
+    };
+    let alias = disambiguate_alias(&format!("{prefix}{kebab_stem}"), &mut used_aliases);
     updated_owner.uses.push(UseDecl {
         module_path: target_kebab_path.to_owned(),
         alias: alias.clone(),

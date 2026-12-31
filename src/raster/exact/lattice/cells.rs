@@ -5,7 +5,9 @@ use std::slice::from_ref;
 
 use super::canvas::divided;
 use super::picture::FAR;
-use super::row_tent::{Blur, RowTent, Weights, products_of, read_cells, scratch_bytes};
+use super::row_tent::{
+    Blur, Product, RowTent, Weights, most_ranges, products_of, read_cells, scratch_bytes,
+};
 use super::{
     CanvasStep, CellArea, FigmaRounding, Lattice, PASS_COUNT, PictureAxis, PicturePart, SHARE_ONE,
     Tent,
@@ -46,24 +48,32 @@ impl PictureCells {
         across.checked_mul(down)?.checked_mul(size_of::<Pixel>())
     }
 
-    /// Bytes that the cells of two axes take, with those that a blur works in.
-    pub fn bytes(axes: &[PictureAxis; 2]) -> usize {
-        let [across, down] = axes.each_ref().map(|axis| axis.cells as usize);
-        let cells = across.saturating_mul(down);
+    /// Bytes that the cells of two axes take, with those that a blur by `lattice` works in.
+    pub fn bytes(axes: &[PictureAxis; 2], lattice: Lattice) -> usize {
+        let size = axes.each_ref().map(|axis| axis.cells as usize);
+        let cells = size[0].saturating_mul(size[1]);
+        let blur = Self::blur_bytes(size, lattice, false);
         cells
             .saturating_mul(size_of::<Pixel>())
-            .saturating_add(Self::blur_bytes([across, down], false))
+            .saturating_add(blur)
     }
 
-    /// Bytes that a blur of so many columns and rows works in, beside the cells themselves.
-    pub fn blur_bytes([across, down]: [usize; 2], is_opaque: bool) -> usize {
-        let cells = across.saturating_mul(down);
-        let products = if is_opaque { size_of::<[u16; 4]>() } else { 0 };
-        let lines = across.saturating_add(down);
-        cells
-            .saturating_mul(size_of::<Pixel>() + products)
-            .saturating_add(lines.saturating_mul(size_of::<(f32, bool)>()))
-            .saturating_add(scratch_bytes(across, cells))
+    /// Heap bytes at most that a blur of so many columns and rows works in, beside the cells themselves.
+    pub fn blur_bytes(size: [usize; 2], lattice: Lattice, is_opaque: bool) -> usize {
+        let [across, down] = size;
+        let products = if is_opaque { size_of::<Product>() } else { 0 };
+        let tables = across
+            .saturating_mul(down)
+            .saturating_mul(size_of::<Pixel>() + products);
+        // Of each axis what its lines weigh and whether they are held.
+        let line = size_of::<f32>() + size_of::<bool>();
+        let lines = across.saturating_add(down).saturating_mul(line);
+        // The wanted columns, the same with those beside them, and the wanted rows.
+        let ranges = (2 * most_ranges(across)).saturating_add(most_ranges(down));
+        tables
+            .saturating_add(lines)
+            .saturating_add(ranges.saturating_mul(size_of::<Range<usize>>()))
+            .saturating_add(scratch_bytes(size, lattice.reach(), is_opaque))
     }
 
     pub fn empty(axes: &[PictureAxis; 2]) -> Self {
@@ -319,6 +329,23 @@ fn weight_within(tent: &Tent, held: &[bool], line: usize) -> f32 {
     weight
 }
 
+/// Of each line that the box of a glass cuts, whether it lies in the box and what the tent weighs there.
+struct BoxLines {
+    held: Vec<bool>,
+    weights: Vec<f32>,
+}
+
+impl BoxLines {
+    fn new(tent: &Tent, lines: &[[i32; PASS_COUNT]], pass: usize) -> Self {
+        let held: Vec<bool> = lines.iter().map(|at| at[pass] == 0).collect();
+        let weights = (0..held.len()).map(|line| weight_within(tent, &held, line));
+        Self {
+            weights: weights.collect(),
+            held,
+        }
+    }
+}
+
 /// One pass of the tent over cells that the box of a glass cuts as a whole; `boxed` in glass.wgsl is the same.
 struct BoxedPass<'c> {
     source: &'c PictureCells,
@@ -345,10 +372,7 @@ impl BoxedPass<'_> {
             size: self.source.size,
             cells: vec![[0; 4]; self.source.cells.len()],
         };
-        let held: Vec<bool> = self.lines.iter().map(|at| at[self.pass] == 0).collect();
-        let weights: Vec<f32> = (0..held.len())
-            .map(|line| weight_within(tent, &held, line))
-            .collect();
+        let BoxLines { held, weights } = BoxLines::new(tent, self.lines, self.pass);
         let blur = Blur {
             width: self.source.size[0],
             wanted,
@@ -361,13 +385,10 @@ impl BoxedPass<'_> {
             rows.across(&self.source.cells, None, blur, &mut out.cells);
         }
         let [lines, others] = [wanted[self.axis], wanted[1 - self.axis]];
-        let places = |of: &[[i32; PASS_COUNT]], wanted: &[Range<usize>]| -> Vec<(usize, i32)> {
-            let all = wanted.iter().cloned().flatten();
-            all.map(|at| (at, of[at][self.pass])).collect()
-        };
-        let lines = places(self.lines, lines);
-        for (other, across) in places(self.others, others) {
-            for (line, place) in lines.iter().copied() {
+        for other in others.iter().cloned().flatten() {
+            let across = self.others[other][self.pass];
+            for line in lines.iter().cloned().flatten() {
+                let place = self.lines[line][self.pass];
                 if (across, place) == (0, 0) {
                     continue;
                 }
@@ -639,6 +660,59 @@ mod tests {
         assert_ne!([0, 85].map(|x| at(&other, x)), [inside; 2]);
         for x in 2..84 {
             assert_eq!(at(&other, x), inside, "{x}");
+        }
+    }
+
+    #[test]
+    fn the_estimate_covers_all_that_a_blur_allocates() {
+        use crate::raster::exact::lattice::row_tent::{AcrossBuffers, AlongBuffers, heap_bytes};
+        // The last ones reach many more cells than the lattices of common radii.
+        for radius in [0.1, 1.0, 4.0, 9.0, 36.0, 700.0, 16_384.0, 1e5] {
+            for kernel in [BlurKernel::Tent, BlurKernel::Gaussian] {
+                let lattice = Lattice::of(kernel, radius);
+                let tent = lattice.tent();
+                let rows = RowTent::new(&tent, MODES[0]);
+                for seen in [[0..1, 0..1], [0..3, 0..9_000], [-900..2_100, 5..700]] {
+                    let [across, down] = seen;
+                    let axes = [
+                        PictureAxis::new(lattice, 0, across),
+                        PictureAxis::new(lattice, 1, down),
+                    ];
+                    let size = axes.each_ref().map(|axis| axis.cells as usize);
+                    let table = size[0] * size[1];
+                    let ranges = axes
+                        .each_ref()
+                        .map(|axis| heap_bytes(&read_cells(&axis.steps)));
+                    let places = axes.each_ref().map(|axis| axis.places([0.0, 80.0]));
+                    let lines = places.each_ref().map(|places| {
+                        let lines = BoxLines::new(&tent, places, 0);
+                        heap_bytes(&lines.held) + heap_bytes(&lines.weights)
+                    });
+                    let workers = rows.workers(table).min(size[1]);
+                    for is_opaque in [false, true] {
+                        let along = AlongBuffers::new(size[0], 2 * tent.taps.len()).heap_bytes();
+                        let across = AcrossBuffers::new(size[0], is_opaque).heap_bytes();
+                        let products = if is_opaque { size_of::<Product>() } else { 0 };
+                        let used = table * (size_of::<Pixel>() + products)
+                            + 2 * ranges[0]
+                            + ranges[1]
+                            + lines[0].max(lines[1])
+                            + heap_bytes(&tent.taps)
+                            + rows.heap_bytes()
+                            + workers * along.max(across);
+                        let bound = PictureCells::blur_bytes(size, lattice, is_opaque);
+                        assert!(
+                            used <= bound,
+                            "{used} > {bound}: {kernel:?} {radius} {size:?}"
+                        );
+                        // What it may hold too much is small beside the tables or a few KiB.
+                        assert!(
+                            bound <= used + used / 4 + (8 << 10),
+                            "{bound} for {used}, {size:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }

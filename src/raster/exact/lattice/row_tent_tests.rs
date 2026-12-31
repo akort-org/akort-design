@@ -1,10 +1,11 @@
 //! The blur over whole rows against the one cell by cell, over random pictures, sizes and radii.
 
 use super::reference::CanvasByCells;
-use super::row_tent::{LOOKS, RowTent, Weights, mixed_look, read_cells, weighed_look};
+use super::row_tent::{LOOKS, RowTent, Weights, mixed_look, on_workers, read_cells, weighed_look};
 use super::*;
 use crate::raster::exact::FigmaRounding::{Export, Plugin};
 use crate::raster::exact::progressive_blur::reference_tests::Random;
+use crate::raster::exact::row_chunks::most_threads_of;
 use crate::raster::exact::sampler::linear_read;
 
 const RADII: [f64; 11] = [0.1, 1.0, 1.7, 2.5, 4.0, 5.3, 8.0, 16.0, 36.0, 100.0, 700.0];
@@ -58,6 +59,7 @@ fn a_look_in_shifts_is_that_of_the_sampler_for_all_it_can_read() {
 #[test]
 fn whole_rows_give_the_bytes_of_single_cells() {
     let mut random = Random(0x7E27);
+    let mut most_threads = [0; 3];
     let sizes = [
         [0, 0],
         [0, 5],
@@ -75,17 +77,44 @@ fn whole_rows_give_the_bytes_of_single_cells() {
         for size in sizes {
             let cells = PictureCells::from_raw(size, random.picture(size));
             let want = cells.clone().blurred_by_cells(lattice, is_opaque, mode);
-            for workers in [1, 3, 16] {
-                let tent = RowTent::new(&lattice.tent(), mode).on_workers(workers);
-                let all = size.map(all_cells);
-                let weights = [Weights::Same(1.0); 2];
-                let found = cells.clone().blurred_by(&tent, all, is_opaque, weights);
-                assert!(
-                    found.cells() == want.cells(),
-                    "{lattice:?} {mode:?} {is_opaque} {size:?} {workers}"
-                );
+            for (workers, most) in [1, 3, 16].into_iter().zip(&mut most_threads) {
+                let threads = most_threads_of(|| {
+                    let tent = RowTent::new(&lattice.tent(), mode);
+                    let all = size.map(all_cells);
+                    let weights = [Weights::Same(1.0); 2];
+                    let blur = || cells.clone().blurred_by(&tent, all, is_opaque, weights);
+                    let found = on_workers(workers, blur);
+                    assert!(
+                        found.cells() == want.cells(),
+                        "{lattice:?} {mode:?} {is_opaque} {size:?} {workers}"
+                    );
+                });
+                let has_rows = size[0] > 0 && size[1] > 1;
+                assert_eq!(threads > 0, workers > 1 && has_rows, "{size:?} {workers}");
+                *most = threads.max(*most);
             }
         }
+    }
+    assert!(
+        most_threads[1..].iter().all(|most| *most >= 2),
+        "{most_threads:?}"
+    );
+}
+
+#[test]
+fn a_large_table_goes_to_several_threads_by_itself() {
+    let mut random = Random(0x1A26E);
+    let (lattice, size) = (Lattice::new(36.0), [260, 200]);
+    let cells = PictureCells::from_raw(size, random.picture(size));
+    for is_opaque in [false, true] {
+        let want = cells.clone().blurred_by_cells(lattice, is_opaque, Export);
+        let threads = most_threads_of(|| {
+            let tent = RowTent::new(&lattice.tent(), Export);
+            let weights = [Weights::Same(1.0); 2];
+            let found = (cells.clone()).blurred_by(&tent, size.map(all_cells), is_opaque, weights);
+            assert!(found.cells() == want.cells(), "{is_opaque}");
+        });
+        assert!(threads >= 2, "{threads}");
     }
 }
 
@@ -149,7 +178,11 @@ fn a_box_over_whole_rows_gives_the_bytes_of_single_cells() {
             for pass in 0..PASS_COUNT {
                 let cells = cells.clone();
                 let want = (cells.clone()).boxed_by_cells(lattice, beyond, &places, pass, mode);
-                let found = cells.boxed(lattice, beyond, &places, steps_of(&axes), pass, mode);
+                let boxed = || cells.boxed(lattice, beyond, &places, steps_of(&axes), pass, mode);
+                let mut found = None;
+                let threads = most_threads_of(|| found = Some(on_workers(3, boxed)));
+                assert!(threads > 0);
+                let found = found.unwrap();
                 assert!(
                     is_same_where_read(&found, want.cells(), steps_of(&axes)),
                     "{lattice:?} {mode:?} {edges:?} {pass}"
@@ -184,7 +217,11 @@ fn a_canvas_over_whole_rows_gives_the_bytes_of_single_cells() {
             };
             let passes = (0..PASS_COUNT, mode);
             let want = CanvasByCells::cells_of(lattice, axes, is_opaque, passes.clone(), texel);
-            let found = BlurredCanvas::new(lattice, axes, is_opaque, passes, texel);
+            let blurred = || BlurredCanvas::new(lattice, axes, is_opaque, passes, texel);
+            let mut found = None;
+            let threads = most_threads_of(|| found = Some(on_workers(3, blurred)));
+            assert!(threads > 0);
+            let found = found.unwrap();
             let steps = axes.map(|axis| axis.steps.as_slice());
             for pass in 0..PASS_COUNT {
                 let want: Vec<_> = want.iter().map(|cells| cells[pass]).collect();
@@ -213,9 +250,11 @@ fn looks_at_disc(radius: f64) -> (usize, usize) {
     let tent = lattice.tent();
     let all = 2 * SIDE * SIDE * (2 * tent.taps.len() + 1);
     LOOKS.set(0);
-    let tent = RowTent::new(&tent, Export).on_workers(1);
+    let tent = RowTent::new(&tent, Export);
     let whole = [SIDE; 2].map(all_cells);
-    cells.blurred_by(&tent, whole, false, [Weights::Same(1.0); 2]);
+    on_workers(1, || {
+        cells.blurred_by(&tent, whole, false, [Weights::Same(1.0); 2])
+    });
     (LOOKS.get(), all)
 }
 

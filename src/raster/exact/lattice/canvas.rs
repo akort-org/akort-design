@@ -206,10 +206,10 @@ impl BlurredCanvas {
     }
 
     /// Bytes that this takes at most, with those it works in.
-    pub fn bytes(axes: [&CanvasAxis; 2]) -> usize {
+    pub fn bytes(axes: [&CanvasAxis; 2], lattice: Lattice) -> usize {
         let size = axes.map(|axis| axis.samples.len());
         let retained = Self::retained_bytes(axes).unwrap_or(usize::MAX);
-        retained.saturating_add(PictureCells::blur_bytes(size, true))
+        retained.saturating_add(PictureCells::blur_bytes(size, lattice, true))
     }
 
     /// Peak bytes for [`Self::from_turned`] (retained output, two live pass tables, and staging).

@@ -382,7 +382,7 @@ impl CpuTinySkiaBackend<'_> {
                 0
             };
             beyond_bytes
-                .checked_add(PictureCells::blur_bytes(size, !need_places))
+                .checked_add(PictureCells::blur_bytes(size, ground, !need_places))
                 .and_then(|b| b.checked_add(places_bytes))
                 .ok_or_else(|| self.budget_overflow_err())?
         };
@@ -530,7 +530,7 @@ impl CpuTinySkiaBackend<'_> {
         let total_bytes = match turned_axes {
             Some(turned) => BlurredCanvas::turned_bytes(axes.each_ref(), &turned, lattice)
                 .ok_or_else(|| self.budget_overflow_err())?,
-            None => BlurredCanvas::bytes(axes.each_ref()),
+            None => BlurredCanvas::bytes(axes.each_ref(), lattice),
         };
         let retained_res = self.try_reserve_evicting(retained_bytes)?;
         let _work_res = self.try_reserve_evicting(total_bytes.saturating_sub(retained_bytes))?;

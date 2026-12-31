@@ -3,14 +3,14 @@
 use std::ops::Range;
 
 use super::canvas::divided;
-use super::{CELLS_PER_RADIUS, CanvasStep, FigmaRounding, SHARE_ONE, Tent};
-use crate::engine::render_pool::for_row_chunks;
+use super::{CanvasStep, FigmaRounding, SHARE_ONE, Tap, Tent};
 use crate::raster::exact::progressive_blur::MAX_BLUR_WORKERS;
 use crate::raster::exact::progressive_blur::rows::{Export, Light, Plugin, Reader, divide_row};
+use crate::raster::exact::row_chunks::for_row_chunks;
 
 type Pixel = [u8; 4];
 /// What a cell weighs under its alpha: each colour times it, and the alpha times 255.
-type Product = [u16; 4];
+pub(super) type Product = [u16; 4];
 
 /// Cells that are blurred together, so that their sums and looks stay in the nearest cache.
 const BLOCK_CELLS: usize = 256;
@@ -18,13 +18,22 @@ const BLOCK_CELLS: usize = 256;
 const SHORT_RUN: usize = 16;
 /// Looks at a cell that are worth a thread of their own.
 const LOOKS_PER_WORKER: usize = 1 << 18;
-/// Looks of the widest tent at one cell.
-const MOST_LOOKS: usize = CELLS_PER_RADIUS as usize + 1;
 
 #[cfg(test)]
 std::thread_local! {
     /// Looks at a cell on this thread, to hold the work of a blur to a bound without a clock.
     pub(super) static LOOKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Threads for every pass that starts here, however small its table is.
+    static FORCED: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `job`, whose blurs all get so many threads as far as they have the rows and the machine the cores.
+#[cfg(test)]
+pub(super) fn on_workers<R>(workers: usize, job: impl FnOnce() -> R) -> R {
+    let outside = FORCED.replace(Some(workers));
+    let result = job();
+    FORCED.set(outside);
+    result
 }
 
 /// A channel of a cell, as a linear look-up between two of them reads it.
@@ -105,19 +114,24 @@ pub(super) struct RowTent {
     /// Cells to each side that it looks at.
     reach: usize,
     mode: FigmaRounding,
-    most_workers: usize,
 }
 
-/// The cells that `steps` read, as ranges in order.
+/// The cells that `steps` read, as ranges in order with a gap after each, so [`most_ranges`] at most.
 pub(super) fn read_cells(steps: &[CanvasStep]) -> Vec<Range<usize>> {
-    let mut found: Vec<Range<usize>> = Vec::new();
-    for low in steps.iter().map(|step| step.low as usize) {
-        match found.last_mut() {
-            Some(last) if last.start <= low && low <= last.end => last.end = last.end.max(low + 2),
-            _ => found.push(low..low + 2),
-        }
-    }
+    let runs = || steps.chunk_by(|a, b| a.low <= b.low && b.low <= a.low + 2);
+    let mut found = Vec::with_capacity(runs().count());
+    found.extend(runs().map(|run| run[0].low as usize..run[run.len() - 1].low as usize + 2));
     found
+}
+
+/// Ranges of two cells or more that so many cells hold with a gap between each two.
+pub(super) fn most_ranges(cells: usize) -> usize {
+    cells.saturating_add(1) / 3
+}
+
+/// Runs of [`SHORT_RUN`] cells or more in a row.
+fn most_runs(width: usize) -> usize {
+    width / SHORT_RUN + 1
 }
 
 /// The same number on every machine, which may have fewer cores.
@@ -125,11 +139,83 @@ fn workers_for(cells: usize, looks: usize) -> usize {
     (cells.saturating_mul(looks) / LOOKS_PER_WORKER).clamp(1, MAX_BLUR_WORKERS)
 }
 
-/// Bytes at most that the threads of one pass over a table work in.
-pub(super) fn scratch_bytes(width: usize, cells: usize) -> usize {
-    let row = size_of::<Pixel>() + size_of::<u32>() + size_of::<Product>();
-    let runs = size_of::<Range<usize>>() / SHORT_RUN + 1;
-    workers_for(cells, MOST_LOOKS).saturating_mul(width.saturating_mul(row + runs))
+fn bytes_of<T>(count: usize) -> usize {
+    count.saturating_mul(size_of::<T>())
+}
+
+/// Heap bytes at most of a tent that reaches so far and of the threads of one pass over a table.
+pub(super) fn scratch_bytes([width, height]: [usize; 2], reach: usize, is_weighed: bool) -> usize {
+    let taps = reach.div_ceil(2);
+    let workers = workers_for(width.saturating_mul(height), 2 * taps + 1).min(height);
+    let row = AlongBuffers::bytes(width, 2 * taps).max(AcrossBuffers::bytes(width, is_weighed));
+    // A `Vec` that is collected has room for 4.
+    let tent = bytes_of::<Tap>(taps.max(4)).saturating_add(bytes_of::<Look>(taps.max(4)));
+    workers.saturating_mul(row).saturating_add(tent)
+}
+
+/// What one thread needs to blur along rows.
+pub(super) struct AlongBuffers {
+    /// A row with nothing beside its ends.
+    line: Vec<Pixel>,
+    flat: Vec<Range<usize>>,
+}
+
+impl AlongBuffers {
+    pub(super) fn new(width: usize, reach: usize) -> Self {
+        Self {
+            line: vec![[0; 4]; width + 2 * reach],
+            flat: Vec::with_capacity(most_runs(width)),
+        }
+    }
+
+    fn bytes(width: usize, reach: usize) -> usize {
+        let line = bytes_of::<Pixel>(width.saturating_add(2 * reach));
+        line.saturating_add(bytes_of::<Range<usize>>(most_runs(width)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn heap_bytes(&self) -> usize {
+        heap_bytes(&self.line) + heap_bytes(&self.flat)
+    }
+}
+
+/// What one thread needs to blur across rows.
+pub(super) struct AcrossBuffers {
+    /// Rows beside the table.
+    nothing: Vec<Pixel>,
+    no_product: Vec<Product>,
+    /// Pairs of equal neighbours in each column.
+    equal: Vec<u32>,
+    flat: Vec<Range<usize>>,
+}
+
+impl AcrossBuffers {
+    pub(super) fn new(width: usize, is_weighed: bool) -> Self {
+        Self {
+            nothing: vec![[0; 4]; width],
+            no_product: vec![[0; 4]; if is_weighed { width } else { 0 }],
+            equal: vec![0; width],
+            flat: Vec::with_capacity(most_runs(width)),
+        }
+    }
+
+    fn bytes(width: usize, is_weighed: bool) -> usize {
+        let product = if is_weighed { size_of::<Product>() } else { 0 };
+        let cell = size_of::<Pixel>() + product + size_of::<u32>();
+        let cells = width.saturating_mul(cell);
+        cells.saturating_add(bytes_of::<Range<usize>>(most_runs(width)))
+    }
+
+    #[cfg(test)]
+    pub(super) fn heap_bytes(&self) -> usize {
+        let rows = heap_bytes(&self.nothing) + heap_bytes(&self.no_product);
+        rows + heap_bytes(&self.equal) + heap_bytes(&self.flat)
+    }
+}
+
+#[cfg(test)]
+pub(super) fn heap_bytes<T>(of: &Vec<T>) -> usize {
+    of.capacity() * size_of::<T>()
 }
 
 pub(super) fn products_of(cells: &[Pixel]) -> Vec<Product> {
@@ -153,29 +239,27 @@ impl RowTent {
             looks: looks.collect(),
             reach: 2 * tent.taps.len(),
             mode,
-            most_workers: MAX_BLUR_WORKERS,
         }
+    }
+
+    pub(super) fn workers(&self, cells: usize) -> usize {
+        #[cfg(test)]
+        if let Some(workers) = FORCED.get() {
+            return workers;
+        }
+        workers_for(cells, 2 * self.looks.len() + 1)
     }
 
     #[cfg(test)]
-    pub(super) fn on_workers(self, most_workers: usize) -> Self {
-        Self {
-            most_workers,
-            ..self
-        }
-    }
-
-    fn workers(&self, cells: usize) -> usize {
-        workers_for(cells, 2 * self.looks.len() + 1).min(self.most_workers)
+    pub(super) fn heap_bytes(&self) -> usize {
+        heap_bytes(&self.looks)
     }
 
     /// Blurs along the rows of `cells`.
     pub(super) fn along(&self, cells: &[Pixel], blur: Blur<'_>, out: &mut [Pixel]) {
         let (width, reach) = (blur.width, self.reach);
         for_row_chunks(out, width, self.workers(cells.len()), |first, out| {
-            // Beside the ends of a row there is nothing.
-            let mut line = vec![[0; 4]; width + 2 * reach];
-            let mut flat = Vec::new();
+            let AlongBuffers { mut line, mut flat } = AlongBuffers::new(width, reach);
             for (y, out) in (first..).zip(out.chunks_exact_mut(width)) {
                 out.fill([0; 4]);
                 if !blur.wants_row(y) {
@@ -218,14 +302,16 @@ impl RowTent {
         let wanted: usize = blur.wanted[1].iter().map(Range::len).sum();
         let workers = self.workers(wanted.saturating_mul(width));
         for_row_chunks(out, width, workers, |first, out| {
-            let nothing = vec![[0; 4]; width];
-            let no_product = vec![[0; 4]; if products.is_some() { width } else { 0 }];
+            let AcrossBuffers {
+                nothing,
+                no_product,
+                mut equal,
+                mut flat,
+            } = AcrossBuffers::new(width, products.is_some());
             // What lies beside the table is empty.
             let place = |y: isize| usize::try_from(y).ok().filter(|y| is_held(*y));
             let row = |y: isize| place(y).map_or(&nothing[..], |y| &cells[y * width..][..width]);
-            let mut equal = vec![0_u32; width];
             let mut counted = isize::MIN;
-            let mut flat = Vec::new();
             for (y, out) in (first..).zip(out.chunks_exact_mut(width)) {
                 out.fill([0; 4]);
                 if !is_held(y) || !blur.wants_row(y) {

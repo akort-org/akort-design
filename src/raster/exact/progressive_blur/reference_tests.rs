@@ -5,6 +5,7 @@ use super::reference::evaluate_texel;
 use super::rows::{Light, READS, divide_row, mix_rows, read_row};
 use super::*;
 use crate::raster::exact::FigmaRounding::{self, Export, Plugin};
+use crate::raster::exact::row_chunks::most_threads_of;
 use crate::raster::exact::sampled;
 
 type Texel = [u8; 4];
@@ -226,6 +227,7 @@ impl Case {
 
 fn check(seed: u64, count: usize, longest: u64) {
     let mut random = Random(seed);
+    let mut most_threads = 0;
     for number in 0..count {
         let case = Case::random(&mut random, longest);
         let src = random.picture(case.table.size);
@@ -242,8 +244,12 @@ fn check(seed: u64, count: usize, longest: u64) {
             let plan = case.plan(limits, true);
             let one = case.fast(&src, &plan.clone().on_workers(1), limits, pass);
             for workers in [2, 7, MAX_BLUR_WORKERS] {
-                let many = case.fast(&src, &plan.clone().on_workers(workers), limits, pass);
-                assert!(many == one, "{workers} threads, {name}");
+                let threads = most_threads_of(|| {
+                    let many = case.fast(&src, &plan.clone().on_workers(workers), limits, pass);
+                    assert!(many == one, "{workers} threads, {name}");
+                });
+                assert!(threads > 0, "{workers} threads, {name}");
+                most_threads = most_threads.max(threads);
             }
             let texels: Vec<Texel> = src.iter().copied().cycle().take(48 * 48).collect();
             let sharp = SharpPicture {
@@ -261,6 +267,7 @@ fn check(seed: u64, count: usize, longest: u64) {
         let bound = BlurPlan::estimate_bytes(&case.axis, &case.axes).unwrap();
         assert!(plan.heap_bytes() <= bound, "bytes, {name}");
     }
+    assert!(most_threads >= 2, "{most_threads}");
 }
 
 #[test]

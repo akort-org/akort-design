@@ -10,6 +10,7 @@ pub mod paint_space;
 pub mod pattern;
 pub mod progressive_blur;
 mod resolve;
+mod row_chunks;
 mod sampler;
 mod store;
 pub mod tent;

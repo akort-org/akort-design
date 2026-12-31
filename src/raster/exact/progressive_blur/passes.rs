@@ -8,8 +8,8 @@ use super::rows::{
     Light, Reaches, Texel, add_one, add_pair, divide_row, mix_rows, read_row, taps_of, weigh,
 };
 use super::{ProgressiveAxis, ProgressiveTable, div_exact};
-use crate::engine::render_pool::for_row_chunks;
 use crate::ir::BlurKernel;
+use crate::raster::exact::row_chunks::for_row_chunks;
 
 /// Cells of a row that are blurred together, so that their sums and looks stay in the nearest cache.
 const BLOCK_CELLS: usize = 256;

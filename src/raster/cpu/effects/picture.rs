@@ -79,8 +79,9 @@ impl CpuTinySkiaBackend<'_> {
         } else {
             Extent::Read
         };
-        let _cells_res =
-            self.try_reserve_evicting(PictureCells::bytes(&axes) * self.passes.range().len())?;
+        let _cells_res = self.try_reserve_evicting(
+            PictureCells::bytes(&axes, lattice) * self.passes.range().len(),
+        )?;
         let mut blurred = Vec::with_capacity(self.passes.range().len());
         for pass in self.passes.range() {
             let cells = self.draw_pictures(

@@ -16,7 +16,7 @@ use crate::lint::rules::{
     ColorToken, LintConfig, RULE_CONSISTENT_RADIUS, RULE_CONSISTENT_SPACING,
     RULE_CONSISTENT_TYPOGRAPHY, RULE_NO_DETACHED_OPACITY, RULE_NO_HARDCODED_COLORS,
     RULE_PIXEL_PERFECT, Stability, StabilityCheck, StyleChecker, Unstable,
-    collect_color_tokens_with, find_matching_color_token, find_matching_text_style_for_node,
+    collect_color_tokens_with, find_matching_color_token, find_matching_text_style_for_fix,
     has_binding, has_text_color_binding, has_text_style_ref,
 };
 
@@ -220,6 +220,7 @@ fn generate_fix_plan_inner(
         skipped: Vec::new(),
     };
     let mut style_findings = None;
+    let mut occurrences_by_source: Option<BTreeMap<&NodeId, Vec<&NodeRecord>>> = None;
     let mut visited_rule_node: BTreeSet<(String, String)> = BTreeSet::new();
 
     for issue in issues {
@@ -254,18 +255,32 @@ fn generate_fix_plan_inner(
             RULE_CONSISTENT_TYPOGRAPHY => {
                 if !has_text_style_ref(doc, node)
                     && let Some(text) = &node.text
-                    && let Some(matched) = find_matching_text_style_for_node(
+                {
+                    let by_source = occurrences_by_source.get_or_insert_with(|| {
+                        let mut map: BTreeMap<&NodeId, Vec<&NodeRecord>> = BTreeMap::new();
+                        for inst in resolved.instances.values() {
+                            map.entry(&inst.source_node_id)
+                                .or_default()
+                                .push(&inst.effective_node);
+                        }
+                        map
+                    });
+                    let occs = by_source
+                        .get(&node_id)
+                        .map_or(&[][..], |list| list.as_slice());
+                    if let Some(matched) = find_matching_text_style_for_fix(
                         doc,
                         resolved,
                         node,
                         text,
+                        occs,
                         &text_styles,
                         &mut stability,
-                    )
-                {
-                    match matched.skip_reason {
-                        None => plan.bind_text_style(&node_id, matched.key),
-                        Some(reason) => plan.skip_text_style(&node_id, matched.key, reason),
+                    ) {
+                        match matched.skip_reason {
+                            None => plan.bind_text_style(&node_id, matched.key),
+                            Some(reason) => plan.skip_text_style(&node_id, matched.key, reason),
+                        }
                     }
                 }
             }

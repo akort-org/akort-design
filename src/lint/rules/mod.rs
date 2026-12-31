@@ -35,8 +35,8 @@ pub use style::{STYLE_RULE_IDS, is_style_rule};
 pub(crate) use style::{StyleChecker, StyleFix};
 pub(crate) use token_match::{
     ColorToken, DeclaredTokens, Stability, StabilityCheck, Unstable, collect_color_tokens_with,
-    declared_tokens, find_matching_color_token, find_matching_text_style_for_node,
-    has_text_style_ref,
+    declared_tokens, find_matching_color_token, find_matching_text_style_for_fix,
+    find_matching_text_style_for_node, has_text_style_ref,
 };
 use token_match::{hardcoded_color_text, kept_hint};
 

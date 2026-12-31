@@ -250,3 +250,40 @@ fn stroked_outline_text_and_existing_style_slot_are_not_overwritten_by_typograph
         plan.skipped
     );
 }
+
+#[test]
+fn component_text_with_instance_stroke_override_is_not_filled_by_typography_fix() {
+    let dir = TempDir::new().expect("tempdir");
+    let source = r##"design "D" version=1 {
+  styles {
+    text "display" font="Inter" weight=400 size=64 color=#000000
+  }
+  component "Badge" id="badge" w=400 h=150 {
+    text "OUTLINE" id="outline" x=20 y=20 w=hug h=hug font="Inter" size=64
+  }
+  artboard "Screen" id="screen" w=400 h=150 fill=#ffffff {
+    instance "Badge" id="badge-instance" component="badge" w=400 h=150 {
+      override "outline" stroke=#000000
+    }
+  }
+}
+"##;
+    std::fs::write(dir.path().join(FILE), source).expect("write");
+    let engine = DesignEngine::new(dir.path()).expect("engine");
+    let (plan, commit) = engine
+        .lint_fix(FILE, &LintConfig::default(), None, None, true)
+        .expect("lint_fix");
+    assert!(
+        plan.ops.is_empty(),
+        "must not fill outlined instance: {:?}",
+        plan.ops
+    );
+    assert!(commit.is_none());
+    assert!(
+        plan.skipped
+            .iter()
+            .any(|s| s.node_id.as_str() == "outline" && s.reason.contains("stroked outline text")),
+        "{:?}",
+        plan.skipped
+    );
+}

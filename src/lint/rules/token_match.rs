@@ -342,13 +342,71 @@ pub(crate) fn find_matching_text_style_for_node<'a>(
     text_styles: &[(&'a str, &'a SharedStyle, &'a TextStyle)],
     stability: &mut StabilityCheck<'a>,
 ) -> Option<TextStyleMatch<'a>> {
+    find_matching_text_style_across(doc, resolved, node, text, &[], text_styles, stability)
+}
+
+/// Like [`find_matching_text_style_for_node`], also checking every expanded occurrence of `node`
+/// so instance overrides (e.g., an added stroke, `fill=none`, or style slot) are never clobbered.
+pub(crate) fn find_matching_text_style_for_fix<'a>(
+    doc: &'a AkDesignDocument,
+    resolved: &ResolvedView,
+    node: &NodeRecord,
+    text: &TextData,
+    occurrences: &[&NodeRecord],
+    text_styles: &[(&'a str, &'a SharedStyle, &'a TextStyle)],
+    stability: &mut StabilityCheck<'a>,
+) -> Option<TextStyleMatch<'a>> {
+    find_matching_text_style_across(
+        doc,
+        resolved,
+        node,
+        text,
+        occurrences,
+        text_styles,
+        stability,
+    )
+}
+
+fn find_matching_text_style_across<'a>(
+    doc: &'a AkDesignDocument,
+    resolved: &ResolvedView,
+    node: &NodeRecord,
+    text: &TextData,
+    occurrences: &[&NodeRecord],
+    text_styles: &[(&'a str, &'a SharedStyle, &'a TextStyle)],
+    stability: &mut StabilityCheck<'a>,
+) -> Option<TextStyleMatch<'a>> {
     let mut fallback: Option<TextStyleMatch<'a>> = None;
     for &(key, shared, candidate) in text_styles {
         if !text_style_matches_typography(&text.default_style, candidate) {
             continue;
         }
-        let skip_reason =
+        let mut skip_reason =
             text_style_color_skip_reason(doc, resolved, node, text, key, candidate, stability);
+        if skip_reason.is_none() {
+            for &occ in occurrences {
+                if has_text_style_ref(doc, occ) {
+                    skip_reason = Some(format!(
+                        "an instance of this text already binds a text style, so binding `{key}` could conflict with it"
+                    ));
+                    break;
+                }
+                if let Some(occ_text) = &occ.text {
+                    if !text_style_matches_typography(&occ_text.default_style, candidate) {
+                        skip_reason = Some(format!(
+                            "an instance overrides this text's typography, so binding `{key}` would change it"
+                        ));
+                        break;
+                    }
+                    if let Some(reason) = text_style_color_skip_reason(
+                        doc, resolved, occ, occ_text, key, candidate, stability,
+                    ) {
+                        skip_reason = Some(reason);
+                        break;
+                    }
+                }
+            }
+        }
         if skip_reason.is_none() {
             return Some(TextStyleMatch {
                 key,

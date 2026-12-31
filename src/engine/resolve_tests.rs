@@ -186,7 +186,7 @@ fn a_scope_without_bindings_still_knows_that_the_document_binds() {
 }
 
 #[test]
-fn unknown_and_unplaced_targets_resolve_the_whole_document() {
+fn an_unknown_target_resolves_the_whole_document_and_an_unplaced_one_itself() {
     let mut doc = document();
     assert_eq!(view(&doc, Some(&["nowhere"])), view(&doc, None));
     let loose = NodeId::new("loose");
@@ -196,7 +196,16 @@ fn unknown_and_unplaced_targets_resolve_the_whole_document() {
         ..Default::default()
     };
     doc.nodes.insert(loose, record);
-    assert_eq!(view(&doc, Some(&["loose"])), view(&doc, None));
+    let whole = view(&doc, None);
+    let loose = OccurrenceId::new("loose");
+    assert!(!whole.instances.contains_key(&loose));
+    let alone = view(&doc, Some(&["loose"]));
+    assert!(alone.instances.keys().eq([&loose]) && alone.layout.contains_key(&loose));
+    let both = view(&doc, Some(&["loose", "nowhere"]));
+    assert!(both.layout.contains_key(&loose));
+    for (occ, layout) in &whole.layout {
+        assert_eq!(both.layout.get(occ), Some(layout));
+    }
 }
 
 #[test]

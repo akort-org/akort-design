@@ -29,6 +29,7 @@ mod token_alpha;
 #[allow(dead_code)]
 #[path = "../support/token_alpha.rs"]
 mod token_alpha_fixtures;
+mod unplaced_masters;
 mod watch;
 
 use std::collections::BTreeMap;

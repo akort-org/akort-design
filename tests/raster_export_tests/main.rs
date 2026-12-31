@@ -3,6 +3,10 @@
 mod alpha_and_strokes;
 #[path = "../support/gradient_angle.rs"]
 mod angled;
+#[allow(dead_code)]
+#[path = "../support/boolean_scaling.rs"]
+mod boolean_cases;
+mod boolean_scaling;
 mod budgets_limits;
 mod common;
 mod display_list_parity;

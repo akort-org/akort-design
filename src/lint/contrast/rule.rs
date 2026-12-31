@@ -1,13 +1,15 @@
 //! The `wcag-contrast` rule: judges every text against what is painted below and above it.
 
-use std::cell::OnceCell;
+use std::cell::{OnceCell, RefCell};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
 use crate::ir::{
-    AkDesignDocument, ColorRgba, ExpandedInstance, LintIssue, LintSeverity, NodeKind, OccurrenceId,
-    ProjectSourceIndex, ResolvedView, TextData, TextStyle,
+    AkDesignDocument, ColorRgba, ExpandedInstance, LintIssue, LintSeverity, NodeId, NodeKind,
+    NodeRecord, OccurrenceId, ProjectSourceIndex, ResolvedView, TextData, TextStyle,
 };
 use crate::layout::resolve_occurrence;
+use crate::lint::LintScope;
 use crate::lint::rules::{RULE_WCAG_CONTRAST, has_uncovered_text, make_issue, run_covers_text};
 use crate::raster::display_list::record_text::ink_bounds::text_ink_bounds;
 
@@ -18,9 +20,9 @@ use super::look::{SLIVER, ink_item};
 use super::scene::{Scene, composited, masked};
 use super::shape::{Edges, Shape, intersect, is_upright, world_edges};
 use super::{
-    OPAQUE_WHITE, collect_ancestors_and_backdrop, contrast_ratio, has_unknown_backdrop,
-    has_visible_ancestor_chain, is_large_text, required_contrast_ratio, resolve_run_foreground,
-    resolve_text_foreground, unknown_text_paint,
+    OPAQUE_WHITE, collect_ancestors_and_backdrop, contrast_ratio, drawn_node, drawn_opacity,
+    is_large_text, is_unknown_backdrop, parent_step, required_contrast_ratio,
+    resolve_run_foreground, resolve_text_foreground, unknown_text_paint,
 };
 
 /// Rectangles into which the layers may cut the area of one text.
@@ -35,6 +37,10 @@ pub(crate) struct ContrastRule<'a> {
     doc: &'a AkDesignDocument,
     resolved: &'a ResolvedView,
     scene: OnceCell<Scene<'a>>,
+    /// Memo of "occurrence and all ancestors drawn": O(N) over N texts instead of O(N^2) ancestor clones.
+    drawn_ancestry: RefCell<HashMap<OccurrenceId, bool>>,
+    /// Memo of `(page_backdrop, is_unknown_backdrop)` by parent: O(1) per sibling text instead of O(N).
+    backdrop_by_parent: RefCell<HashMap<OccurrenceId, (Option<ColorRgba>, bool)>>,
 }
 
 /// One part of the text with a single colour below every point of it, or the colours it may have.
@@ -168,13 +174,97 @@ impl Ground {
     }
 }
 
+/// The issues of each text occurrence that has any; copies of one text have equal issues.
+pub(crate) type ContrastByOccurrence = BTreeMap<OccurrenceId, Vec<LintIssue>>;
+
+/// The issues of every text in `scope`.
+pub(crate) fn contrast_issues(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    source_index: Option<&ProjectSourceIndex>,
+    scope: Option<&LintScope>,
+) -> ContrastByOccurrence {
+    let rule = ContrastRule::new(doc, resolved);
+    let mut found = ContrastByOccurrence::new();
+    for (occ_id, inst) in &resolved.instances {
+        let is_covered = || scope.is_none_or(|s| s.covers(occ_id, inst.source_node_id.as_str()));
+        if is_covered() {
+            let issues = rule.check(occ_id, inst, source_index);
+            if !issues.is_empty() {
+                found.insert(occ_id.clone(), issues);
+            }
+        }
+    }
+    found
+}
+
 impl<'a> ContrastRule<'a> {
     pub(crate) fn new(doc: &'a AkDesignDocument, resolved: &'a ResolvedView) -> Self {
         Self {
             doc,
             resolved,
             scene: OnceCell::new(),
+            drawn_ancestry: RefCell::new(HashMap::new()),
+            backdrop_by_parent: RefCell::new(HashMap::new()),
         }
+    }
+
+    fn has_visible_ancestors(&self, occ_id: &OccurrenceId) -> bool {
+        let Some(inst) = self.resolved.instances.get(occ_id) else {
+            return true;
+        };
+        let Some((parent_occ, parent_source, parent_node)) =
+            parent_step(occ_id, &inst.source_node_id, self.doc, self.resolved)
+        else {
+            return true;
+        };
+        if parent_occ == *occ_id {
+            return true;
+        }
+        self.is_drawn_with_ancestors(parent_occ, parent_source, parent_node)
+    }
+
+    fn is_drawn_with_ancestors(
+        &self,
+        occ: OccurrenceId,
+        source: &NodeId,
+        node: &NodeRecord,
+    ) -> bool {
+        if let Some(&visible) = self.drawn_ancestry.borrow().get(&occ) {
+            return visible;
+        }
+        // Breaks cycles in malformed views without evaluating the same ancestor twice.
+        self.drawn_ancestry.borrow_mut().insert(occ.clone(), true);
+        let visible = drawn_opacity(&occ, node, self.resolved) > 0.0
+            && parent_step(&occ, source, self.doc, self.resolved).is_none_or(
+                |(parent_occ, parent_source, parent_node)| {
+                    self.is_drawn_with_ancestors(parent_occ, parent_source, parent_node)
+                },
+            );
+        self.drawn_ancestry.borrow_mut().insert(occ, visible);
+        visible
+    }
+
+    fn backdrop_for(&self, occ_id: &OccurrenceId) -> (Option<ColorRgba>, bool) {
+        let parent = self
+            .resolved
+            .instances
+            .get(occ_id)
+            .and_then(|inst| inst.parent.as_ref())
+            .filter(|parent| *parent != occ_id);
+        if let Some(parent) = parent
+            && let Some(&cached) = self.backdrop_by_parent.borrow().get(parent)
+        {
+            return cached;
+        }
+        let (ancestors, page) = collect_ancestors_and_backdrop(occ_id, self.doc, self.resolved);
+        let is_unplaced = is_unknown_backdrop(&ancestors, page, self.doc, self.resolved);
+        if let Some(parent) = parent {
+            self.backdrop_by_parent
+                .borrow_mut()
+                .insert(parent.clone(), (page, is_unplaced));
+        }
+        (page, is_unplaced)
     }
 
     fn scene(&self) -> &Scene<'a> {
@@ -182,20 +272,28 @@ impl<'a> ContrastRule<'a> {
             .get_or_init(|| Scene::new(self.doc, self.resolved))
     }
 
+    /// Judges `inst` if it is a text that is drawn, whatever is stored beside its tokens.
     pub(crate) fn check(
         &self,
         occ_id: &OccurrenceId,
         inst: &ExpandedInstance,
         source_index: Option<&ProjectSourceIndex>,
-        issues: &mut Vec<LintIssue>,
-    ) {
+    ) -> Vec<LintIssue> {
+        let mut issues = Vec::new();
         let node = &inst.effective_node;
-        let Some(text) = &node.text else { return };
-        if node.opacity <= 0.0
+        if node.kind != NodeKind::Text {
+            return issues;
+        }
+        let drawn = drawn_node(occ_id, node, self.resolved);
+        let Some(text) = &drawn.text else {
+            return issues;
+        };
+        if !drawn.visible
+            || drawn.opacity <= 0.0
             || text.content.trim().is_empty()
-            || !has_visible_ancestor_chain(occ_id, self.doc, self.resolved)
+            || !self.has_visible_ancestors(occ_id)
         {
-            return;
+            return issues;
         }
         let mut report = |severity, message, hint| {
             let source = Some(&inst.source_node_id);
@@ -221,16 +319,16 @@ impl<'a> ContrastRule<'a> {
         }
         let parts = self.parts(occ_id, inst, text);
         if parts.is_empty() {
-            return;
+            return issues;
         }
         let colors: Vec<ColorRgba> = parts.iter().map(|part| part.color).collect();
         let ground = match self.ground(occ_id, inst, &colors) {
             Ok(Some(ground)) => ground,
             // Clipped away or masked out entirely.
-            Ok(None) => return,
+            Ok(None) => return issues,
             Err(cause) => {
                 report(LintSeverity::Info, undetermined(&self.explain(cause)), None);
-                return;
+                return issues;
             }
         };
 
@@ -260,6 +358,7 @@ impl<'a> ContrastRule<'a> {
                 }
             }
         }
+        issues
     }
 
     fn explain(&self, cause: Cause) -> String {
@@ -307,7 +406,7 @@ impl<'a> ContrastRule<'a> {
         )
     }
 
-    /// The colours of a text: that of the node where a letter shows it, and that of each run.
+    /// The colours of the drawn `text`: that of the node where a letter shows it, and that of each run.
     fn parts(&self, occ_id: &OccurrenceId, inst: &ExpandedInstance, text: &TextData) -> Vec<Part> {
         let node = &inst.effective_node;
         let part = |label: Option<(usize, usize, usize)>, color, style: &TextStyle| {
@@ -438,8 +537,7 @@ impl<'a> ContrastRule<'a> {
             items = below;
         }
 
-        let (_, page) = collect_ancestors_and_backdrop(occ_id, self.doc, self.resolved);
-        let is_unplaced = has_unknown_backdrop(occ_id, self.doc, self.resolved);
+        let (page, is_unplaced) = self.backdrop_for(occ_id);
         let unknown = is_unplaced.then(|| lost(UNPLACED));
         let base = Outcome::base(page.unwrap_or(OPAQUE_WHITE), unknown);
         let cells = cells(&items, &area)

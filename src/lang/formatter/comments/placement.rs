@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use crate::lang::parser::syntax::StatementKind;
 
-use super::tree::StatementTree;
+use super::tree::{Names, StatementTree};
 use super::{comment_text, is_line_comment};
 
 #[derive(Debug, Clone, Copy)]
@@ -40,9 +40,15 @@ pub(super) struct Placed<'a> {
     pub(super) statements: Vec<Attached<'a>>,
 }
 
+/// A printed text that comments of the source can go to.
+pub(super) struct Target<'a> {
+    pub(super) tree: &'a StatementTree,
+    pub(super) names: Names<'a>,
+}
+
 /// A place at a statement of the source.
 #[derive(Debug, Clone, Copy)]
-enum Place {
+pub(super) enum Place {
     FileStart,
     Above(usize),
     Header(usize),
@@ -53,7 +59,7 @@ enum Place {
 }
 
 impl Place {
-    fn statement(self) -> Option<usize> {
+    pub(super) fn statement(self) -> Option<usize> {
         match self {
             Self::FileStart | Self::Inside(None) => None,
             Self::Above(own)
@@ -65,20 +71,20 @@ impl Place {
     }
 }
 
+/// Puts each comment in the one of `targets` that `target_of` says.
+///
 /// Fails with the place of a comment whose own statement is not in the printed text any more.
 pub(super) fn place_comments<'a>(
     source: &'a str,
     spans: &[Range<usize>],
     from: &StatementTree,
-    to: &StatementTree,
-) -> Result<Placed<'a>, usize> {
-    let found = from.find_in(to);
+    targets: &[Target<'_>],
+    target_of: impl Fn(Place) -> usize,
+) -> Result<Vec<Placed<'a>>, usize> {
+    let find = |target: &Target<'_>| from.find_in(target.tree, target.names);
+    let found: Vec<_> = targets.iter().map(find).collect();
     let replaced = from.replaced();
-    let mut placed = Placed {
-        file_start: Vec::new(),
-        file_end: Vec::new(),
-        statements: to.statements.iter().map(|_| Attached::default()).collect(),
-    };
+    let mut placed: Vec<_> = targets.iter().map(|to| Placed::new(to.tree)).collect();
     let head_end = file_head_end(source, spans, from);
     for (idx, span) in spans.iter().enumerate() {
         let next = spans.get(idx + 1).map(|next| next.start);
@@ -91,16 +97,20 @@ pub(super) fn place_comments<'a>(
         } else {
             place_of(source, span, from)
         };
+        let target = target_of(place);
+        let found = &found[target];
         if let Some(own) = place.statement()
             && (replaced[own]
                 || from.statements[own].kind == StatementKind::Preservation && found[own].is_none())
         {
             return Err(span.start);
         }
-        placed.add(place, comment, from, &found);
+        placed[target].add(place, comment, from, found);
     }
-    for (idx, own) in placed.statements.iter_mut().enumerate() {
-        own.settle(to, idx);
+    for (to, placed) in targets.iter().zip(&mut placed) {
+        for (idx, own) in placed.statements.iter_mut().enumerate() {
+            own.settle(to.tree, idx);
+        }
     }
     Ok(placed)
 }
@@ -175,6 +185,14 @@ fn is_list(kind: StatementKind) -> bool {
 }
 
 impl<'a> Placed<'a> {
+    fn new(to: &StatementTree) -> Self {
+        Self {
+            file_start: Vec::new(),
+            file_end: Vec::new(),
+            statements: to.statements.iter().map(|_| Attached::default()).collect(),
+        }
+    }
+
     fn add(
         &mut self,
         place: Place,

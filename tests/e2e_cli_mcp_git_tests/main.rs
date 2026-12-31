@@ -4,6 +4,7 @@
 mod check_and_build;
 mod check_summary;
 mod cli_mcp;
+mod contrast_modes;
 mod font_emoji;
 mod git_recover;
 #[cfg(feature = "gpu")]
@@ -16,6 +17,7 @@ mod inspect;
 mod lint_fix_guid_refs;
 mod lint_fix_radius;
 mod lint_fix_tokens;
+mod page_masters;
 mod page_token_warning;
 mod png_compression;
 mod render_batch;
@@ -30,6 +32,7 @@ mod token_alpha;
 #[allow(dead_code)]
 #[path = "../support/token_alpha.rs"]
 mod token_alpha_fixtures;
+mod unplaced_masters;
 mod watch;
 
 use std::collections::BTreeMap;

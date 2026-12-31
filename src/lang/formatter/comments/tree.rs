@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use crate::ir::{NodeId, split_address};
 use crate::lang::parser::syntax::{StatementKind, StatementSyntax};
 
 /// Where statements are told apart by kind and name.
@@ -15,6 +16,45 @@ enum Scope {
 }
 
 type Key = (Scope, StatementKind, String);
+
+/// What the ids of a source are in a printed text.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Names<'a> {
+    Same,
+    /// Nodes and pages without an entry are not in the printed text.
+    Mapped {
+        ids: &'a BTreeMap<NodeId, NodeId>,
+        /// The file of the source, which the target of a `code-connect` can name.
+        rel_path: &'a str,
+    },
+}
+
+impl<'a> Names<'a> {
+    fn of(self, statement: &'a StatementSyntax) -> Option<&'a str> {
+        let name = statement.name.as_str();
+        let Self::Mapped { ids, rel_path } = self else {
+            return Some(name);
+        };
+        match statement.kind {
+            StatementKind::Node | StatementKind::Page => {
+                ids.get(&NodeId::new(name)).map(NodeId::as_str)
+            }
+            StatementKind::CodeConnect => {
+                let new = ids.get(&connected_node(name, rel_path));
+                Some(new.map_or(name, NodeId::as_str))
+            }
+            _ => Some(name),
+        }
+    }
+}
+
+/// The id that the target of a `code-connect` has in its own file `rel_path`.
+pub(super) fn connected_node(target: &str, rel_path: &str) -> NodeId {
+    match split_address(target) {
+        Some((path, local)) if path == rel_path => NodeId::new(local),
+        _ => NodeId::new(target),
+    }
+}
 
 pub(super) struct StatementTree {
     pub(super) statements: Vec<StatementSyntax>,
@@ -79,7 +119,7 @@ impl StatementTree {
     }
 
     /// For each statement of `self` the same one in `printed`, unless the printer left it out.
-    pub(super) fn find_in(&self, printed: &Self) -> Vec<Option<usize>> {
+    pub(super) fn find_in(&self, printed: &Self, names: Names<'_>) -> Vec<Option<usize>> {
         let by_key = printed.by_key();
         let mut taken: BTreeSet<usize> = BTreeSet::new();
         let mut found: Vec<Option<usize>> = Vec::with_capacity(self.statements.len());
@@ -91,15 +131,15 @@ impl StatementTree {
                 _ if self.is_top(statement.parent) => Some(Scope::Top),
                 _ => parent.map(Scope::Within),
             };
-            let Some(scope) = scope else {
+            let (Some(scope), Some(name)) = (scope, names.of(statement)) else {
                 found.push(None);
                 continue;
             };
-            let key = (scope, kind, statement.name.clone());
+            let key = (scope, kind, name.to_owned());
             let candidates = by_key.get(&key).map_or(&[][..], Vec::as_slice);
             let own = match kind {
                 StatementKind::Slot => {
-                    let own = self.slot_in(idx, printed, &by_key, candidates, &taken);
+                    let own = self.slot_in(idx, printed, names, &by_key, candidates, &taken);
                     taken.extend(own);
                     own
                 }
@@ -123,13 +163,15 @@ impl StatementTree {
         &self,
         slot: usize,
         printed: &Self,
+        names: Names<'_>,
         by_key: &BTreeMap<Key, Vec<usize>>,
         candidates: &[usize],
         taken: &BTreeSet<usize>,
     ) -> Option<usize> {
         if let Some(&child) = self.children[slot].first() {
             let child = &self.statements[child];
-            let own = by_key.get(&(Scope::File, child.kind, child.name.clone()))?;
+            let name = names.of(child)?.to_owned();
+            let own = by_key.get(&(Scope::File, child.kind, name))?;
             let parent = printed.statements[*own.first()?].parent?;
             return (printed.statements[parent].kind == StatementKind::Slot).then_some(parent);
         }

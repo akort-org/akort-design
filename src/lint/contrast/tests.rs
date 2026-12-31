@@ -288,3 +288,58 @@ fn nested_fillless_groups_and_hidden_ancestors() {
         })
     );
 }
+
+#[test]
+fn wide_bound_artboard_evaluates_ancestor_visibility_once() {
+    let (mut doc, mut resolved) = make_doc_with_white_page();
+    let board = NodeRecord {
+        id: NodeId::new("board"),
+        name: "Board".to_owned(),
+        kind: NodeKind::Frame,
+        is_artboard: true,
+        width: 1000.0,
+        height: 1000.0,
+        ..NodeRecord::default()
+    };
+    insert_node(&mut doc, &mut resolved, board, Some("page-1"));
+    resolved
+        .bindings
+        .node_values
+        .entry(OccurrenceId::new("board"))
+        .or_default()
+        .insert("visible".to_owned(), VariableValue::Boolean(false));
+
+    let count = 20_000usize;
+    for idx in 0..count {
+        let text = make_text(&format!("t-{idx}"), ColorRgba::new(0.95, 0.95, 0.95, 1.0));
+        insert_node(&mut doc, &mut resolved, text, Some("board"));
+    }
+    let board_children = doc
+        .nodes
+        .get(&NodeId::new("board"))
+        .expect("board")
+        .children
+        .clone();
+    resolved
+        .instances
+        .get_mut(&OccurrenceId::new("board"))
+        .expect("board inst")
+        .effective_node
+        .children = board_children;
+
+    DRAWN_OPACITY_EVALS.set(0);
+    let started = std::time::Instant::now();
+    let found = contrast_issues(&doc, &resolved, None, None);
+    let elapsed = started.elapsed();
+    let evals = DRAWN_OPACITY_EVALS.get();
+
+    assert!(found.is_empty(), "hidden artboard should suppress issues");
+    assert!(
+        evals <= 2,
+        "expected ancestor visibility evaluated once per ancestor (<= 2), got {evals}"
+    );
+    assert!(
+        elapsed.as_secs_f64() < 10.0,
+        "wide bound artboard took {elapsed:?} (limit 10s)"
+    );
+}

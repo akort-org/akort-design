@@ -23,6 +23,7 @@ mod filter;
 mod format;
 mod id_report;
 pub mod inspect;
+mod lint_modes;
 mod list_cache_types;
 mod list_render;
 mod load;
@@ -34,6 +35,7 @@ pub mod render_pool;
 pub mod render_session;
 mod resolve;
 mod undrawn_glass;
+mod unscaled_boolean;
 
 pub use crate::assets::png_budget::decode_png_rgba_budgeted;
 pub use cache::{

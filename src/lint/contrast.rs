@@ -6,7 +6,7 @@ use crate::ir::{
     PaintKind, ResolvedView, TextPaintSource, TextRun, TextStyle, VariableValue,
     node_text_paint_source, split_ref,
 };
-use crate::layout::{materialize_node_bindings, resolve_occurrence};
+use crate::layout::{materialize_node_bindings, resolve_occurrence_node};
 
 mod area;
 mod compose;
@@ -16,7 +16,7 @@ mod rule;
 mod scene;
 mod shape;
 
-pub(crate) use rule::ContrastRule;
+pub(crate) use rule::{ContrastByOccurrence, ContrastRule, contrast_issues};
 
 pub const WCAG_NORMAL_THRESHOLD: f64 = 4.5;
 pub const WCAG_LARGE_THRESHOLD: f64 = 3.0;
@@ -392,6 +392,33 @@ fn collect_ancestors_and_backdrop<'a>(
     (ancestors, page_backdrop(doc, resolved, root_source))
 }
 
+/// `node` as the renderers draw it, with the tokens and shared styles of its occurrence applied.
+fn drawn_node<'a>(
+    occ_id: &OccurrenceId,
+    node: &'a NodeRecord,
+    resolved: &ResolvedView,
+) -> Cow<'a, NodeRecord> {
+    let inst = resolved.instances.get(occ_id);
+    materialize_node_bindings(node, occ_id, inst.map(|own| &own.source_node_id), resolved)
+}
+
+#[cfg(test)]
+thread_local! {
+    static DRAWN_OPACITY_EVALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The opacity that a layer is drawn with, zero for a hidden one.
+fn drawn_opacity(occ_id: &OccurrenceId, node: &NodeRecord, resolved: &ResolvedView) -> f32 {
+    #[cfg(test)]
+    DRAWN_OPACITY_EVALS.with(|count| count.set(count.get() + 1));
+    let drawn = drawn_node(occ_id, node, resolved);
+    if drawn.visible {
+        drawn.opacity.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 pub fn has_visible_ancestor_chain(
     occ_id: &OccurrenceId,
     doc: &AkDesignDocument,
@@ -400,16 +427,16 @@ pub fn has_visible_ancestor_chain(
     let (ancestors, _) = collect_ancestors_and_backdrop(occ_id, doc, resolved);
     ancestors
         .iter()
-        .all(|(_, anc_node)| anc_node.visible && anc_node.opacity > 0.0)
+        .all(|(occ, node)| drawn_opacity(occ, node, resolved) > 0.0)
 }
 
 /// Text of a component definition that paints nothing behind it: only an instance knows its backdrop.
-pub(crate) fn has_unknown_backdrop(
-    occ_id: &OccurrenceId,
+fn is_unknown_backdrop(
+    ancestors: &[(OccurrenceId, &NodeRecord)],
+    page_bg: Option<ColorRgba>,
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
 ) -> bool {
-    let (ancestors, page_bg) = collect_ancestors_and_backdrop(occ_id, doc, resolved);
     let outermost = ancestors
         .iter()
         .rev()
@@ -423,15 +450,14 @@ pub(crate) fn has_unknown_backdrop(
             .any(|(occ, node)| paints_backdrop(occ, node, doc, resolved))
 }
 
-/// Whether the renderers draw any fill of this node. Unlike `resolve_node_fill_stack` this counts
-/// every kind of paint and takes the opacity they use, where a bound colour's alpha replaces it.
+/// Whether the renderers draw any fill of this node without building its child list.
 fn paints_backdrop(
     occ_id: &OccurrenceId,
     node: &NodeRecord,
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
 ) -> bool {
-    let Some(drawn) = resolve_occurrence(doc, resolved, occ_id, &node.id) else {
+    let Some(drawn) = resolve_occurrence_node(doc, resolved, occ_id, &node.id) else {
         return true;
     };
     let token_alpha = |token: &Option<String>| {
@@ -441,11 +467,10 @@ fn paints_backdrop(
         color.map_or(0.0, |color| color.a)
     };
     // The renderers draw the asset of an image node that states no fills.
-    let is_bare_image = drawn.node.kind == NodeKind::Image
-        && drawn.node.fills.is_empty()
-        && drawn.node.image_asset.is_some();
+    let is_bare_image =
+        drawn.kind == NodeKind::Image && drawn.fills.is_empty() && drawn.image_asset.is_some();
     is_bare_image
-        || drawn.node.fills.iter().any(|paint| {
+        || drawn.fills.iter().any(|paint| {
             let inked = match &paint.kind {
                 PaintKind::Solid { color, token_ref } => {
                     color.a > 0.0 || token_alpha(token_ref) > 0.0
@@ -474,11 +499,7 @@ pub fn resolve_effective_text_pair(
 
     // Composite innermost-to-outermost to match isolated group opacity rendering.
     for (anc_occ, anc_node) in &ancestors {
-        let op = if anc_node.visible {
-            anc_node.opacity.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let op = drawn_opacity(anc_occ, anc_node, resolved);
         if let Some(fill) = resolve_node_fill_stack(anc_occ, anc_node, resolved) {
             fg_layer = composite_over(fg_layer, fill);
             bg_layer = composite_over(bg_layer, fill);
@@ -504,11 +525,7 @@ pub fn resolve_effective_background(
     let mut bg_layer = ColorRgba::new(0.0, 0.0, 0.0, 0.0);
 
     for (anc_occ, anc_node) in &ancestors {
-        let op = if anc_node.visible {
-            anc_node.opacity.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let op = drawn_opacity(anc_occ, anc_node, resolved);
         if let Some(fill) = resolve_node_fill_stack(anc_occ, anc_node, resolved) {
             bg_layer = composite_over(bg_layer, fill);
         }
@@ -526,12 +543,8 @@ struct PaintedText<'a> {
 
 impl<'a> PaintedText<'a> {
     fn new(occ_id: &OccurrenceId, node: &'a NodeRecord, resolved: &'a ResolvedView) -> Self {
-        let source_id = resolved
-            .instances
-            .get(occ_id)
-            .map(|inst| &inst.source_node_id);
         Self {
-            node: materialize_node_bindings(node, occ_id, source_id, resolved),
+            node: drawn_node(occ_id, node, resolved),
             resolved,
         }
     }

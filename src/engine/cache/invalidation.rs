@@ -1,13 +1,14 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use crate::ir::{
-    AkDesignDocument, ConstraintAxis, NodeId, NodeKind, OverrideValue, PreservedFigData,
-    SizingMode, ThemeOverlay, ViewportSpec, WireGuid,
+    AkDesignDocument, ConstraintAxis, NodeId, NodeKind, NodeRecord, OverrideValue,
+    PreservedFigData, SizingMode, ThemeOverlay, ViewportSpec, WireGuid,
 };
 use crate::kiwi::schema_table::{
     KiwiSchema, KiwiValue, decode_binary_schema_with_limits, try_default_fig_schema,
 };
 use crate::kiwi::stream::WireStoreReader;
+use crate::layout::layout_may_resize;
 use crate::limits::{DesignLimits, MemoryReservation, RequestMemoryBudget};
 use crate::split_io::baselines::{
     BaselineDigests, LegacyDigestMatcher, compute_single_node_baseline_digest,
@@ -19,6 +20,25 @@ use super::{
     is_auto_layout, is_non_default_mode, match_token_in_doc, node_references_invalidated_resource,
     propagate_variable_aliases, reference_name, style_references_invalidated_token,
 };
+
+/// Whether the children of `node` scale: it is a boolean or a group inside one, and a size on the way up can change.
+fn scales_children(
+    doc: &AkDesignDocument,
+    node: &NodeRecord,
+    size_overridden: &BTreeSet<&str>,
+) -> bool {
+    let parent_of = |node: &NodeRecord| doc.nodes.get(node.parent.as_ref()?);
+    let mut may_resize = false;
+    // The bound only guards against a malformed tree.
+    std::iter::successors(Some(node), |node| parent_of(node))
+        .take(doc.nodes.len())
+        .take_while(|node| matches!(node.kind, NodeKind::BooleanOperation | NodeKind::Group))
+        .any(|layer| {
+            may_resize |= size_overridden.contains(layer.id.as_str())
+                || layout_may_resize(layer, parent_of(layer));
+            may_resize && layer.kind == NodeKind::BooleanOperation
+        })
+}
 
 pub fn compute_invalidation_closure(
     doc: &AkDesignDocument,
@@ -246,6 +266,7 @@ pub fn compute_invalidation_closure(
                 .push(inst_id.clone());
         }
     };
+    let mut size_overridden: BTreeSet<&str> = BTreeSet::new();
     for (nid, node) in &doc.nodes {
         if let Some(comp_id) = &node.component_id {
             register_comp_ref(comp_id, nid);
@@ -253,6 +274,9 @@ pub fn compute_invalidation_closure(
         for ov in &node.instance_overrides {
             if let OverrideValue::ComponentSwap(swap_id) = &ov.value {
                 register_comp_ref(swap_id, nid);
+            }
+            if matches!(ov.value, OverrideValue::Size { .. }) {
+                size_overridden.extend(ov.target_path.rsplit('/').next());
             }
         }
     }
@@ -285,9 +309,11 @@ pub fn compute_invalidation_closure(
                 enqueue_node(cid, doc, &mut invalidated_nodes, &mut queue);
             }
         } else {
+            let is_scaled = scales_children(doc, node, &size_overridden);
             for cid in &node.children {
                 if let Some(child) = doc.nodes.get(cid)
-                    && (child.layout_sizing_h == SizingMode::Fill
+                    && (is_scaled
+                        || child.layout_sizing_h == SizingMode::Fill
                         || child.layout_sizing_v == SizingMode::Fill
                         || child.constraints.horizontal != ConstraintAxis::Min
                         || child.constraints.vertical != ConstraintAxis::Min)

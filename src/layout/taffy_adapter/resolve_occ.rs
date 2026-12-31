@@ -53,6 +53,7 @@ fn has_occurrence_entry(resolved: &ResolvedView, occ: &OccurrenceId) -> bool {
         || resolved.layout.contains_key(occ)
         || resolved.bindings.node_values.contains_key(occ)
         || resolved.bindings.resolved_styles.contains_key(occ)
+        || resolved.bindings.authored_sizes.contains_key(occ)
         || resolved.world_transforms.contains_key(occ)
 }
 
@@ -641,6 +642,25 @@ fn materialize_with_alpha<'a>(
     apply_effective_auto_resize(out)
 }
 
+/// The node of [`resolve_occurrence`] without the list of its children, whose cost grows with their number.
+pub(crate) fn resolve_occurrence_node<'a>(
+    doc: &'a AkDesignDocument,
+    resolved: &'a ResolvedView,
+    occ_id: &OccurrenceId,
+    source_id: &NodeId,
+) -> Option<Cow<'a, NodeRecord>> {
+    let (stated, source_id) = match resolved.instances.get(occ_id) {
+        Some(inst) => (&inst.effective_node, &inst.source_node_id),
+        None => {
+            let raw_node = lookup_raw_node(doc, occ_id, source_id)?;
+            (raw_node, &raw_node.id)
+        }
+    };
+    let mode = PaintAlphaMode::VariableAlphaWins;
+    let node = materialize_with_alpha(stated, occ_id, Some(source_id), resolved, mode);
+    Some(limited(node).0)
+}
+
 pub fn resolve_occurrence<'a>(
     doc: &'a AkDesignDocument,
     resolved: &'a ResolvedView,
@@ -695,6 +715,41 @@ pub fn resolve_occurrence<'a>(
         children,
         is_limited,
     })
+}
+
+/// The size at which the children of `node` were placed: that of the component for an instance, else its own.
+///
+/// The operands of a boolean have rules of their own, in `boolean_scale`.
+pub(crate) fn unresized_size(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    occ_id: &OccurrenceId,
+    node: &NodeRecord,
+) -> (f32, f32) {
+    let own = (node.width, node.height);
+    if node.kind != NodeKind::Instance {
+        return own;
+    }
+    let shown = resolved.instances.get(occ_id);
+    let component = shown
+        .and_then(|inst| inst.component_id.as_ref())
+        .or(node.component_id.as_ref())
+        .and_then(|id| doc.nodes.get(id))
+        .filter(|component| component.kind == NodeKind::Component);
+    let Some(component) = component else {
+        return own;
+    };
+    let stated = |side: f32, own: f32| {
+        if side.is_finite() && side > 0.0 {
+            side
+        } else {
+            own
+        }
+    };
+    (
+        stated(component.width, own.0),
+        stated(component.height, own.1),
+    )
 }
 
 #[cfg(test)]

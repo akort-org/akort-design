@@ -130,7 +130,30 @@ pub(crate) fn lint_view_scoped(
     config: &LintConfig,
     scope: Option<&LintScope>,
 ) -> LintReport {
-    let (mut issues, overlaps) = rules::run_rules(doc, resolved, source_index, config, scope);
+    collect_findings(doc, resolved, source_index, config, scope).into_report(
+        doc,
+        resolved,
+        source_index,
+    )
+}
+
+/// The findings of one view before they are sorted, joined and counted.
+pub(crate) struct Findings {
+    pub(crate) issues: Vec<LintIssue>,
+    /// The `wcag-contrast` part of `issues`, whether in scope or not.
+    pub(crate) contrast: contrast::ContrastByOccurrence,
+    overlaps: OverlapAnalysis,
+}
+
+pub(crate) fn collect_findings(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    source_index: Option<&ProjectSourceIndex>,
+    config: &LintConfig,
+    scope: Option<&LintScope>,
+) -> Findings {
+    let (mut issues, overlaps, contrast) =
+        rules::run_rules(doc, resolved, source_index, config, scope);
     issues.extend(dedup::lint_reuse_scoped(
         doc,
         resolved,
@@ -144,46 +167,66 @@ pub(crate) fn lint_view_scoped(
         ignored.retain(|issue| issue.node_id.as_ref().is_some_and(|id| shown.contains(id)));
     }
     issues.extend(ignored);
-
-    issues.sort_by(|a, b| {
-        a.severity
-            .cmp(&b.severity)
-            .then_with(|| a.rule.cmp(&b.rule))
-            .then_with(|| a.file.cmp(&b.file))
-            .then_with(|| a.line.cmp(&b.line))
-            .then_with(|| a.node_id.cmp(&b.node_id))
-            .then_with(|| a.message.cmp(&b.message))
-            .then_with(|| a.fix_hint.cmp(&b.fix_hint))
-    });
-
-    let merged = merge_repeats(issues);
-    let index: BTreeMap<&str, usize> = merged
-        .iter()
-        .enumerate()
-        .filter(|(_, (issue, _))| issue.rule == RULE_NO_OVERLAPPING_SIBLINGS)
-        .map(|(at, (issue, _))| (issue.message.as_str(), at))
-        .collect();
-    let overlap_groups = rules::overlap_groups(doc, resolved, source_index, &overlaps, &index);
-    let issues: Vec<LintIssue> = merged.into_iter().map(with_count).collect();
-
-    let mut error_count = 0usize;
-    let mut warning_count = 0usize;
-    let mut info_count = 0usize;
-    for issue in &issues {
-        match issue.severity {
-            LintSeverity::Error => error_count += 1,
-            LintSeverity::Warning => warning_count += 1,
-            LintSeverity::Info => info_count += 1,
-        }
-    }
-
-    LintReport {
+    Findings {
         issues,
+        contrast,
         overlaps,
-        error_count,
-        warning_count,
-        info_count,
-        overlap_groups,
+    }
+}
+
+impl Findings {
+    /// The report of the view that the findings come from.
+    pub(crate) fn into_report(
+        self,
+        doc: &AkDesignDocument,
+        resolved: &ResolvedView,
+        source_index: Option<&ProjectSourceIndex>,
+    ) -> LintReport {
+        let Self {
+            mut issues,
+            overlaps,
+            ..
+        } = self;
+        issues.sort_by(|a, b| {
+            a.severity
+                .cmp(&b.severity)
+                .then_with(|| a.rule.cmp(&b.rule))
+                .then_with(|| a.file.cmp(&b.file))
+                .then_with(|| a.line.cmp(&b.line))
+                .then_with(|| a.node_id.cmp(&b.node_id))
+                .then_with(|| a.message.cmp(&b.message))
+                .then_with(|| a.fix_hint.cmp(&b.fix_hint))
+        });
+
+        let merged = merge_repeats(issues);
+        let index: BTreeMap<&str, usize> = merged
+            .iter()
+            .enumerate()
+            .filter(|(_, (issue, _))| issue.rule == RULE_NO_OVERLAPPING_SIBLINGS)
+            .map(|(at, (issue, _))| (issue.message.as_str(), at))
+            .collect();
+        let overlap_groups = rules::overlap_groups(doc, resolved, source_index, &overlaps, &index);
+        let issues: Vec<LintIssue> = merged.into_iter().map(with_count).collect();
+
+        let mut error_count = 0usize;
+        let mut warning_count = 0usize;
+        let mut info_count = 0usize;
+        for issue in &issues {
+            match issue.severity {
+                LintSeverity::Error => error_count += 1,
+                LintSeverity::Warning => warning_count += 1,
+                LintSeverity::Info => info_count += 1,
+            }
+        }
+
+        LintReport {
+            issues,
+            overlaps,
+            error_count,
+            warning_count,
+            info_count,
+            overlap_groups,
+        }
     }
 }
 

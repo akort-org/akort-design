@@ -170,7 +170,7 @@ fn disabled_overlap_rule_does_not_starve_enabled_rule() {
     assert!(!analysis.truncated);
     assert!(analysis.reports.iter().all(|r| r.kind == "sibling-overlap"));
     assert_eq!(analysis.reports.len(), 1);
-    let (issues, _) = run_rules(&doc, &res, None, &cfg, None);
+    let (issues, ..) = run_rules(&doc, &res, None, &cfg, None);
     assert!(!issues.iter().any(|i| i.rule == RULE_NO_PARENT_OVERFLOW));
     assert!(
         issues
@@ -277,7 +277,7 @@ fn disabled_overlap_rule_does_not_starve_enabled_rule() {
             .all(|r| r.kind == "parent-overflow")
     );
     assert_eq!(analysis2.reports.len(), 1);
-    let (issues2, _) = run_rules(&doc2, &res2, None, &cfg_no_sib, None);
+    let (issues2, ..) = run_rules(&doc2, &res2, None, &cfg_no_sib, None);
     assert!(
         !issues2
             .iter()

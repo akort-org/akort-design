@@ -35,6 +35,7 @@ pub use baselines::{
     populate_baseline_digests,
 };
 pub use envelope::{serialize_fig_envelope_sidecar, serialize_sync_back_fig_envelope_sidecar};
+pub(crate) use extract::Extraction;
 pub use extract::{extract_component, extract_component_with_limits};
 pub(crate) use gitignore::PROJECT_GITIGNORE;
 pub use gitignore::plan_project_gitignore;

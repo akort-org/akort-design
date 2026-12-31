@@ -12,6 +12,7 @@ use crate::layout::{
 use crate::raster::is_active_sibling_mask;
 
 use super::compose::{Group, Item};
+use super::drawn_node;
 use super::look::Look;
 use super::shape::{Edges, Shape, is_disjoint};
 
@@ -227,10 +228,12 @@ impl<'a> Scene<'a> {
             for (position, &child) in children.order.iter().enumerate() {
                 self.layers[child].position = position;
             }
-            let Layer { inst, place, .. } = &self.layers[at];
+            let Layer {
+                occ, inst, place, ..
+            } = &self.layers[at];
             let [w, h] = place.size;
-            let node = &inst.effective_node;
-            let (x, y, w, h) = compute_transformed_render_bounds(node, place.world, w, h, &below);
+            let node = drawn_node(occ, &inst.effective_node, self.resolved);
+            let (x, y, w, h) = compute_transformed_render_bounds(&node, place.world, w, h, &below);
             self.layers[at].bounds = [x, y, x + w, y + h];
             self.layers[at].children = children;
         }
@@ -238,7 +241,11 @@ impl<'a> Scene<'a> {
 
     fn siblings(&self, order: Vec<usize>) -> Siblings {
         let bounds: Vec<Edges> = order.iter().map(|&at| self.layers[at].bounds).collect();
-        let is_mask = |at: usize| is_active_sibling_mask(&self.layers[at].inst.effective_node);
+        let is_mask = |at: usize| {
+            let Layer { occ, inst, .. } = &self.layers[at];
+            let node = &inst.effective_node;
+            node.is_mask && is_active_sibling_mask(&drawn_node(occ, node, self.resolved))
+        };
         Siblings {
             masks: (0..order.len()).filter(|&p| is_mask(order[p])).collect(),
             tree: PaintTree::new(&bounds),
@@ -373,7 +380,7 @@ impl<'a> Scene<'a> {
         out: &mut Vec<Item>,
     ) {
         let at = siblings.order[position];
-        if is_active_sibling_mask(&self.layers[at].inst.effective_node) {
+        if siblings.masks.binary_search(&position).is_ok() {
             return;
         }
         let Some(mask) = self.mask_of(siblings, position) else {

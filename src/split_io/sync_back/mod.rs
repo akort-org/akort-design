@@ -556,7 +556,9 @@ pub fn sync_back_with_budget(
     validate_merged_modules_pre_localize(&updated_modules)?;
 
     new_page_paths.retain(|p| !deleted_paths.contains(p));
-    let needs_root_order = any_page_needs_root_order(&updated_modules, &new_page_paths);
+    // Beside a preserved file, a manifest without the list means that an older version wrote it.
+    let needs_root_order = edited_doc.preserved.is_some()
+        || any_page_needs_root_order(&updated_modules, &new_page_paths);
     let mut raw_page_root_order: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for rel_path in &new_page_paths {
         if let Some(module) = updated_modules.get(rel_path)

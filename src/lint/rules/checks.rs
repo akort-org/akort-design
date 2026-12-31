@@ -4,7 +4,7 @@ use crate::ir::{
     ProjectSourceIndex, ResolvedView, SharedStyle, SharedStyleKind, TextStyle,
 };
 use crate::lint::LintScope;
-use crate::lint::contrast::ContrastRule;
+use crate::lint::contrast::{ContrastByOccurrence, ContrastRule};
 
 use super::{
     LintConfig, OverlapAnalysis, RULE_CONSISTENT_TYPOGRAPHY, RULE_MAX_NESTING_DEPTH,
@@ -24,7 +24,7 @@ pub(crate) fn run_rules(
     source_index: Option<&ProjectSourceIndex>,
     config: &LintConfig,
     scope: Option<&LintScope>,
-) -> (Vec<LintIssue>, OverlapAnalysis) {
+) -> (Vec<LintIssue>, OverlapAnalysis, ContrastByOccurrence) {
     let mut issues = Vec::new();
     // Where the issues of each occurrence start.
     let mut starts: Vec<(usize, &OccurrenceId)> = Vec::new();
@@ -45,6 +45,7 @@ pub(crate) fn run_rules(
         .collect();
     let depths = compute_depths(resolved);
     let contrast_rule = ContrastRule::new(doc, resolved);
+    let mut contrast = ContrastByOccurrence::new();
 
     for (at, (occ_id, inst)) in resolved.instances.iter().enumerate() {
         let node = &inst.effective_node;
@@ -95,6 +96,15 @@ pub(crate) fn run_rules(
                 ),
                 Some("Flatten unnecessary wrapper frames or extract a sub-component".to_owned()),
             ));
+        }
+
+        // A token may show what is stored hidden, so this rule looks at the drawn values itself.
+        if config.is_rule_enabled(RULE_WCAG_CONTRAST) {
+            let own = contrast_rule.check(occ_id, inst, source_index);
+            if !own.is_empty() {
+                issues.extend(own.iter().cloned());
+                contrast.insert(occ_id.clone(), own);
+            }
         }
 
         if !node.visible {
@@ -403,10 +413,6 @@ pub(crate) fn run_rules(
                     Some(format!("Bind `style_refs.text` to `{style_key}`")),
                 ));
             }
-
-            if config.is_rule_enabled(RULE_WCAG_CONTRAST) {
-                contrast_rule.check(occ_id, inst, source_index, &mut issues);
-            }
         }
     }
 
@@ -464,7 +470,7 @@ pub(crate) fn run_rules(
         }
     }
 
-    (issues, overlaps)
+    (issues, overlaps, contrast)
 }
 
 /// Drops the issues of occurrences outside `scope`; `starts` gives the first issue of each occurrence.

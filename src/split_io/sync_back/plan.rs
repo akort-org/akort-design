@@ -4,8 +4,8 @@ use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{
     AkDesignDocument, AssetStore, CapabilityDiagnostic, EditPlan, FilePrecondition, ModuleKind,
-    NodeId, ParseMode, ParsedModule, PlannedFileDelete, PlannedFileWrite, SplitProject, UseDecl,
-    VariableCollection,
+    NodeId, PageMeta, ParseMode, ParsedModule, PlannedFileDelete, PlannedFileWrite, SplitProject,
+    UseDecl, VariableCollection,
 };
 use crate::limits::{DesignLimits, RequestMemoryBudget, ReservationHandle};
 use crate::linker::graph::is_synthetic_default_page;
@@ -337,6 +337,19 @@ fn module_unchanged(original: &ParsedModule, updated: &ParsedModule) -> bool {
     }
 }
 
+/// Only the list in the manifest puts a master with a file of its own on a page.
+fn has_component_root(
+    module: &ParsedModule,
+    page: &PageMeta,
+    modules: &BTreeMap<String, ParsedModule>,
+) -> bool {
+    let roots: BTreeSet<&NodeId> = page.root_children.iter().collect();
+    let used = module.uses.iter();
+    used.filter_map(|decl| modules.get(&decl.module_path))
+        .filter(|used| used.kind == ModuleKind::Component)
+        .any(|used| used.document.nodes.keys().any(|id| roots.contains(id)))
+}
+
 pub(super) fn any_page_needs_root_order(
     updated_modules: &BTreeMap<String, ParsedModule>,
     page_paths: &[String],
@@ -348,6 +361,9 @@ pub(super) fn any_page_needs_root_order(
         let Some(page) = module.document.pages.first() else {
             continue;
         };
+        if has_component_root(module, page, updated_modules) {
+            return true;
+        }
         if page.root_children.len() <= 1 {
             continue;
         }

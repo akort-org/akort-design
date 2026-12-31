@@ -12,7 +12,7 @@ use crate::ir::{
 };
 use crate::limits::RequestMemoryBudget;
 use crate::lint::rules::detect_overlaps_scoped_with_limits;
-use crate::lint::{LintConfig, LintPreset, LintReport, OverlapAnalysis, lint_view_scoped};
+use crate::lint::{LintConfig, LintPreset, LintReport, OverlapAnalysis};
 use crate::raster::{DiffBounds, diff_rgba_with_bounds_precharged};
 use crate::scene::emit_metadata_xml_with_limits;
 use crate::traits::DesignService;
@@ -23,6 +23,7 @@ use super::filter::{
     parse_mode_string_for_doc, parse_viewport_size_str, resolve_metadata_root_id,
     validate_render_request,
 };
+use super::lint_modes::LintRequest;
 use super::{
     DesignEngine, DiffPixelInputs, ListCacheMode, MatrixSweepCell, MatrixSweepOptions,
     RenderRequest,
@@ -127,7 +128,7 @@ impl DesignEngine {
                     .with_response_limit_bytes(peek.effective_limits.max_mcp_response_bytes));
             }
 
-            let resolved = self.resolve_linked_view_with_limits(
+            let mut resolved = self.resolve_linked_view_with_limits(
                 &linked.document,
                 eff_overlay.as_ref(),
                 None,
@@ -137,13 +138,15 @@ impl DesignEngine {
                 Some(raw) => Some(lint_scope(&linked.document, &resolved, raw)?),
                 None => None,
             };
-            let lint = lint_view_scoped(
-                &linked.document,
-                &resolved,
-                Some(&linked.source_index),
-                &lint_config,
-                scope.as_ref(),
-            );
+            let request = LintRequest {
+                linked: &linked,
+                overlay: eff_overlay.as_ref(),
+                viewport: None,
+                config: &lint_config,
+                scope: scope.as_ref(),
+                limits: &peek.effective_limits,
+            };
+            let lint = self.lint_in_every_mode(&request, &mut resolved)?;
             let summary = format!(
                 "Lint `{file}`: {} error(s), {} warning(s), {} info",
                 lint.error_count, lint.warning_count, lint.info_count

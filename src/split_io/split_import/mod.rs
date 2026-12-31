@@ -36,8 +36,9 @@ pub(crate) use assets_promote::{
 pub(crate) use component_places::ComponentPlaces;
 pub(crate) use partition::{is_top_level_on_page, validate_document_budgets_with_limits};
 pub(crate) use uses::{
-    build_component_name_index, disambiguate_alias, merge_page_uses_preserving_ownership,
-    merge_uses_preserving_aliases, page_uses_need_alias_update, resolve_component_target_module,
+    SYMBOL_ONLY_PAGE_ALIAS_PREFIX, aliases_place_masters, build_component_name_index,
+    disambiguate_alias, merge_page_uses_preserving_ownership, merge_uses_preserving_aliases,
+    page_uses_need_alias_update, resolve_component_target_module,
 };
 
 const SINGLE_FILE_SIZE_LIMIT_LABEL: &str =

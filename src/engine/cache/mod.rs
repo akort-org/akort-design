@@ -28,7 +28,7 @@ use crate::limits::{MAX_FIG_INPUT_BYTES, RequestMemoryBudget};
 use crate::linker::{LinkedProject, build_cache_key_for_project, sha256_hex};
 use crate::variables::resolve::shadow_token;
 
-pub const COMPILER_VERSION: &str = concat!("akort-design-", env!("CARGO_PKG_VERSION"), "-r60");
+pub const COMPILER_VERSION: &str = concat!("akort-design-", env!("CARGO_PKG_VERSION"), "-r61");
 pub const SCHEMA_VERSION: &str = "fig-kiwi-103";
 pub const DESIGN_CACHE_DIR: &str = ".akort/design-cache";
 pub(crate) const MAX_CACHE_DIAG_BYTES: usize = 1024 * 1024;
@@ -624,7 +624,7 @@ fn is_master(kind: NodeKind) -> bool {
     matches!(kind, NodeKind::Component | NodeKind::ComponentSet)
 }
 
-fn is_container(kind: NodeKind) -> bool {
+pub(super) fn is_container(kind: NodeKind) -> bool {
     matches!(kind, NodeKind::Document | NodeKind::Canvas)
 }
 
@@ -713,20 +713,43 @@ pub(super) fn with_transient_components<'a>(
     if roots.is_empty() {
         return (Cow::Borrowed(doc), roots);
     }
+    (Cow::Owned(with_internal_roots(doc, &roots)), roots)
+}
+
+fn with_internal_roots(doc: &AkDesignDocument, roots: &[NodeId]) -> AkDesignDocument {
     let mut augmented = doc.clone();
-    match existing {
-        Some(idx) => augmented.pages[idx]
-            .root_children
-            .extend(roots.iter().cloned()),
+    match augmented
+        .pages
+        .iter_mut()
+        .find(|page| is_internal_page(page))
+    {
+        Some(page) => page.root_children.extend(roots.iter().cloned()),
         None => augmented.pages.push(PageMeta {
             id: NodeId::new(INTERNAL_COMPONENTS_PAGE_ID),
             name: "Internal Components".to_owned(),
             background: None,
             background_token: None,
-            root_children: roots.clone(),
+            root_children: roots.to_vec(),
         }),
     }
-    (Cow::Owned(augmented), roots)
+    augmented
+}
+
+/// Puts `requested` roots that lie on no page on the transient internal page, next to all that the exporter puts there.
+pub(super) fn with_requested_roots(
+    doc: &AkDesignDocument,
+    requested: BTreeSet<NodeId>,
+) -> Cow<'_, AkDesignDocument> {
+    if requested.is_empty() {
+        return Cow::Borrowed(doc);
+    }
+    let mut roots = unplaced_component_roots(doc);
+    let internal = doc.pages.iter().find(|page| is_internal_page(page));
+    roots.retain(|root| internal.is_none_or(|page| !page.root_children.contains(root)));
+    let others = requested.into_iter().filter(|id| !roots.contains(id));
+    let others: Vec<NodeId> = others.collect();
+    roots.extend(others);
+    Cow::Owned(with_internal_roots(doc, &roots))
 }
 
 pub(super) fn view_covers_roots(view: &ResolvedView, roots: &[NodeId]) -> bool {

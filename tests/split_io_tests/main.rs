@@ -1,12 +1,14 @@
 mod baselines;
 mod common;
 mod extract;
+mod extract_comments;
 mod gitignore;
 mod limits_regressions_a;
 mod limits_regressions_b;
 mod limits_regressions_c;
 mod limits_regressions_d;
 mod nested_components;
+mod page_masters;
 mod scoped_ids;
 mod scoped_ids_single_file;
 #[path = "../fixtures/shadow_document.rs"]

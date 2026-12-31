@@ -19,8 +19,9 @@ use crate::variables::resolve::{
     page_background, report_ignored_values, resolve_view_bindings_with_diagnostics,
 };
 
-use super::cache::stale_stored_text_nodes;
+use super::cache::{is_container, stale_stored_text_nodes, with_requested_roots};
 use super::undrawn_glass::report_undrawn_glass;
+use super::unscaled_boolean::report_unscaled_booleans;
 use crate::ir::extend_diagnostics_dedup;
 
 /// The page roots to resolve; a page without an entry is left out, `None` stands for all its roots.
@@ -52,6 +53,14 @@ pub(crate) fn resolve_scoped_view(
     let limits = limits.clamped_to_hard_ceilings();
     validate_tree_with_limits(doc, &limits)?;
 
+    let computed_for = reason_to_compute(overlay, viewport);
+    let requested = match (figma_render_facts(doc), computed_for) {
+        // The file itself says where the layers of its hidden masters are.
+        (Some(_), None) => BTreeSet::new(),
+        _ => unplaced_roots_of_targets(doc, targets.unwrap_or_default()),
+    };
+    let doc = with_requested_roots(doc, requested);
+    let doc = doc.as_ref();
     let scope = targets.and_then(|targets| roots_of_targets(doc, targets, viewport.is_some()));
     let pages: Vec<(&NodeId, Option<&BTreeSet<NodeId>>)> = doc
         .pages
@@ -107,7 +116,6 @@ pub(crate) fn resolve_scoped_view(
 
     let stale = stale_stored_text_nodes(doc);
     let facts = figma_render_facts(doc);
-    let computed_for = reason_to_compute(overlay, viewport);
     if let (Some(facts), None) = (facts, computed_for) {
         let input = StoredLayoutInput {
             doc,
@@ -139,6 +147,11 @@ pub(crate) fn resolve_scoped_view(
             )?;
             resolved.layout.extend(layout);
             resolved.world_transforms.extend(transforms);
+        }
+        if !IgnoredInput::is_reported_by_compile(doc) {
+            let mut found = IgnoredInput::new(doc);
+            report_unscaled_booleans(doc, &resolved, &mut found);
+            extend_diagnostics_dedup(&mut resolved.diagnostics, found.into_diagnostics());
         }
     }
 
@@ -274,8 +287,13 @@ fn roots_of_target<'a>(
             .last()
     };
 
+    Some(vec![root_of_node(&node_of_target(doc, target)?)?])
+}
+
+/// The node that `target` names, or for a path into an instance the node at its start.
+fn node_of_target(doc: &AkDesignDocument, target: &str) -> Option<NodeId> {
     match doc.find_node(target) {
-        FoundNode::One(id) => return Some(vec![root_of_node(&id)?]),
+        FoundNode::One(id) => return Some(id),
         FoundNode::Many(_) => return None,
         FoundNode::None => {}
     }
@@ -285,10 +303,27 @@ fn roots_of_target<'a>(
         OccSegment::Address { file, local } => Cow::Owned(node_address(file, local)),
         OccSegment::Plain(seg) => Cow::Borrowed(seg),
     };
-    let FoundNode::One(first_id) = doc.find_node(&first_raw) else {
-        return None;
+    match doc.find_node(&first_raw) {
+        FoundNode::One(id) => Some(id),
+        FoundNode::Many(_) | FoundNode::None => None,
+    }
+}
+
+/// The outermost layers around the targets that lie on no page, such as an imported master.
+fn unplaced_roots_of_targets(doc: &AkDesignDocument, targets: &[&str]) -> BTreeSet<NodeId> {
+    let root_of = |target: &&str| -> Option<NodeId> {
+        let node = doc.nodes.get(&node_of_target(doc, target)?)?;
+        let around = std::iter::successors(Some(node), |node| doc.nodes.get(node.parent.as_ref()?));
+        let mut root = None;
+        for layer in around.take_while(|layer| !is_container(layer.kind)) {
+            if page_of_root(doc, &layer.id).is_some() {
+                return None;
+            }
+            root = Some(&layer.id);
+        }
+        root.cloned()
     };
-    Some(vec![root_of_node(&first_id)?])
+    targets.iter().filter_map(root_of).collect()
 }
 
 fn page_of_root<'a>(doc: &'a AkDesignDocument, id: &NodeId) -> Option<(&'a NodeId, &'a NodeId)> {
@@ -299,7 +334,9 @@ fn page_of_root<'a>(doc: &'a AkDesignDocument, id: &NodeId) -> Option<(&'a NodeI
 }
 
 fn bindings_are_empty(bindings: &ResolvedBindings) -> bool {
-    bindings.node_values.is_empty() && bindings.resolved_styles.is_empty()
+    bindings.node_values.is_empty()
+        && bindings.resolved_styles.is_empty()
+        && bindings.authored_sizes.is_empty()
 }
 
 /// Layout and recording ask whether the document binds anything at all, so a scope that binds nothing

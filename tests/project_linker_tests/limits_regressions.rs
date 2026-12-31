@@ -280,7 +280,8 @@ pages = ["pages/second.akdesign", "page.first"]
     );
     assert_eq!(
         linked.document.pages[1].root_children,
-        vec![NodeId::new("screen.home"), NodeId::new("comp.badge")]
+        vec![NodeId::new("screen.home")],
+        "nothing states that the master lies on the page"
     );
 
     let first_span = linked
@@ -310,7 +311,8 @@ pages = ["pages/second.akdesign", "page.first"]
     );
     assert_eq!(
         single_page_linked.document.pages[0].root_children,
-        vec![NodeId::new("screen.home"), NodeId::new("comp.badge")]
+        vec![NodeId::new("screen.home")],
+        "nothing states that the master lies on the page"
     );
 }
 

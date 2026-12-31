@@ -23,7 +23,7 @@ use crate::ir::{
 };
 use crate::traits::DesignFormatter;
 
-pub(crate) use comments::{Formatted, format_checked};
+pub(crate) use comments::{Formatted, MovedNodes, MovedTexts, format_checked, print_moved};
 use module::FormatCtx;
 pub(crate) use module::is_synthetic_default_page_id;
 

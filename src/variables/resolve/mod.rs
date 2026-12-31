@@ -117,12 +117,12 @@ impl DiagSink<'_> {
 }
 
 /// What a reference stands for, under the name of its variable alone.
-struct ResolvedRef<V> {
-    canonical: String,
+pub(super) struct ResolvedRef<V> {
+    pub(super) canonical: String,
     /// The value of the variable, which every map keyed by token name holds.
-    own: V,
+    pub(super) own: V,
     /// `own` with the alpha of the reference on it.
-    value: V,
+    pub(super) value: V,
 }
 
 pub(super) struct ResolveCtx<'a> {
@@ -318,7 +318,7 @@ impl<'a> ResolveCtx<'a> {
     }
 
     /// `None` when `diag` lets the dangling `raw_ref` keep the value stored beside it.
-    fn resolve_token_or_stored(
+    pub(super) fn resolve_token_or_stored(
         &self,
         raw_ref: &str,
         active_modes: &BTreeMap<String, String>,

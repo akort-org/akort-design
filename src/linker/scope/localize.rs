@@ -28,6 +28,7 @@ pub(crate) struct LocalizeReport {
     pub(crate) renamed: Vec<DisambiguatedNodeId>,
     final_locations: BTreeMap<NodeId, Option<(String, NodeId)>>,
     final_declaring_files: BTreeMap<NodeId, BTreeSet<String>>,
+    file_ids: BTreeMap<String, BTreeMap<NodeId, NodeId>>,
 }
 
 impl LocalizeReport {
@@ -55,6 +56,11 @@ impl LocalizeReport {
                     .map(|(_, new_id)| (old_id.clone(), new_id.clone()))
             })
             .collect()
+    }
+
+    /// The final id of what `rel_path` declared as `old_id` before localization.
+    pub(crate) fn id_in_file(&self, rel_path: &str, old_id: &NodeId) -> Option<&NodeId> {
+        self.file_ids.get(rel_path)?.get(old_id)
     }
 
     /// Formats a pre-localization node id for `akdesign.toml` (`page_root_order` / `child_order`): bare if globally unique, else `path#id`.
@@ -223,13 +229,15 @@ pub(crate) fn localize_selected_modules(
     targets: &mut BTreeMap<String, ParsedModule>,
     context: &BTreeMap<String, ParsedModule>,
 ) -> LocalizeReport {
-    let (plans, report) = build_project_plan(targets, context);
+    let (plans, mut report) = build_project_plan(targets, context);
     for (rel_path, module) in targets.iter_mut() {
         let Some(plan) = plans.get(rel_path) else {
             continue;
         };
         apply_module_plan(rel_path, module, plan, &plans, &report);
     }
+    let file_ids = plans.into_iter().map(|(path, plan)| (path, plan.remap));
+    report.file_ids = file_ids.collect();
     report
 }
 

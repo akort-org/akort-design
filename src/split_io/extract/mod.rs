@@ -1,7 +1,10 @@
+mod plan;
 mod rewrite;
 
 use std::collections::{BTreeMap, BTreeSet};
 
+pub(crate) use plan::Extraction;
+use plan::{IdTrail, owner_digest};
 use rewrite::{
     collect_and_validate_extracted_uses, validate_enclosing_component_overrides,
     validate_no_unresolved_local_dependencies,
@@ -10,21 +13,21 @@ use rewrite::{
 use crate::error::{DesignError, DesignResult};
 use crate::fs::FileDigest;
 use crate::ir::{
-    AkDesignDocument, BlendMode, EditPlan, FilePrecondition, ModuleKind, NodeId, NodeKind,
-    NodeRecord, ParsedModule, PlannedFileWrite, SourceId, SplitProject, Transform2D, UseDecl,
-    local_id, node_address, split_address, split_scoped_id,
+    AkDesignDocument, BlendMode, EditPlan, ModuleKind, NodeId, NodeKind, NodeRecord, ParsedModule,
+    SourceId, SplitProject, Transform2D, UseDecl, local_id, node_address, split_address,
+    split_scoped_id,
 };
 use crate::limits::DesignLimits;
 use crate::linker::graph::{classify_module_path, validate_folder_dag_edge};
 use crate::linker::scope::{localize_selected_modules, scope_modules};
 use crate::source_path::{ensure_free_of_twin, is_source_path, strip_source_ext};
-use crate::split_io::split_import::disambiguate_alias;
-use crate::split_io::{
-    check_source_size_with_limit, disambiguate_source_id, is_kebab_case, is_pascal_case,
-    require_existing_precondition,
+use crate::split_io::split_import::{
+    SYMBOL_ONLY_PAGE_ALIAS_PREFIX, aliases_place_masters, disambiguate_alias,
 };
+use crate::split_io::{disambiguate_source_id, is_kebab_case, is_pascal_case};
 use crate::traits::DesignFormatter;
 
+/// As [`extract_component_with_limits`] with the default limits.
 pub fn extract_component(
     project: &SplitProject,
     node_id: &NodeId,
@@ -44,6 +47,14 @@ pub fn extract_component(
     )
 }
 
+/// Plans to move `node_id` to a component file, printed by `formatter` from the modules alone.
+///
+/// Modules hold no comments, so the plan has none either. To change files that a user wrote, use
+/// [`DesignEngine::extract`](crate::engine::DesignEngine::extract), which keeps them.
+///
+/// # Errors
+/// Returns [`DesignError::Validation`] if the node cannot move or the path or name is invalid,
+/// [`DesignError::NotFound`] without such a node, and limit or formatter errors.
 pub fn extract_component_with_limits(
     project: &SplitProject,
     node_id: &NodeId,
@@ -53,8 +64,47 @@ pub fn extract_component_with_limits(
     formatter: &dyn DesignFormatter,
     limits: &DesignLimits,
 ) -> DesignResult<EditPlan> {
-    let clamped = limits.clamped_to_hard_ceilings();
-    let limits = &clamped;
+    let limits = &limits.clamped_to_hard_ceilings();
+    let extraction = Extraction::new(
+        project,
+        node_id,
+        target_kebab_path,
+        pascal_name,
+        existing_digests,
+        limits,
+    )?;
+    extraction.into_edit_plan_without_comments(formatter, limits)
+}
+
+impl Extraction {
+    /// Checks that `node_id` can move to `target_kebab_path` and makes the modules of both files.
+    pub(crate) fn new(
+        project: &SplitProject,
+        node_id: &NodeId,
+        target_kebab_path: &str,
+        pascal_name: &str,
+        existing_digests: &BTreeMap<String, FileDigest>,
+        limits: &DesignLimits,
+    ) -> DesignResult<Self> {
+        extract_modules(
+            project,
+            node_id,
+            target_kebab_path,
+            pascal_name,
+            existing_digests,
+            &limits.clamped_to_hard_ceilings(),
+        )
+    }
+}
+
+fn extract_modules(
+    project: &SplitProject,
+    node_id: &NodeId,
+    target_kebab_path: &str,
+    pascal_name: &str,
+    existing_digests: &BTreeMap<String, FileDigest>,
+    limits: &DesignLimits,
+) -> DesignResult<Extraction> {
     let kebab_stem = validate_component_target_path(target_kebab_path)?;
     if !is_pascal_case(pascal_name) {
         return Err(DesignError::Validation(format!(
@@ -115,7 +165,7 @@ pub fn extract_component_with_limits(
         )));
     }
 
-    let owner_precondition = require_existing_precondition(&owner_rel_path, existing_digests)?;
+    let owner_digest = owner_digest(&owner_rel_path, existing_digests)?;
     let projected_files = project
         .modules
         .len()
@@ -261,7 +311,7 @@ pub fn extract_component_with_limits(
 
     let mut extracted_slots = BTreeMap::new();
     if let Some(root_slots) = owner_module.slots.get(node_id) {
-        extracted_slots.insert(content_parent_id, root_slots.clone());
+        extracted_slots.insert(content_parent_id.clone(), root_slots.clone());
     }
     for desc_id in &descendant_ids {
         if let Some(slots) = owner_module.slots.get(desc_id) {
@@ -332,7 +382,14 @@ pub fn extract_component_with_limits(
         .iter()
         .map(|decl| decl.alias.clone())
         .collect();
-    let alias = disambiguate_alias(kebab_stem, &mut used_aliases);
+    let is_placed_by_alias = updated_owner.kind == ModuleKind::Page
+        && aliases_place_masters(&project.manifest, project.preservation.is_some());
+    let prefix = if is_placed_by_alias {
+        SYMBOL_ONLY_PAGE_ALIAS_PREFIX
+    } else {
+        ""
+    };
+    let alias = disambiguate_alias(&format!("{prefix}{kebab_stem}"), &mut used_aliases);
     updated_owner.uses.push(UseDecl {
         module_path: target_kebab_path.to_owned(),
         alias: alias.clone(),
@@ -391,12 +448,13 @@ pub fn extract_component_with_limits(
         .nodes
         .insert(node_id.clone(), instance_node);
 
-    let (new_component_module, updated_owner) = if scoped.is_some() {
+    let mut localized = None;
+    let (component, owner) = if scoped.is_some() {
         let mut targets = BTreeMap::from([
             (target_kebab_path.to_owned(), new_component_module),
             (owner_rel_path.clone(), updated_owner),
         ]);
-        let _ = localize_selected_modules(&mut targets, working_modules);
+        localized = Some(localize_selected_modules(&mut targets, working_modules));
         let new_comp = targets.remove(target_kebab_path).ok_or_else(|| {
             DesignError::Validation("missing extracted component module".to_owned())
         })?;
@@ -407,40 +465,26 @@ pub fn extract_component_with_limits(
     } else {
         (new_component_module, updated_owner)
     };
+    let source = project.modules.get(&owner_rel_path).ok_or_else(|| {
+        DesignError::NotFound(format!("module `{owner_rel_path}` not found in project"))
+    })?;
+    let nodes = IdTrail {
+        source,
+        owner_rel_path: &owner_rel_path,
+        component_rel_path: target_kebab_path,
+        root: (node_id, &content_parent_id),
+        descendants: &descendant_ids,
+        localized: localized.as_ref(),
+    }
+    .follow()?;
 
-    let new_component_src = formatter.format_module(&new_component_module)?;
-    check_source_size_with_limit(
-        new_component_src.len(),
-        limits.max_source_bytes,
-        "MAX_SOURCE_BYTES",
-    )?;
-    let updated_owner_src = formatter.format_module(&updated_owner)?;
-    check_source_size_with_limit(
-        updated_owner_src.len(),
-        limits.max_source_bytes,
-        "MAX_SOURCE_BYTES",
-    )?;
-
-    let mut writes = vec![
-        PlannedFileWrite {
-            rel_path: target_kebab_path.to_owned(),
-            contents: new_component_src.into_bytes(),
-            precondition: FilePrecondition::Absent,
-            stream_source: None,
-        },
-        PlannedFileWrite {
-            rel_path: owner_rel_path,
-            contents: updated_owner_src.into_bytes(),
-            precondition: owner_precondition,
-            stream_source: None,
-        },
-    ];
-    writes.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
-
-    Ok(EditPlan {
-        description: format!("extract component `{pascal_name}` to `{target_kebab_path}`"),
-        writes,
-        deletes: Vec::new(),
+    Ok(Extraction {
+        owner_rel_path,
+        owner_digest,
+        owner,
+        component,
+        component_name: pascal_name.to_owned(),
+        nodes,
     })
 }
 

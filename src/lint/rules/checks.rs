@@ -399,6 +399,7 @@ pub(crate) fn run_rules(
                 && let Some(matched) = find_matching_text_style_for_node(
                     doc,
                     resolved,
+                    source_id,
                     node,
                     text,
                     &text_styles,

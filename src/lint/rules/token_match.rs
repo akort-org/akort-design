@@ -4,8 +4,9 @@ use std::collections::BTreeMap;
 
 use crate::ir::binding::BindingField;
 use crate::ir::{
-    AkDesignDocument, ColorRgba, NodeRecord, ResolvedView, SharedStyle, SharedStyleKind, TextData,
-    TextPaintSource, TextStyle, VariableDef, VariableValue, has_visible_stroke, text_paint_source,
+    AkDesignDocument, ColorRgba, NodeId, NodeKind, NodeRecord, ResolvedView, SharedStyle,
+    SharedStyleKind, TextData, TextPaintSource, TextStyle, VariableDef, VariableValue,
+    has_visible_stroke, text_paint_source,
 };
 use crate::scene::tree::is_stroke_style_key;
 use crate::variables::resolve::{EveryMode, ModeCheck, ModeLists, token_color, token_target};
@@ -263,13 +264,30 @@ fn has_any_stroke(node: &NodeRecord) -> bool {
         || has_binding(node, BindingField::StrokeWeight)
 }
 
+fn is_in_component(doc: &AkDesignDocument, source_id: &NodeId) -> bool {
+    let mut cur = Some(source_id);
+    for _ in 0..doc.nodes.len() {
+        let Some(id) = cur else {
+            return false;
+        };
+        let Some(node) = doc.nodes.get(id) else {
+            return false;
+        };
+        if matches!(node.kind, NodeKind::Component | NodeKind::ComponentSet) {
+            return true;
+        }
+        cur = node.parent.as_ref();
+    }
+    false
+}
+
 fn text_style_color_skip_reason(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
+    in_component: bool,
     node: &NodeRecord,
     text: &TextData,
-    style_key: &str,
-    candidate: &TextStyle,
+    (style_key, candidate): (&str, &TextStyle),
     stability: &mut StabilityCheck<'_>,
 ) -> Option<String> {
     if candidate.color.is_none() && candidate.color_token.is_none() {
@@ -289,6 +307,11 @@ fn text_style_color_skip_reason(
     if has_any_stroke(node) {
         return Some(format!(
             "text style `{style_key}` sets a color, which would fill stroked outline text"
+        ));
+    }
+    if in_component {
+        return Some(format!(
+            "text style `{style_key}` sets a color, which could alter paint on instances of this component"
         ));
     }
     if let Some(token_ref) = candidate.color_token.as_deref() {
@@ -337,12 +360,22 @@ fn text_style_color_skip_reason(
 pub(crate) fn find_matching_text_style_for_node<'a>(
     doc: &'a AkDesignDocument,
     resolved: &ResolvedView,
+    source_id: &NodeId,
     node: &NodeRecord,
     text: &TextData,
     text_styles: &[(&'a str, &'a SharedStyle, &'a TextStyle)],
     stability: &mut StabilityCheck<'a>,
 ) -> Option<TextStyleMatch<'a>> {
-    find_matching_text_style_across(doc, resolved, node, text, &[], text_styles, stability)
+    find_matching_text_style_across(
+        doc,
+        resolved,
+        source_id,
+        node,
+        text,
+        &[],
+        text_styles,
+        stability,
+    )
 }
 
 /// Like [`find_matching_text_style_for_node`], also checking every expanded occurrence of `node`
@@ -359,6 +392,7 @@ pub(crate) fn find_matching_text_style_for_fix<'a>(
     find_matching_text_style_across(
         doc,
         resolved,
+        &node.id,
         node,
         text,
         occurrences,
@@ -367,22 +401,32 @@ pub(crate) fn find_matching_text_style_for_fix<'a>(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_matching_text_style_across<'a>(
     doc: &'a AkDesignDocument,
     resolved: &ResolvedView,
+    source_id: &NodeId,
     node: &NodeRecord,
     text: &TextData,
     occurrences: &[&NodeRecord],
     text_styles: &[(&'a str, &'a SharedStyle, &'a TextStyle)],
     stability: &mut StabilityCheck<'a>,
 ) -> Option<TextStyleMatch<'a>> {
+    let in_component = is_in_component(doc, source_id);
     let mut fallback: Option<TextStyleMatch<'a>> = None;
     for &(key, shared, candidate) in text_styles {
         if !text_style_matches_typography(&text.default_style, candidate) {
             continue;
         }
-        let mut skip_reason =
-            text_style_color_skip_reason(doc, resolved, node, text, key, candidate, stability);
+        let mut skip_reason = text_style_color_skip_reason(
+            doc,
+            resolved,
+            in_component,
+            node,
+            text,
+            (key, candidate),
+            stability,
+        );
         if skip_reason.is_none() {
             for &occ in occurrences {
                 if has_text_style_ref(doc, occ) {
@@ -399,7 +443,13 @@ fn find_matching_text_style_across<'a>(
                         break;
                     }
                     if let Some(reason) = text_style_color_skip_reason(
-                        doc, resolved, occ, occ_text, key, candidate, stability,
+                        doc,
+                        resolved,
+                        in_component,
+                        occ,
+                        occ_text,
+                        (key, candidate),
+                        stability,
                     ) {
                         skip_reason = Some(reason);
                         break;

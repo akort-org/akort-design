@@ -280,10 +280,99 @@ fn component_text_with_instance_stroke_override_is_not_filled_by_typography_fix(
     );
     assert!(commit.is_none());
     assert!(
-        plan.skipped
-            .iter()
-            .any(|s| s.node_id.as_str() == "outline" && s.reason.contains("stroked outline text")),
+        plan.skipped.iter().any(|s| s.node_id.as_str() == "outline"
+            && (s.reason.contains("stroked outline text")
+                || s.reason.contains("instances of this component"))),
         "{:?}",
         plan.skipped
+    );
+    let report = engine
+        .lint(FILE, &LintConfig::default(), None, None)
+        .expect("lint");
+    assert!(
+        !report.issues.iter().any(|i| {
+            i.node_id.as_deref() == Some("outline")
+                && i.fix_hint
+                    .as_deref()
+                    .is_some_and(|h| h.starts_with("Bind `style_refs.text`"))
+        }),
+        "lint must not emit contradictory bind hint for outline: {:?}",
+        report.issues
+    );
+}
+
+#[test]
+fn fixing_plain_screen_does_not_bind_colored_text_style_on_shared_component() {
+    let dir = TempDir::new().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("tokens")).expect("mkdir tokens");
+    std::fs::create_dir_all(dir.path().join("components")).expect("mkdir components");
+    std::fs::create_dir_all(dir.path().join("screens")).expect("mkdir screens");
+    std::fs::write(
+        dir.path().join("akdesign.toml"),
+        "name = \"Scoped\"\npages = []\n",
+    )
+    .expect("manifest");
+    std::fs::write(
+        dir.path().join("tokens/theme.akd"),
+        r##"design "Theme" version=1 {
+  styles {
+    text "display" font="Inter" weight=400 size=64 color=#000000
+  }
+}
+"##,
+    )
+    .expect("theme");
+    let badge_src = r##"use "tokens/theme.akd" as t
+component "Badge" id="badge" w=400 h=150 {
+  text "OUTLINE" id="outline" x=20 y=20 w=hug h=hug font="Inter" size=64
+}
+"##;
+    std::fs::write(dir.path().join("components/badge.akd"), badge_src).expect("badge");
+    std::fs::write(
+        dir.path().join("screens/plain.akd"),
+        r##"use "tokens/theme.akd" as t
+use "components/badge.akd" as badge
+artboard "Plain" id="plain" w=400 h=250 fill=#ffffff {
+  instance "Badge" id="badge-instance" component="badge.badge" w=400 h=150
+  text "Other" id="outline" x=20 y=150 w=hug h=hug font="Inter" size=64
+}
+"##,
+    )
+    .expect("plain");
+    std::fs::write(
+        dir.path().join("screens/stroked.akd"),
+        r##"use "components/badge.akd" as badge
+artboard "Stroked" id="stroked" w=400 h=150 fill=#ffffff {
+  instance "Badge" id="badge-instance" component="badge.badge" w=400 h=150 {
+    override "outline" stroke=#000000
+  }
+}
+"##,
+    )
+    .expect("stroked");
+
+    let engine = DesignEngine::new(dir.path()).expect("engine");
+    let (plan, _) = engine
+        .lint_fix(
+            "screens/plain.akd",
+            &LintConfig::default(),
+            None,
+            None,
+            true,
+        )
+        .expect("lint_fix");
+    assert!(
+        plan.skipped.iter().any(|s| {
+            s.file.as_deref() == Some("components/badge.akd")
+                && s.reason.contains("instances of this component")
+        }),
+        "expected component text to be skipped: {:?}",
+        plan.skipped
+    );
+    let badge_after =
+        std::fs::read_to_string(dir.path().join("components/badge.akd")).expect("read badge");
+    assert!(
+        !badge_after.contains("text-style="),
+        "shared component must not receive colored text-style:\n{badge_after}"
     );
 }

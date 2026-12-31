@@ -2,8 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use crate::ir::{AkDesignDocument, ColorRgba, ResolvedView, VariableDef, VariableValue};
-use crate::variables::resolve::{EveryMode, ModeCheck, ModeLists};
+use crate::ir::binding::BindingField;
+use crate::ir::{
+    AkDesignDocument, ColorRgba, NodeRecord, ResolvedView, SharedStyle, TextData, TextPaintSource,
+    TextStyle, VariableDef, VariableValue, text_paint_source,
+};
+use crate::variables::resolve::{EveryMode, ModeCheck, ModeLists, token_color, token_target};
+
+use super::has_binding;
 
 /// Collection key, variable key and definition of each token, by `collection.name`.
 pub(crate) type DeclaredTokens<'a> = BTreeMap<String, (&'a str, &'a str, &'a VariableDef)>;
@@ -191,4 +197,137 @@ pub(super) fn hardcoded_color_text(
 pub(super) fn kept_hint(token: &str, reason: Unstable) -> String {
     let why = reason.objection();
     format!("`--fix` leaves this value as it is: it is the one of token `{token}`, but {why}")
+}
+
+/// Shared text style matched to a text node, plus why `--fix` must skip it when binding would alter paint.
+pub(crate) struct TextStyleMatch<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) shared: &'a SharedStyle,
+    pub(crate) skip_reason: Option<String>,
+}
+
+fn text_style_matches_typography(style: &TextStyle, candidate: &TextStyle) -> bool {
+    style
+        .font
+        .family
+        .eq_ignore_ascii_case(&candidate.font.family)
+        && style.font.weight == candidate.font.weight
+        && style.font.italic == candidate.font.italic
+        && style.font_axes == candidate.font_axes
+        && (style.font_size - candidate.font_size).abs() < 1e-2
+        && style.line_height == candidate.line_height
+        && style.letter_spacing == candidate.letter_spacing
+        && style.text_case == candidate.text_case
+        && style.decoration == candidate.decoration
+        && style.decoration_look == candidate.decoration_look
+        && style.leading_trim == candidate.leading_trim
+        && (candidate.opentype_features.is_empty()
+            || style.opentype_features == candidate.opentype_features)
+}
+
+fn is_opaque_black(color: ColorRgba) -> bool {
+    const EPS: f32 = 1e-3;
+    color.r.abs() <= EPS
+        && color.g.abs() <= EPS
+        && color.b.abs() <= EPS
+        && (color.a - 1.0).abs() <= EPS
+}
+
+fn text_style_color_skip_reason(
+    doc: &AkDesignDocument,
+    resolved: &ResolvedView,
+    node: &NodeRecord,
+    text: &TextData,
+    style_key: &str,
+    candidate: &TextStyle,
+    stability: &mut StabilityCheck<'_>,
+) -> Option<String> {
+    if candidate.color.is_none() && candidate.color_token.is_none() {
+        return None;
+    }
+    let keeps_own_text_color = text.default_style.color.is_some()
+        || text.default_style.color_token.is_some()
+        || has_binding(node, BindingField::TextColor);
+    if keeps_own_text_color {
+        return None;
+    }
+    if text_paint_source(doc, node) != TextPaintSource::DefaultBlack {
+        return Some(format!(
+            "text style `{style_key}` sets a color, which would interfere with this text's paint"
+        ));
+    }
+    if let Some(token_ref) = candidate.color_token.as_deref() {
+        let Ok(target) = token_target(doc, token_ref) else {
+            return Some(format!(
+                "text style `{style_key}` references unresolved color token `{token_ref}`"
+            ));
+        };
+        let canonical = format!("{}.{}", target.collection, target.name);
+        let Some(raw_val) = resolved.tokens.values.get(&canonical) else {
+            return Some(format!(
+                "text style `{style_key}` references token `{canonical}` with no value in this view"
+            ));
+        };
+        if let Stability::Unstable(reason) = stability.of(&canonical, raw_val) {
+            let why = reason.objection();
+            return Some(format!(
+                "text style `{style_key}` sets color token `{canonical}`, and {why}"
+            ));
+        }
+        let Ok(color) = token_color(doc, &resolved.tokens, token_ref) else {
+            return Some(format!(
+                "text style `{style_key}` references color token `{token_ref}` that did not resolve to a color"
+            ));
+        };
+        if !is_opaque_black(color) {
+            let hex = color.to_hex_string();
+            return Some(format!(
+                "text style `{style_key}` sets color {hex}, which would change this text's color"
+            ));
+        }
+        return None;
+    }
+    if let Some(color) = candidate.color
+        && !is_opaque_black(color)
+    {
+        let hex = color.to_hex_string();
+        return Some(format!(
+            "text style `{style_key}` sets color {hex}, which would change this text's color"
+        ));
+    }
+    None
+}
+
+/// Best matching shared text style for `node`, preferring one whose color does not alter `node`'s paint.
+pub(crate) fn find_matching_text_style_for_node<'a>(
+    doc: &'a AkDesignDocument,
+    resolved: &ResolvedView,
+    node: &NodeRecord,
+    text: &TextData,
+    text_styles: &[(&'a str, &'a SharedStyle, &'a TextStyle)],
+    stability: &mut StabilityCheck<'a>,
+) -> Option<TextStyleMatch<'a>> {
+    let mut fallback: Option<TextStyleMatch<'a>> = None;
+    for &(key, shared, candidate) in text_styles {
+        if !text_style_matches_typography(&text.default_style, candidate) {
+            continue;
+        }
+        let skip_reason =
+            text_style_color_skip_reason(doc, resolved, node, text, key, candidate, stability);
+        if skip_reason.is_none() {
+            return Some(TextStyleMatch {
+                key,
+                shared,
+                skip_reason: None,
+            });
+        }
+        if fallback.is_none() {
+            fallback = Some(TextStyleMatch {
+                key,
+                shared,
+                skip_reason,
+            });
+        }
+    }
+    fallback
 }

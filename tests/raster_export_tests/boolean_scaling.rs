@@ -267,3 +267,39 @@ fn a_preserved_project_with_unrelated_edit_keeps_imported_boolean_geometry_ident
         );
     }
 }
+
+#[test]
+fn zero_opacity_operand_matches_hidden_operand_in_fill_boolean() {
+    let make = |undrawn_attr: &str| {
+        format!(
+            r#"design "D" version=1 {{
+  artboard "A" id="a" w=120 h=50 layout=column fill=#ffffff {{
+    boolean "Shape" id="shape" op=union w=fill h=20 fill=#000000 {{
+      rect "Shown" id="shown" w=20 h=20
+      rect "Undrawn" id="undrawn" x=100 w=20 h=20 {undrawn_attr}
+    }}
+  }}
+}}
+"#
+        )
+    };
+    let (_d_op, eng_op) = workspace(&make("opacity=0"));
+    let (_d_hd, eng_hd) = workspace(&make("visible=false"));
+    for direct in [false, true] {
+        let op_img = shoot(&eng_op, Cpu, direct).output.image;
+        let hd_img = shoot(&eng_hd, Cpu, direct).output.image;
+        assert!(
+            op_img.pixels == hd_img.pixels,
+            "direct={direct}: opacity=0 operand must match visible=false operand"
+        );
+        // Row 10 across all 120 columns must be solid black (full w=fill span).
+        for x in 0..120usize {
+            let idx = (10 * 120 + x) * 4;
+            assert_eq!(
+                &op_img.pixels[idx..idx + 4],
+                &[0, 0, 0, 255],
+                "direct={direct}: pixel ({x}, 10) should be black"
+            );
+        }
+    }
+}

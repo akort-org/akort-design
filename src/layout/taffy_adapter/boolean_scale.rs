@@ -134,7 +134,7 @@ fn reference_size(
     })
 }
 
-/// How far the visible children of a node reach to the right and down from its origin, as they are stated.
+/// How far the drawn children of a node reach to the right and down from its origin, as they are stated.
 fn extent_of_children(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
@@ -148,7 +148,7 @@ fn extent_of_children(
         let Some(child) = resolve_occurrence_node(doc, resolved, child_occ, child_src) else {
             continue;
         };
-        if !child.visible {
+        if !child.visible || child.opacity <= 0.0 || child.opacity.is_nan() {
             continue;
         }
         let mut size = [child.width, child.height].map(sanitize_non_neg);
@@ -162,6 +162,9 @@ fn extent_of_children(
                     inner[axis]
                 }
             });
+            if size[0] <= 0.0 && size[1] <= 0.0 {
+                continue;
+            }
         }
         let [w, h] = size;
         let at = build_local_transform2d(child.transform.m02, child.transform.m12, w, h, &child);

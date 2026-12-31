@@ -12,7 +12,7 @@ use super::{
     RULE_NO_HIDDEN_LAYERS, RULE_NO_OVERLAPPING_SIBLINGS, RULE_NO_PARENT_OVERFLOW,
     RULE_NO_PLACEHOLDER_NAMES, RULE_NO_REDUNDANT_GROUPS, RULE_NO_ZERO_SIZE, RULE_TOUCH_TARGET_SIZE,
     RULE_WCAG_CONTRAST, StabilityCheck, StyleChecker, collect_color_tokens_with, compute_depths,
-    detect_overlaps_scoped, find_matching_color_token, find_matching_text_style,
+    detect_overlaps_scoped, find_matching_color_token, find_matching_text_style_for_node,
     hardcoded_color_text, has_binding, has_text_color_binding, has_uncovered_text,
     has_visible_effects, has_visible_fills, has_visible_strokes, is_interactive_node,
     is_placeholder_name, make_issue, run_covers_text, sibling_overlap_issues,
@@ -397,9 +397,22 @@ pub(crate) fn run_rules(
                 && !text_styles.is_empty()
                 && !node.style_refs.contains_key("text")
                 && !node.style_refs.contains_key("text_style")
-                && let Some((style_key, shared)) =
-                    find_matching_text_style(&text.default_style, &text_styles)
+                && let Some(matched) = find_matching_text_style_for_node(
+                    doc,
+                    resolved,
+                    node,
+                    text,
+                    &text_styles,
+                    &mut stability,
+                )
             {
+                let hint = match matched.skip_reason {
+                    None => format!("Bind `style_refs.text` to `{}`", matched.key),
+                    Some(reason) => format!(
+                        "`--fix` leaves this text style unbound: {reason}; bind `style_refs.text` to `{}` by hand if it should apply",
+                        matched.key
+                    ),
+                };
                 issues.push(make_issue(
                     RULE_CONSISTENT_TYPOGRAPHY,
                     config.effective_severity(LintSeverity::Warning),
@@ -407,10 +420,10 @@ pub(crate) fn run_rules(
                     doc,
                     source_index,
                     format!(
-                        "Text node `{}` matches shared text style `{}` (`{style_key}`) without referencing it",
-                        node.name, shared.name
+                        "Text node `{}` matches shared text style `{}` (`{}`) without referencing it",
+                        node.name, matched.shared.name, matched.key
                     ),
-                    Some(format!("Bind `style_refs.text` to `{style_key}`")),
+                    Some(hint),
                 ));
             }
         }

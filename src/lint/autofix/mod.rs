@@ -16,8 +16,8 @@ use crate::lint::rules::{
     ColorToken, LintConfig, RULE_CONSISTENT_RADIUS, RULE_CONSISTENT_SPACING,
     RULE_CONSISTENT_TYPOGRAPHY, RULE_NO_DETACHED_OPACITY, RULE_NO_HARDCODED_COLORS,
     RULE_PIXEL_PERFECT, Stability, StabilityCheck, StyleChecker, Unstable,
-    collect_color_tokens_with, find_matching_color_token, find_matching_text_style, has_binding,
-    has_text_color_binding,
+    collect_color_tokens_with, find_matching_color_token, find_matching_text_style_for_node,
+    has_binding, has_text_color_binding,
 };
 
 pub use apply::{apply_fix_plan, apply_fix_plan_to_modules};
@@ -79,6 +79,13 @@ impl Planner<'_> {
     fn bind_text_style(&mut self, node_id: &NodeId, style: &str) {
         let reference = self.scope.style_ref(node_id, style);
         self.bind(node_id, "style_refs.text".to_owned(), style, reference);
+    }
+
+    fn skip_text_style(&mut self, node_id: &NodeId, style: &str, reason: String) {
+        let skip = self
+            .scope
+            .skip(node_id, "style_refs.text".to_owned(), style, reason);
+        self.skipped.push(skip);
     }
 
     fn bind(
@@ -248,10 +255,19 @@ fn generate_fix_plan_inner(
                 if !node.style_refs.contains_key("text")
                     && !node.style_refs.contains_key("text_style")
                     && let Some(text) = &node.text
-                    && let Some((style_key, _)) =
-                        find_matching_text_style(&text.default_style, &text_styles)
+                    && let Some(matched) = find_matching_text_style_for_node(
+                        doc,
+                        resolved,
+                        node,
+                        text,
+                        &text_styles,
+                        &mut stability,
+                    )
                 {
-                    plan.bind_text_style(&node_id, style_key);
+                    match matched.skip_reason {
+                        None => plan.bind_text_style(&node_id, matched.key),
+                        Some(reason) => plan.skip_text_style(&node_id, matched.key, reason),
+                    }
                 }
             }
             RULE_NO_DETACHED_OPACITY => {

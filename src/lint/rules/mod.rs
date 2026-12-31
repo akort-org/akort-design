@@ -19,7 +19,7 @@ use crate::ir::binding::{BindingField, effective_binding};
 use crate::ir::{
     AkDesignDocument, AutoLayout, CornerRadii, LayoutMode, LintIssue, LintSeverity, NodeId,
     NodeKind, NodeRecord, NumberSemantic, OccurrenceId, ProjectManifest, ProjectSourceIndex,
-    ResolvedView, SharedStyle, TextRun, TextStyle, VariableValue, is_valid_spacing_grid,
+    ResolvedView, TextRun, VariableValue, is_valid_spacing_grid,
 };
 use crate::limits::{MAX_OVERLAP_CHECKS, MAX_OVERLAP_REPORTS};
 
@@ -35,7 +35,7 @@ pub use style::{STYLE_RULE_IDS, is_style_rule};
 pub(crate) use style::{StyleChecker, StyleFix};
 pub(crate) use token_match::{
     ColorToken, DeclaredTokens, Stability, StabilityCheck, Unstable, collect_color_tokens_with,
-    declared_tokens, find_matching_color_token,
+    declared_tokens, find_matching_color_token, find_matching_text_style_for_node,
 };
 use token_match::{hardcoded_color_text, kept_hint};
 
@@ -538,31 +538,6 @@ fn find_matching_float_token(
         }
     }
     best.map(|(name, val, _)| (name, val))
-}
-
-pub(crate) fn find_matching_text_style<'a>(
-    style: &TextStyle,
-    text_styles: &'a [(&'a str, &'a SharedStyle, &'a TextStyle)],
-) -> Option<(&'a str, &'a SharedStyle)> {
-    for (key, shared, candidate) in text_styles {
-        if style
-            .font
-            .family
-            .eq_ignore_ascii_case(&candidate.font.family)
-            && style.font.weight == candidate.font.weight
-            && style.font.italic == candidate.font.italic
-            && (style.font_size - candidate.font_size).abs() < 1e-2
-            && style.line_height == candidate.line_height
-            && style.letter_spacing == candidate.letter_spacing
-            && style.text_case == candidate.text_case
-            && style.decoration == candidate.decoration
-            && style.decoration_look == candidate.decoration_look
-            && style.leading_trim == candidate.leading_trim
-        {
-            return Some((*key, *shared));
-        }
-    }
-    None
 }
 
 pub(super) fn is_placeholder_name(name: &str) -> bool {

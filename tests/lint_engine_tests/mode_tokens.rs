@@ -107,3 +107,112 @@ fn numbers_that_change_by_mode_are_never_bound() {
         "snaps as without a token"
     );
 }
+
+#[test]
+fn text_style_with_mode_varying_color_is_skipped_and_keeps_dark_contrast() {
+    let dir = TempDir::new().expect("tempdir");
+    std::fs::create_dir_all(dir.path().join("tokens")).expect("mkdir tokens");
+    std::fs::create_dir_all(dir.path().join("screens")).expect("mkdir screens");
+    std::fs::create_dir_all(dir.path().join("pages")).expect("mkdir pages");
+    std::fs::write(
+        dir.path().join("akdesign.toml"),
+        "name = \"Split\"\npages = [\"pages/main.akd\"]\n",
+    )
+    .expect("manifest");
+    std::fs::write(
+        dir.path().join("tokens/theme.akd"),
+        r##"design "Theme" version=1 {
+  tokens "Theme" modes=[light, dark] {
+    color ink = #000000 dark=#ffffff
+  }
+  styles {
+    text "body" font="Inter" weight=400 size=15 line-height=22px color=$ink
+  }
+}
+"##,
+    )
+    .expect("theme");
+    std::fs::write(
+        dir.path().join("screens/main.akd"),
+        r##"use "tokens/theme.akd" as ds
+artboard "Screen" id="screen" w=400 h=200 fill=#ffffff {
+  text "Label" id="label" x=10 y=10 w=hug h=hug font="Inter" size=15 line-height=22px
+}
+"##,
+    )
+    .expect("screen");
+    std::fs::write(
+        dir.path().join("pages/main.akd"),
+        "use \"screens/main.akd\" as main\npage \"Main\" id=\"main\" {}\n",
+    )
+    .expect("page");
+
+    let engine = DesignEngine::new(dir.path()).expect("engine");
+    let before = engine
+        .check(
+            "akdesign.toml",
+            akort_design::assets::ValidationMode::StrictAuthoring,
+        )
+        .expect("check before");
+    assert!(before.passed, "{:?}", before.lint.issues);
+
+    let (fix_plan, commit) = engine
+        .lint_fix("akdesign.toml", &LintConfig::default(), None, None, true)
+        .expect("lint_fix");
+    assert!(
+        fix_plan.ops.is_empty(),
+        "must not bind text style with mode-varying color: {:?}",
+        fix_plan.ops
+    );
+    assert!(commit.is_none());
+    assert!(
+        fix_plan
+            .skipped
+            .iter()
+            .any(|s| s.property == "style_refs.text" && s.reason.contains("changes by mode")),
+        "expected skipped reason for mode-varying text style: {:?}",
+        fix_plan.skipped
+    );
+
+    let after = engine
+        .check(
+            "akdesign.toml",
+            akort_design::assets::ValidationMode::StrictAuthoring,
+        )
+        .expect("check after");
+    assert!(after.passed, "{:?}", after.lint.issues);
+}
+
+#[test]
+fn text_style_color_safety_prefers_safe_style_and_skips_recoloring() {
+    let tokens = r##"
+  tokens "Theme" modes=[light, dark] {
+    color ink = #000000 dark=#ffffff
+  }
+  styles {
+    text "a.themed" font="Inter" weight=400 size=16 color=$Theme.ink
+    text "b.red" font="Inter" weight=400 size=18 color=#ff0000
+    text "z.plain" font="Inter" weight=400 size=16
+  }"##;
+    let nodes = r##"
+    text "UsesPlain" id="t1" x=8 y=8 w=hug h=hug font="Inter" size=16
+    text "SkipsRed" id="t2" x=8 y=40 w=hug h=hug font="Inter" size=18
+    text "KeepsOwn" id="t3" x=8 y=72 w=hug h=hug font="Inter" size=18 color=#111111"##;
+    let plan = plan(tokens, nodes, None);
+    assert_eq!(
+        bound(&plan, "t1"),
+        vec![("style_refs.text".to_owned(), "z.plain".to_owned())]
+    );
+    assert!(bound(&plan, "t2").is_empty(), "{:?}", plan.ops);
+    assert!(
+        plan.skipped
+            .iter()
+            .any(|s| s.node_id.as_str() == "t2" && s.reason.contains("change this text's color")),
+        "{:?}",
+        plan.skipped
+    );
+    assert_eq!(
+        bound(&plan, "t3"),
+        vec![("style_refs.text".to_owned(), "b.red".to_owned())]
+    );
+}

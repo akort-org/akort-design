@@ -385,16 +385,15 @@ fn reach(
 fn only_paints(key: &str, own: &VariableValue, other: &VariableValue) -> bool {
     match (own, other) {
         (VariableValue::Color(_), VariableValue::Color(_)) => true,
-        (VariableValue::Float(_), VariableValue::Float(_)) => {
-            let is_paint = |field: &BindingField| {
-                matches!(
-                    field,
-                    BindingField::Opacity
-                        | BindingField::CornerRadiusTopLeft
-                        | BindingField::CornerRadiusTopRight
-                        | BindingField::CornerRadiusBottomRight
-                        | BindingField::CornerRadiusBottomLeft
-                )
+        (VariableValue::Float(a), VariableValue::Float(b)) => {
+            let is_paint = |field: &BindingField| match field {
+                // Crossing `0.0` toggles whether a Boolean operand contributes to layout extent.
+                BindingField::Opacity => (*a > 0.0) == (*b > 0.0),
+                BindingField::CornerRadiusTopLeft
+                | BindingField::CornerRadiusTopRight
+                | BindingField::CornerRadiusBottomRight
+                | BindingField::CornerRadiusBottomLeft => true,
+                _ => false,
             };
             match binding_key(key) {
                 Some(BindingKeyTarget::Field(field)) => is_paint(&field),

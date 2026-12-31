@@ -13,9 +13,9 @@ use super::{
     RULE_NO_PLACEHOLDER_NAMES, RULE_NO_REDUNDANT_GROUPS, RULE_NO_ZERO_SIZE, RULE_TOUCH_TARGET_SIZE,
     RULE_WCAG_CONTRAST, StabilityCheck, StyleChecker, collect_color_tokens_with, compute_depths,
     detect_overlaps_scoped, find_matching_color_token, find_matching_text_style_for_node,
-    hardcoded_color_text, has_binding, has_text_color_binding, has_uncovered_text,
-    has_visible_effects, has_visible_fills, has_visible_strokes, is_interactive_node,
-    is_placeholder_name, make_issue, run_covers_text, sibling_overlap_issues,
+    hardcoded_color_text, has_binding, has_text_color_binding, has_text_style_ref,
+    has_uncovered_text, has_visible_effects, has_visible_fills, has_visible_strokes,
+    is_interactive_node, is_placeholder_name, make_issue, run_covers_text, sibling_overlap_issues,
 };
 
 pub(crate) fn run_rules(
@@ -395,8 +395,7 @@ pub(crate) fn run_rules(
 
             if config.is_rule_enabled(RULE_CONSISTENT_TYPOGRAPHY)
                 && !text_styles.is_empty()
-                && !node.style_refs.contains_key("text")
-                && !node.style_refs.contains_key("text_style")
+                && !has_text_style_ref(doc, node)
                 && let Some(matched) = find_matching_text_style_for_node(
                     doc,
                     resolved,

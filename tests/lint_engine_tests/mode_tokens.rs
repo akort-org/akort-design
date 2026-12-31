@@ -216,3 +216,37 @@ fn text_style_color_safety_prefers_safe_style_and_skips_recoloring() {
         vec![("style_refs.text".to_owned(), "b.red".to_owned())]
     );
 }
+
+#[test]
+fn stroked_outline_text_and_existing_style_slot_are_not_overwritten_by_typography_fix() {
+    let tokens = r##"
+  tokens "Theme" modes=[light, dark] {
+    color ink = #000000 dark=#ffffff
+    color paper = #ffffff dark=#000000
+  }
+  styles {
+    text "display" font="Inter" weight=400 size=64 color=#000000
+    text "plain" font="Inter" weight=400 size=15
+    text "theme" font="Inter" weight=400 size=15 color=$Theme.ink
+  }"##;
+    let nodes = r##"
+    text "OUTLINE" id="outline" x=20 y=20 w=hug h=hug font="Inter" size=64 {
+      stroke #000000 weight=2
+    }
+    text "Slotted" id="slotted" x=20 y=120 w=hug h=hug font="Inter" size=15 style=@theme"##;
+    let plan = plan(tokens, nodes, None);
+    assert!(bound(&plan, "outline").is_empty(), "{:?}", plan.ops);
+    assert!(
+        plan.skipped
+            .iter()
+            .any(|s| s.node_id.as_str() == "outline" && s.reason.contains("stroked outline text")),
+        "{:?}",
+        plan.skipped
+    );
+    assert!(bound(&plan, "slotted").is_empty(), "{:?}", plan.ops);
+    assert!(
+        !plan.skipped.iter().any(|s| s.node_id.as_str() == "slotted"),
+        "already-styled node should not even be flagged: {:?}",
+        plan.skipped
+    );
+}

@@ -72,3 +72,25 @@ fn a_value_that_falls_back_is_a_warning_and_no_failure() {
     let full = "color ink = #111111 dark=#111111\n color paper = #ffffff dark=#eeeeee";
     assert!(checked(full, screen).0.is_empty());
 }
+
+#[test]
+fn boolean_operand_opacity_crossing_zero_recomputes_layout_for_dark_mode_contrast() {
+    let tokens = "    number strength = 1 dark=0";
+    let blocks = r##"  artboard "Screen" id="screen" w=240 h=75 layout=column fill=#ffffff {
+    rect "Black back" id="back" x=115 y=0 w=125 h=75 position=absolute fill=#000000
+    boolean "Shape" id="shape" op=union w=fill h=40 fill=#000000 {
+      text "I" id="label" x=16 y=8 w=12 h=22 size=15 color=#000000
+      rect "Undrawn in dark" id="undrawn" x=200 w=20 h=20 {
+        bind opacity $strength
+      }
+    }
+  }"##;
+    let (found, passed) = checked(tokens, blocks);
+    assert!(!passed, "expected dark-mode contrast failure: {found:?}");
+    assert!(
+        found
+            .iter()
+            .any(|i| i.severity == LintSeverity::Error && i.message.contains("[mode Theme=dark]")),
+        "expected dark-mode contrast error: {found:?}"
+    );
+}

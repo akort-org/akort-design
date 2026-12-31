@@ -4,9 +4,10 @@ use std::collections::BTreeMap;
 
 use crate::ir::binding::BindingField;
 use crate::ir::{
-    AkDesignDocument, ColorRgba, NodeRecord, ResolvedView, SharedStyle, TextData, TextPaintSource,
-    TextStyle, VariableDef, VariableValue, text_paint_source,
+    AkDesignDocument, ColorRgba, NodeRecord, ResolvedView, SharedStyle, SharedStyleKind, TextData,
+    TextPaintSource, TextStyle, VariableDef, VariableValue, has_visible_stroke, text_paint_source,
 };
+use crate::scene::tree::is_stroke_style_key;
 use crate::variables::resolve::{EveryMode, ModeCheck, ModeLists, token_color, token_target};
 
 use super::has_binding;
@@ -233,6 +234,35 @@ fn is_opaque_black(color: ColorRgba) -> bool {
         && (color.a - 1.0).abs() <= EPS
 }
 
+/// Whether `node` already binds a text style in any slot (`text`, `text_style`, `textStyle`, `style`, etc.).
+pub(crate) fn has_text_style_ref(doc: &AkDesignDocument, node: &NodeRecord) -> bool {
+    if ["text", "text_style", "textStyle"]
+        .iter()
+        .any(|slot| node.style_refs.contains_key(*slot))
+    {
+        return true;
+    }
+    node.style_refs.values().any(|style_ref| {
+        let name = style_ref.strip_prefix('@').unwrap_or(style_ref);
+        doc.styles
+            .get(name)
+            .or_else(|| doc.styles.values().find(|style| style.name == name))
+            .is_some_and(|style| style.kind == SharedStyleKind::Text || style.text_style.is_some())
+    })
+}
+
+fn has_any_stroke(node: &NodeRecord) -> bool {
+    has_visible_stroke(node)
+        || node.unpainted_stroke_style.is_some()
+        || node.style_refs.keys().any(|k| is_stroke_style_key(k))
+        || node
+            .strokes
+            .iter()
+            .enumerate()
+            .any(|(i, _)| has_binding(node, BindingField::Stroke(i)))
+        || has_binding(node, BindingField::StrokeWeight)
+}
+
 fn text_style_color_skip_reason(
     doc: &AkDesignDocument,
     resolved: &ResolvedView,
@@ -254,6 +284,11 @@ fn text_style_color_skip_reason(
     if text_paint_source(doc, node) != TextPaintSource::DefaultBlack {
         return Some(format!(
             "text style `{style_key}` sets a color, which would interfere with this text's paint"
+        ));
+    }
+    if has_any_stroke(node) {
+        return Some(format!(
+            "text style `{style_key}` sets a color, which would fill stroked outline text"
         ));
     }
     if let Some(token_ref) = candidate.color_token.as_deref() {

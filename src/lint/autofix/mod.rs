@@ -17,7 +17,7 @@ use crate::lint::rules::{
     RULE_CONSISTENT_TYPOGRAPHY, RULE_NO_DETACHED_OPACITY, RULE_NO_HARDCODED_COLORS,
     RULE_PIXEL_PERFECT, Stability, StabilityCheck, StyleChecker, Unstable,
     collect_color_tokens_with, find_matching_color_token, find_matching_text_style_for_node,
-    has_binding, has_text_color_binding,
+    has_binding, has_text_color_binding, has_text_style_ref,
 };
 
 pub use apply::{apply_fix_plan, apply_fix_plan_to_modules};
@@ -252,8 +252,7 @@ fn generate_fix_plan_inner(
                 }
             }
             RULE_CONSISTENT_TYPOGRAPHY => {
-                if !node.style_refs.contains_key("text")
-                    && !node.style_refs.contains_key("text_style")
+                if !has_text_style_ref(doc, node)
                     && let Some(text) = &node.text
                     && let Some(matched) = find_matching_text_style_for_node(
                         doc,

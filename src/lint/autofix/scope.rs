@@ -1,6 +1,6 @@
 //! Names tokens and styles the way the file of a node has to write them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::ir::{
     AkDesignDocument, LintFixSkip, NodeId, ParsedModule, ProjectSourceIndex, split_scoped_id,
@@ -85,6 +85,26 @@ pub(super) fn locate_node<'m>(
     Some((file, id.clone()))
 }
 
+/// `file` and everything it imports, directly or through other files.
+fn files_reached_from<'g>(
+    file: &'g str,
+    graph: &'g ProjectGraph,
+) -> impl Iterator<Item = &'g LoadedModule> {
+    let mut seen = BTreeSet::from([file]);
+    let mut next = vec![file];
+    std::iter::from_fn(move || {
+        loop {
+            let Some(module) = graph.modules.get(next.pop()?) else {
+                continue;
+            };
+            let uses = module.parsed.uses.iter();
+            let uses = uses.map(|decl| decl.module_path.as_str());
+            next.extend(uses.filter(|path| seen.insert(path)));
+            return Some(module);
+        }
+    })
+}
+
 pub(super) struct FixScope<'a> {
     modules: Option<Modules<'a>>,
     declared: DeclaredTokens<'a>,
@@ -167,6 +187,16 @@ impl<'a> FixScope<'a> {
             },
         };
         let graph = modules.graph;
+        // The linker takes the id of a `.fig` record from any file, but it must also hold when `file` is opened alone.
+        let mut reached = files_reached_from(file, graph);
+        if !reached.any(|module| wanted.is_declared_in(module, &self.declared)) {
+            let mut owners = graph.modules.iter();
+            let owner = owners.find(|(_, module)| wanted.is_declared_in(module, &self.declared));
+            return Err(owner.map_or_else(
+                || "no file declares it".to_owned(),
+                |(owner, _)| format!("`{file}` does not import `{owner}`"),
+            ));
+        }
         let mut uses: Vec<(bool, &str, &str)> = graph.modules[file]
             .parsed
             .uses

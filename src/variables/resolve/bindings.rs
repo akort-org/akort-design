@@ -49,6 +49,7 @@ pub fn resolve_tokens(
     let mut resolved = ResolvedTokens {
         active_modes,
         values,
+        overrides: ctx.named_overrides(),
     };
     resolved.normalize();
     Ok(resolved)
@@ -393,6 +394,7 @@ fn resolve_view_bindings_inner(
     let mut resolved_tokens = ResolvedTokens {
         active_modes: global_modes,
         values,
+        overrides: ctx.named_overrides(),
     };
     resolved_tokens.normalize();
     let mut resolved_bindings = ResolvedBindings {
@@ -494,6 +496,7 @@ pub fn resolve_document_bindings_with_limits(
     let mut resolved_tokens = ResolvedTokens {
         active_modes: global_modes,
         values,
+        overrides: ctx.named_overrides(),
     };
     resolved_tokens.normalize();
     for page in &doc.pages {

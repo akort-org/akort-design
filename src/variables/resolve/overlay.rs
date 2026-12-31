@@ -149,12 +149,26 @@ pub(crate) fn collection_mode_ids(col: &VariableCollection) -> Vec<String> {
     set.into_iter().collect()
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Variables that [`mode_ids`] has looked at on this thread, to guard the work of a lint.
+    pub(crate) static MODE_LIST_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Every mode that can be active in `col`, also those that only a value names.
 pub(crate) fn mode_ids(col: &VariableCollection) -> Vec<String> {
+    #[cfg(test)]
+    MODE_LIST_VISITS.with(|visits| visits.set(visits.get() + col.variables.len()));
     let mut ids: BTreeSet<String> = collection_mode_ids(col).into_iter().collect();
-    ids.insert(col.default_mode.clone());
+    if !col.default_mode.is_empty() {
+        ids.insert(col.default_mode.clone());
+    }
     for var in col.variables.values() {
-        ids.extend(var.values_by_mode.keys().cloned());
+        for key in var.values_by_mode.keys() {
+            if !key.is_empty() {
+                ids.insert(key.clone());
+            }
+        }
     }
     ids.into_iter().collect()
 }

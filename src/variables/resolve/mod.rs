@@ -27,7 +27,9 @@ pub use bindings::{
 };
 pub(crate) use effects::{effect_color_index, shadow_color_mut, shadow_token};
 pub(crate) use ignored::report_ignored_values;
-pub(crate) use invariant::value_in_every_mode;
+pub(crate) use invariant::{EveryMode, ModeCheck, ModeLists};
+#[cfg(test)]
+pub(crate) use overlay::MODE_LIST_VISITS;
 pub(crate) use overlay::{
     alias_target, build_override_map, collection_mode_ids, find_collection,
     lookup_effective_raw_value, mode_ids, normalize_token_key, parse_token_ref_target,
@@ -138,6 +140,13 @@ impl<'a> ResolveCtx<'a> {
             None => BTreeMap::new(),
         };
         Ok(Self { doc, overrides })
+    }
+
+    fn named_overrides(&self) -> BTreeMap<String, VariableValue> {
+        let overrides = self.overrides.iter();
+        overrides
+            .map(|((collection, name), value)| (format!("{collection}.{name}"), value.clone()))
+            .collect()
     }
 
     pub(super) fn resolve_variable(
@@ -697,6 +706,7 @@ pub(crate) fn resolve_collection_modes_with_overlay(
     let mut out = ResolvedTokens {
         active_modes: active_modes.clone(),
         values,
+        overrides: ctx.named_overrides(),
     };
     out.normalize();
     Ok(out)

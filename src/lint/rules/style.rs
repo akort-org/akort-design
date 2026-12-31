@@ -12,9 +12,10 @@ use crate::layout::build_local_transform2d;
 
 use super::{
     FloatTokenCandidates, LintConfig, RULE_CONSISTENT_RADIUS, RULE_CONSISTENT_SPACING,
-    RULE_CONSISTENT_TYPOGRAPHY, RULE_PIXEL_PERFECT, collect_radius_tokens, collect_spacing_tokens,
-    has_binding, is_fractional, is_on_grid, nearest_grid_value, nearest_scale_value,
-    parent_controls_child_position, radius_fields_for, spacing_fields_for,
+    RULE_CONSISTENT_TYPOGRAPHY, RULE_PIXEL_PERFECT, StabilityCheck, Unstable,
+    collect_radius_tokens_with, collect_spacing_tokens_with, has_binding, is_fractional,
+    is_on_grid, kept_hint, nearest_grid_value, nearest_scale_value, parent_controls_child_position,
+    radius_fields_for, spacing_fields_for,
 };
 
 /// Rules about consistent style; every other rule, known or new, counts as correctness.
@@ -48,6 +49,12 @@ pub(crate) enum StyleFix {
         current: f32,
         token: String,
         token_value: f32,
+    },
+    /// The value is that of a token which must not be bound, so it stays.
+    Keep {
+        bind_key: &'static str,
+        token: String,
+        reason: Unstable,
     },
 }
 
@@ -90,6 +97,8 @@ pub(crate) struct StyleValue<'a> {
     property: &'static str,
     value: f32,
     token: Option<(&'a str, f32)>,
+    /// Without a `token`: one because of which the value must stay.
+    kept: Option<(&'a str, Unstable)>,
     bound: bool,
 }
 
@@ -115,17 +124,18 @@ pub(crate) struct StyleChecker<'a> {
 }
 
 impl<'a> StyleChecker<'a> {
-    pub(crate) fn new(
+    pub(crate) fn new_with(
         doc: &'a AkDesignDocument,
         resolved: &'a ResolvedView,
         config: &'a LintConfig,
+        check: &mut StabilityCheck<'_>,
     ) -> Self {
         Self {
             doc,
             resolved,
             config,
-            radius_tokens: collect_radius_tokens(doc, resolved),
-            spacing_tokens: collect_spacing_tokens(doc, resolved),
+            radius_tokens: collect_radius_tokens_with(check, resolved),
+            spacing_tokens: collect_spacing_tokens_with(check, resolved),
         }
     }
 
@@ -207,11 +217,13 @@ impl<'a> StyleChecker<'a> {
                         self.spacing_finding(&flagged)
                     }
                 };
+                let kept = flagged.fields.iter().find_map(|field| field.kept);
+                let kept = kept.map(|(token, stability)| kept_hint(token, stability));
                 Some(StyleFinding {
                     rule,
                     node_id: author.id.clone(),
                     message,
-                    hint: hint(&author, text),
+                    hint: hint(&author, kept.unwrap_or(text)),
                     fixes,
                     occurrences: occurrences.len(),
                 })
@@ -321,6 +333,7 @@ impl<'a> StyleChecker<'a> {
                 property,
                 value,
                 token: None,
+                kept: None,
                 bound,
             });
         };
@@ -444,6 +457,8 @@ impl<'a> StyleChecker<'a> {
             let author = self.author(inst, value, &read, &|ov| {
                 states_spacing(ov, spec.field, value)
             });
+            let token = self.spacing_tokens.find(value, GRID_TOLERANCE);
+            let kept = || self.spacing_tokens.find_kept(value, GRID_TOLERANCE);
             out.push(StyleValue {
                 author,
                 group: match spec.field {
@@ -455,7 +470,8 @@ impl<'a> StyleChecker<'a> {
                 key: spec.bind_key,
                 property: spec.field_prop,
                 value,
-                token: self.spacing_tokens.find(value, GRID_TOLERANCE),
+                token,
+                kept: if token.is_none() { kept() } else { None },
                 bound: false,
             });
         }
@@ -513,6 +529,7 @@ impl<'a> StyleChecker<'a> {
                 let radius = radius_fields_for(&node.corner_radii)[corner].1;
                 node.states(spec.field).then_some(radius)
             };
+            let kept = || self.radius_tokens.find_kept(radius, tolerance);
             let author = self.author(inst, radius, &read, &|ov| states_radius(ov, corner, radius));
             out.push(StyleValue {
                 author,
@@ -522,6 +539,7 @@ impl<'a> StyleChecker<'a> {
                 property: spec.field_prop,
                 value: radius,
                 token,
+                kept: if token.is_none() { kept() } else { None },
                 bound: false,
             });
         }
@@ -674,6 +692,11 @@ impl<'a> FlaggedFields<'a> {
                 current: field.value,
                 token: token.to_owned(),
                 token_value,
+            }),
+            None if let Some((token, reason)) = field.kept => Some(StyleFix::Keep {
+                bind_key: field.key,
+                token: token.to_owned(),
+                reason,
             }),
             None => snapped.map(|target| StyleFix::Set {
                 property: field.property,

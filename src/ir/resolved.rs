@@ -387,11 +387,17 @@ impl PreparedRenderData {
 pub struct ResolvedTokens {
     pub active_modes: BTreeMap<String, String>,
     pub values: BTreeMap<String, VariableValue>,
+    /// What a theme or `--set` put in place of the authored values, by `collection.name`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub overrides: BTreeMap<String, VariableValue>,
 }
 
 impl ResolvedTokens {
     pub fn normalize(&mut self) {
         for val in self.values.values_mut() {
+            val.normalize();
+        }
+        for val in self.overrides.values_mut() {
             val.normalize();
         }
     }

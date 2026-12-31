@@ -33,6 +33,14 @@ pub(super) fn push_style_fix(node_id: &NodeId, fix: &StyleFix, plan: &mut Planne
                 push_float_op_if_changed(&mut plan.ops, node_id, property, *current, *token_value);
             }
         }
+        StyleFix::Keep {
+            bind_key,
+            token,
+            reason,
+        } => {
+            let property = format!("variable_bindings.fields.{bind_key}");
+            plan.keep(node_id, property, token, *reason);
+        }
     }
 }
 

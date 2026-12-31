@@ -15,8 +15,9 @@ use crate::linker::LinkedProject;
 use crate::lint::rules::{
     ColorToken, LintConfig, RULE_CONSISTENT_RADIUS, RULE_CONSISTENT_SPACING,
     RULE_CONSISTENT_TYPOGRAPHY, RULE_NO_DETACHED_OPACITY, RULE_NO_HARDCODED_COLORS,
-    RULE_PIXEL_PERFECT, StyleChecker, collect_color_tokens, find_matching_color_token,
-    find_matching_text_style, has_binding, has_text_color_binding,
+    RULE_PIXEL_PERFECT, Stability, StabilityCheck, StyleChecker, Unstable,
+    collect_color_tokens_with, find_matching_color_token, find_matching_text_style, has_binding,
+    has_text_color_binding,
 };
 
 pub use apply::{apply_fix_plan, apply_fix_plan_to_modules};
@@ -57,12 +58,22 @@ impl Planner<'_> {
     }
 
     fn bind_color(&mut self, node_id: &NodeId, property: String, token: &ColorToken) {
-        let reference = if token.changes_by_mode {
-            Err("it changes by mode, so binding it would change the design".to_owned())
-        } else {
-            self.scope.token_ref(node_id, &token.name)
-        };
-        self.bind(node_id, property, &token.name, reference);
+        match token.stability {
+            Stability::Fixed => {
+                self.bind_token(node_id, property, &token.name);
+            }
+            Stability::Unstable(reason) => {
+                self.keep(node_id, property, &token.name, reason);
+            }
+        }
+    }
+
+    /// Leaves `property` as it is, because `token` has its value but must not be bound.
+    fn keep(&mut self, node_id: &NodeId, property: String, token: &str, reason: Unstable) {
+        let skip = self
+            .scope
+            .skip(node_id, property, token, reason.objection().to_owned());
+        self.skipped.push(skip);
     }
 
     fn bind_text_style(&mut self, node_id: &NodeId, style: &str) {
@@ -182,7 +193,8 @@ fn generate_fix_plan_inner(
     config: &LintConfig,
     modules: Option<Modules<'_>>,
 ) -> LintFixPlan {
-    let color_tokens = collect_color_tokens(doc, resolved);
+    let mut stability = StabilityCheck::new(doc, resolved);
+    let color_tokens = collect_color_tokens_with(&mut stability, resolved);
     let text_styles: Vec<(&str, &SharedStyle, &TextStyle)> = doc
         .styles
         .iter()
@@ -221,8 +233,9 @@ fn generate_fix_plan_inner(
                 plan.plan_color_fixes(&node_id, node, &color_tokens, tolerance);
             }
             RULE_PIXEL_PERFECT | RULE_CONSISTENT_RADIUS | RULE_CONSISTENT_SPACING => {
-                let findings = style_findings
-                    .get_or_insert_with(|| StyleChecker::new(doc, resolved, config).check_all());
+                let findings = style_findings.get_or_insert_with(|| {
+                    StyleChecker::new_with(doc, resolved, config, &mut stability).check_all()
+                });
                 let fixes = findings
                     .iter()
                     .filter(|finding| finding.rule == issue.rule && finding.node_id == node_id)

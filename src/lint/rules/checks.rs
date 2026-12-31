@@ -11,11 +11,11 @@ use super::{
     RULE_MIN_TEXT_SIZE, RULE_NO_DETACHED_OPACITY, RULE_NO_EMPTY_FRAMES, RULE_NO_HARDCODED_COLORS,
     RULE_NO_HIDDEN_LAYERS, RULE_NO_OVERLAPPING_SIBLINGS, RULE_NO_PARENT_OVERFLOW,
     RULE_NO_PLACEHOLDER_NAMES, RULE_NO_REDUNDANT_GROUPS, RULE_NO_ZERO_SIZE, RULE_TOUCH_TARGET_SIZE,
-    RULE_WCAG_CONTRAST, StyleChecker, collect_color_tokens, compute_depths, detect_overlaps_scoped,
-    find_matching_color_token, find_matching_text_style, hardcoded_color_text, has_binding,
-    has_text_color_binding, has_uncovered_text, has_visible_effects, has_visible_fills,
-    has_visible_strokes, is_interactive_node, is_placeholder_name, make_issue, run_covers_text,
-    sibling_overlap_issues,
+    RULE_WCAG_CONTRAST, StabilityCheck, StyleChecker, collect_color_tokens_with, compute_depths,
+    detect_overlaps_scoped, find_matching_color_token, find_matching_text_style,
+    hardcoded_color_text, has_binding, has_text_color_binding, has_uncovered_text,
+    has_visible_effects, has_visible_fills, has_visible_strokes, is_interactive_node,
+    is_placeholder_name, make_issue, run_covers_text, sibling_overlap_issues,
 };
 
 pub(crate) fn run_rules(
@@ -29,8 +29,9 @@ pub(crate) fn run_rules(
     // Where the issues of each occurrence start.
     let mut starts: Vec<(usize, &OccurrenceId)> = Vec::new();
     let mut style_values = Vec::new();
-    let color_tokens = collect_color_tokens(doc, resolved);
-    let style = StyleChecker::new(doc, resolved, config);
+    let mut stability = StabilityCheck::new(doc, resolved);
+    let color_tokens = collect_color_tokens_with(&mut stability, resolved);
+    let style = StyleChecker::new_with(doc, resolved, config, &mut stability);
     let text_styles: Vec<(&str, &SharedStyle, &TextStyle)> = doc
         .styles
         .iter()

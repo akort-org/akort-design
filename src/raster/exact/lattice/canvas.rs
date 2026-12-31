@@ -2,11 +2,11 @@
 
 use std::ops::Range;
 
+use super::row_tent::{RowTent, Weights, read_cells};
 use super::{
-    FigmaRounding, Lattice, PASS_COUNT, PictureCells, SAMPLE_OFFSETS_SIXTEENTHS, SHARE_ONE, Tent,
-    TilePart, TilePartSpan, TurnedAxes,
+    BlurOptions, FigmaRounding, Lattice, PASS_COUNT, PictureCells, SAMPLE_OFFSETS_SIXTEENTHS,
+    SHARE_ONE, TilePart, TilePartSpan, TurnedAxes,
 };
-use crate::raster::exact::sampler::sampled;
 use crate::raster::exact::store::{STORE_LEVELS, store, store_level};
 
 /// Beyond this no canvas has a texel.
@@ -190,8 +190,9 @@ type Pixel = [u8; 4];
 /// The blurred and weighed canvas in the cells of two axes.
 #[derive(Debug)]
 pub struct BlurredCanvas {
-    stride: usize,
-    cells: Vec<[Pixel; PASS_COUNT]>,
+    /// Of `passes`, in order.
+    tables: Vec<PictureCells>,
+    passes: Range<usize>,
     is_opaque: bool,
 }
 
@@ -205,12 +206,10 @@ impl BlurredCanvas {
     }
 
     /// Bytes that this takes at most, with those it works in.
-    pub fn bytes(axes: [&CanvasAxis; 2]) -> usize {
-        let [across, down] = axes.map(|axis| axis.samples.len());
-        let cells = across * down;
-        cells * size_of::<[Pixel; PASS_COUNT]>()
-            + cells * size_of::<Pixel>()
-            + across * size_of::<Pixel>()
+    pub fn bytes(axes: [&CanvasAxis; 2], lattice: Lattice) -> usize {
+        let size = axes.map(|axis| axis.samples.len());
+        let retained = Self::retained_bytes(axes).unwrap_or(usize::MAX);
+        retained.saturating_add(PictureCells::blur_bytes(size, lattice, true))
     }
 
     /// Peak bytes for [`Self::from_turned`] (retained output, two live pass tables, and staging).
@@ -237,19 +236,14 @@ impl BlurredCanvas {
         (passes, mode): (Range<usize>, FigmaRounding),
         texel: impl Fn(i32, i32) -> Pixel,
     ) -> Self {
-        let stride = across.samples.len();
-        let mut cells = vec![[[0; 4]; PASS_COUNT]; stride * down.samples.len()];
         let spans = [across.parts.as_slice(), down.parts.as_slice()];
-        for pass in passes {
-            let sampled = CanvasAxis::sample_pass([across, down], pass, &texel);
-            let blurred = sampled.blurred_turned_spans(lattice, spans, turned, pass, mode);
-            for (dst, &src) in cells.iter_mut().zip(blurred.cells()) {
-                dst[pass] = src;
-            }
-        }
+        let tables = passes.clone().map(|pass| {
+            CanvasAxis::sample_pass([across, down], pass, &texel)
+                .blurred_turned_spans(lattice, spans, turned, pass, mode)
+        });
         Self {
-            stride,
-            cells,
+            tables: tables.collect(),
+            passes,
             is_opaque: is_opaque && turned.box_uv.is_none(),
         }
     }
@@ -257,164 +251,58 @@ impl BlurredCanvas {
     /// Of some passes; the cells of the others say nothing. `texel` is the canvas at the texel of a column and a row that the axes read; if it `is_opaque`, its alpha is what weighs.
     pub fn new(
         lattice: Lattice,
+        axes: [&CanvasAxis; 2],
+        is_opaque: bool,
+        samples: (Range<usize>, FigmaRounding),
+        texel: impl Fn(i32, i32) -> Pixel,
+    ) -> Self {
+        Self::new_with(
+            lattice,
+            axes,
+            is_opaque,
+            samples,
+            BlurOptions::full(is_opaque),
+            texel,
+        )
+    }
+
+    /// Like [`Self::new`], bounded by `options`.
+    pub fn new_with(
+        lattice: Lattice,
         [across, down]: [&CanvasAxis; 2],
         is_opaque: bool,
         (passes, mode): (Range<usize>, FigmaRounding),
+        options: BlurOptions,
         texel: impl Fn(i32, i32) -> Pixel,
     ) -> Self {
-        let tent = lattice.tent();
-        let stride = across.samples.len();
-        let mut cells = vec![[[0; 4]; PASS_COUNT]; stride * down.samples.len()];
-        let mut half: Vec<Pixel> = Vec::with_capacity(cells.len());
-        let mut hard: Vec<Pixel> = vec![[0; 4]; stride];
-        for pass in passes {
-            half.clear();
-            for y in down.samples.iter().map(|texels| texels[pass]) {
-                if y == [None; 2] {
-                    half.resize(half.len() + stride, [0; 4]);
-                    continue;
-                }
-                for (cell, x) in hard.iter_mut().zip(&across.samples) {
-                    let read = |x: Option<i32>, y: Option<i32>| {
-                        x.zip(y).map_or([0; 4], |(x, y)| texel(x, y))
-                    };
-                    let [left, right] = x[pass];
-                    let mut color = read(left, y[0]);
-                    if left != right || y[0] != y[1] {
-                        let all = [
-                            color,
-                            read(right, y[0]),
-                            read(left, y[1]),
-                            read(right, y[1]),
-                        ];
-                        color = std::array::from_fn(|channel| {
-                            let sum: u32 = all.iter().map(|px| u32::from(px[channel])).sum();
-                            store_level(sum * STORE_LEVELS / (4 * 255))
-                        });
-                    }
-                    *cell = color;
-                }
-                for (cell, weights) in across.weights.iter().enumerate() {
-                    let sums = tent.sum(cell, |at| hard.get(at).copied(), false, mode);
-                    let weight = if is_opaque {
-                        sums[3]
-                    } else {
-                        weights[pass] as f32
-                    };
-                    let [r, g, b, mut a] = divided(&sums, weight);
-                    if is_opaque {
-                        // The other pass weighs the colour by the alpha that is kept.
-                        a = divided(&[sums[3]; 4], 1.0)[3];
-                    }
-                    half.push([r, g, b, a]);
-                }
-            }
-            for (y, weights) in down.weights.iter().enumerate() {
-                if weights[pass] <= 0.0 {
-                    continue;
-                }
-                for (x, out) in cells[y * stride..][..stride].iter_mut().enumerate() {
-                    let cell = |at: usize| half.get(at * stride + x).copied();
-                    let sums = tent.sum(y, cell, is_opaque, mode);
-                    let weight = if is_opaque {
-                        sums[3]
-                    } else {
-                        weights[pass] as f32
-                    };
-                    out[pass] = divided(&sums, weight);
-                }
-            }
-        }
+        let tent = RowTent::new(&lattice.tent(), mode);
+        let tables = passes.clone().map(|pass| {
+            let weights = [across, down].map(|axis| -> Vec<f32> {
+                axis.weights.iter().map(|all| all[pass] as f32).collect()
+            });
+            CanvasAxis::sample_pass([across, down], pass, &texel).blurred_by(
+                &tent,
+                [across, down].map(|axis| read_cells(&axis.steps)),
+                is_opaque,
+                [Weights::Cells(&weights[0]), Weights::Cells(&weights[1])],
+                options,
+            )
+        });
         Self {
-            stride,
-            cells,
+            tables: tables.collect(),
+            passes,
             is_opaque,
         }
     }
 
-    /// The cells that the texels of a row interpolate.
-    pub fn row(&self, y: &CanvasStep) -> BlurredRow {
-        let row = |at: usize| &self.cells[at * self.stride..][..self.stride];
-        let low = y.low as usize;
-        let joined = |(above, below): (&[Pixel; PASS_COUNT], &[Pixel; PASS_COUNT])| {
-            std::array::from_fn(|pass| {
-                let share = y.shares[pass];
-                std::array::from_fn(|channel| {
-                    let [above, below] = [above, below].map(|cell| u32::from(cell[pass][channel]));
-                    above * (SHARE_ONE - share) + below * share
-                })
-            })
-        };
-        BlurredRow {
-            cells: row(low).iter().zip(row(low + 1)).map(joined).collect(),
-            is_opaque: self.is_opaque,
-        }
+    /// The cells of a pass that it was made for.
+    pub fn table(&self, pass: usize) -> &PictureCells {
+        &self.tables[pass - self.passes.start]
     }
-}
 
-/// One row of texels, still to be interpolated across.
-#[derive(Debug)]
-pub struct BlurredRow {
-    cells: Vec<[[u32; 4]; PASS_COUNT]>,
-    is_opaque: bool,
-}
-
-impl BlurredRow {
-    /// The premultiplied canvas at a column of the axes, in units.
-    pub fn evaluate(&self, x: &CanvasStep, pass: usize, mode: FigmaRounding) -> [f32; 4] {
-        let low = x.low as usize;
-        let (left, right) = (&self.cells[low][pass], &self.cells[low + 1][pass]);
-        let share = x.shares[pass];
-        let color: [f32; 4] = std::array::from_fn(|channel| {
-            let sum = left[channel] * (SHARE_ONE - share) + right[channel] * share;
-            sampled(sum, mode)
-        });
-        if self.is_opaque && color[3] > 0.0 && color[3] < 1.0 {
-            // Cells without weight are left out, and all others are opaque.
-            return color.map(|channel| channel / color[3]);
-        }
-        color
-    }
-}
-
-impl Tent {
-    /// What the pixels of a line, which has nothing beside its ends, weigh together around `middle`, in units; if they are `weighed`, the alpha of each says what its colour weighs.
-    pub(super) fn sum(
-        &self,
-        middle: usize,
-        pixel: impl Fn(usize) -> Option<Pixel>,
-        weighed: bool,
-        mode: FigmaRounding,
-    ) -> [f32; 4] {
-        let read = |near: Option<usize>, far: Option<usize>, share: u32| {
-            let [near, far] = [near, far].map(|at| at.and_then(&pixel).unwrap_or([0; 4]));
-            std::array::from_fn(|channel| {
-                let is_weighed = weighed && channel < 3;
-                let value = |pixel: Pixel| {
-                    let alpha = if is_weighed { pixel[3] } else { 1 };
-                    u32::from(pixel[channel]) * u32::from(alpha)
-                };
-                let sum = (value(near) * (SHARE_ONE - share) + value(far) * share) * SHARE_ONE;
-                let parts = if is_weighed { (sum + 127) / 255 } else { sum };
-                sampled(parts, mode)
-            })
-        };
-        let centre: [f32; 4] = read(Some(middle), None, 0);
-        // Single floats added in this order, as a shader does it.
-        let mut sums = centre.map(|value| value * self.middle as f32);
-        for (near, tap) in (1..).step_by(2).zip(&self.taps) {
-            let sides = [
-                [near, near + 1].map(|away| middle.checked_sub(away)),
-                [near, near + 1].map(|away| Some(middle + away)),
-            ];
-            for [near, far] in sides {
-                let values: [f32; 4] = read(near, far, tap.share);
-                for (sum, value) in sums.iter_mut().zip(values) {
-                    *sum += value * tap.weight as f32;
-                }
-            }
-        }
-        sums
+    /// Whether cells without weight are left out, and all others are opaque.
+    pub fn is_opaque(&self) -> bool {
+        self.is_opaque
     }
 }
 
@@ -438,6 +326,16 @@ mod tests {
         let lattice = Lattice::of_glass(BlurKernel::Tent, 16.0, is_straight, is_in_round_clip);
         let axis = CanvasAxis::new(lattice, 0, 100..300, [100.0, 300.0], 0..400);
         (lattice, axis)
+    }
+
+    fn evaluate(blurred: &BlurredCanvas, steps: [&CanvasStep; 2], pass: usize) -> [f32; 4] {
+        let color = blurred.table(pass).evaluate(steps, pass, PLUGIN);
+        let is_partial = blurred.is_opaque() && color[3] > 0.0 && color[3] < 1.0;
+        if is_partial {
+            color.map(|channel| channel / color[3])
+        } else {
+            color
+        }
     }
 
     /// The store between the two directions may move a cell at the edge by a level.
@@ -464,10 +362,7 @@ mod tests {
                 );
                 for at in [0, 1, 100, 199] {
                     for pass in 0..PASS_COUNT {
-                        let found =
-                            blurred
-                                .row(&axis.steps[0])
-                                .evaluate(&axis.steps[at], pass, PLUGIN);
+                        let found = evaluate(&blurred, [&axis.steps[at], &axis.steps[0]], pass);
                         assert!(
                             is_near(found, color),
                             "{is_straight} {at} {pass}: {found:?}"
@@ -489,9 +384,7 @@ mod tests {
             (0..PASS_COUNT, PLUGIN),
             texel,
         );
-        let color = blurred
-            .row(&axis.steps[50])
-            .evaluate(&axis.steps[100], 0, PLUGIN);
+        let color = evaluate(&blurred, [&axis.steps[100], &axis.steps[50]], 0);
         assert!(is_near(color, [9, 90, 180, 255]), "{color:?}");
     }
 
@@ -512,11 +405,8 @@ mod tests {
             texel,
         );
         let [left, right] = [40, 180].map(|x| {
-            let rows = (60..140).map(|y| {
-                blurred
-                    .row(&axis.steps[y])
-                    .evaluate(&axis.steps[x], 0, PLUGIN)[0]
-            });
+            let rows =
+                (60..140).map(|y| evaluate(&blurred, [&axis.steps[x], &axis.steps[y]], 0)[0]);
             rows.sum::<f32>() / 80.0
         });
         // Without the weights each row would count the same, and what little is left on the right with it.

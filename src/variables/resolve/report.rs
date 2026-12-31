@@ -464,6 +464,7 @@ pub fn get_variable_defs_with_limits(
             let mut tokens = ResolvedTokens {
                 active_modes: active_modes.clone(),
                 values: values.clone(),
+                ..ResolvedTokens::default()
             };
             tokens.normalize();
             let text = export_tokens_scoped(doc, &tokens, overlay, allowed_cols.as_ref(), fmt)?;

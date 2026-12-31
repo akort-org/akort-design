@@ -5,13 +5,27 @@ use std::ops::Range;
 use tiny_skia::{Pixmap, Transform};
 
 use super::{CanvasFrame, CpuTinySkiaBackend};
+use crate::engine::render_pool::for_row_chunks;
 use crate::error::{DesignError, DesignResult};
+use crate::ir::FigmaRounding;
+use crate::limits::MemoryReservation;
 use crate::raster::coverage::Passes;
 use crate::raster::cpu::ReplayView;
 use crate::raster::display_list::{DisplayList, PaintCmd};
-use crate::raster::exact::lattice::{Lattice, PictureAxis, PictureCells, Wanted};
+use crate::raster::exact::lattice::{
+    BlurOptions, CanvasStep, Lattice, PictureAxis, PictureCells, Wanted,
+};
 use crate::raster::exact::noise::NoiseTile;
-use crate::raster::exact::{dithered, store};
+use crate::raster::exact::progressive_blur::MAX_BLUR_WORKERS;
+use crate::raster::exact::{PASS_COUNT, store_dithered};
+
+/// Texels of all passes that are worth a thread of their own.
+const TEXELS_PER_WORKER: usize = 1 << 15;
+
+/// Where the texels of a canvas read the cells of two axes.
+pub(super) fn steps_of(axes: &[PictureAxis; 2]) -> [&[CanvasStep]; 2] {
+    axes.each_ref().map(|axis| axis.steps.as_slice())
+}
 
 /// The part of a picture that a surface holds: what its cells read, or all of it if something that is drawn reads other texels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +51,62 @@ pub(super) fn reads_around(cmd: &PaintCmd) -> bool {
 }
 
 impl CpuTinySkiaBackend<'_> {
+    /// Reserves the fastest candidate in `candidates` that fits without needless cache eviction or false peaks.
+    pub(super) fn reserve_fitting<T: Copy>(
+        &mut self,
+        candidates: &[(T, usize)],
+    ) -> DesignResult<(T, MemoryReservation)> {
+        let &(leanest, min_bytes) = candidates
+            .last()
+            .ok_or_else(|| self.budget_overflow_err())?;
+        let mut evicted = false;
+        if self.budget.remaining_bytes() < min_bytes {
+            self.make_room(min_bytes, None);
+            evicted = true;
+        }
+        loop {
+            let rem = self.budget.remaining_bytes();
+            for &(choice, bytes) in candidates {
+                if bytes <= rem
+                    && let Ok(res) = self.budget.try_reserve(bytes)
+                {
+                    return Ok((choice, res));
+                }
+            }
+            if !evicted {
+                evicted = true;
+                self.make_room(min_bytes, None);
+                continue;
+            }
+            return self.budget.try_reserve(min_bytes).map(|res| (leanest, res));
+        }
+    }
+
+    /// Reserves lattice blur scratch, scaling workers down to 1 (and dropping the `Product` table if opaque) before failing.
+    pub(super) fn reserve_blur_work(
+        &mut self,
+        size: [usize; 2],
+        lattice: Lattice,
+        is_opaque: bool,
+    ) -> DesignResult<(BlurOptions, MemoryReservation)> {
+        let top = PictureCells::max_blur_workers(size, lattice).max(1);
+        let modes: &[bool] = if is_opaque { &[true, false] } else { &[false] };
+        let mut candidates = [(BlurOptions::SINGLE, 0usize); 2 * MAX_BLUR_WORKERS];
+        let mut len = 0;
+        for &cache_products in modes {
+            for workers in (1..=top).rev() {
+                let opts = BlurOptions {
+                    max_workers: workers,
+                    cache_products,
+                };
+                let blur = PictureCells::blur_bytes_for(size, lattice, is_opaque, opts);
+                candidates[len] = (opts, blur);
+                len += 1;
+            }
+        }
+        self.reserve_fitting(&candidates[..len])
+    }
+
     /// Fills an empty layer at `view` with the commands `range` of `dl` as Figma blurs them, in its own pictures.
     pub(in crate::raster::cpu) fn draw_blurred_layer<'d>(
         &mut self,
@@ -69,9 +139,15 @@ impl CpuTinySkiaBackend<'_> {
         } else {
             Extent::Read
         };
-        let _cells_res =
-            self.try_reserve_evicting(PictureCells::bytes(&axes) * self.passes.range().len())?;
-        let mut blurred = Vec::with_capacity(self.passes.range().len());
+        let pass_count = self.passes.range().len();
+        let cell_bytes =
+            PictureCells::cell_bytes(&axes).ok_or_else(|| self.budget_overflow_err())?;
+        let out_bytes = pass_count
+            .checked_mul(cell_bytes)
+            .ok_or_else(|| self.budget_overflow_err())?;
+        let _out_res = self.try_reserve_evicting(out_bytes)?;
+        let size = axes.each_ref().map(|axis| axis.cells as usize);
+        let mut blurred = Vec::with_capacity(pass_count);
         for pass in self.passes.range() {
             let cells = self.draw_pictures(
                 &axes,
@@ -83,31 +159,124 @@ impl CpuTinySkiaBackend<'_> {
                     backend.replay_part(dl, range.clone(), picture, view, true, memo)
                 },
             )?;
-            blurred.push(cells.blurred(lattice, false, self.rounding));
+            let (blur_opts, _work_res) = self.reserve_blur_work(size, lattice, false)?;
+            blurred.push(cells.blurred_with(
+                lattice,
+                steps_of(&axes),
+                false,
+                self.rounding,
+                blur_opts,
+            ));
         }
 
+        self.show_tables(
+            &blurred.iter().collect::<Vec<_>>(),
+            steps_of(&axes),
+            [corner[0], corner[1].saturating_add_unsigned(top)],
+            None,
+            &mut layer.data_mut().as_chunks_mut::<4>().0[(top * width) as usize..],
+        )
+    }
+
+    /// Stores what the canvas texels of `steps`, the first of them at `corner`, interpolate between the cells of each pass; `holes` is for colours whose alpha says what they weigh.
+    pub(super) fn show_tables(
+        &mut self,
+        tables: &[&PictureCells],
+        [columns, rows]: [&[CanvasStep]; 2],
+        corner: [i32; 2],
+        holes: Option<fn([f32; 4]) -> [f32; 4]>,
+        pixels: &mut [[u8; 4]],
+    ) -> DesignResult<()> {
         let noise = NoiseTile::of(self.look.dither)
             .map_err(|error| DesignError::Render(error.to_string()))?;
         let (passes, rounding) = (self.passes, self.rounding);
-        let pixels = layer.data_mut().as_chunks_mut::<4>().0;
-        for (row, y) in (top..bottom).zip(&axes[1].steps) {
-            let line = &mut pixels[(row * width) as usize..][..width as usize];
-            for ((column, pixel), x) in (0..).zip(line).zip(&axes[0].steps) {
-                // The tile wraps at a power of two, so the casts keep the phase of negative texels.
-                let offset = noise.at(
-                    corner[0].wrapping_add_unsigned(column).cast_unsigned(),
-                    corner[1].wrapping_add_unsigned(row).cast_unsigned(),
-                );
-                *pixel = passes.mean(|pass| {
-                    let cells = &blurred[pass - passes.range().start];
-                    let color = cells.evaluate([x, y], pass, rounding);
-                    if color[3] <= 0.0 {
-                        return [0; 4];
-                    }
-                    dithered(color, offset).map(store)
-                });
+        let width = columns.len();
+        let count = width * rows.len();
+        if count == 0 {
+            return Ok(());
+        }
+        const SHOW_BLOCK: usize = 256;
+        let max_workers = (count * tables.len() / TEXELS_PER_WORKER)
+            .clamp(1, MAX_BLUR_WORKERS)
+            .min(rows.len().max(1));
+        let cells = tables.first().map_or(0, |cells| cells.width());
+        let multi_pass = tables.len() > 1;
+        let row_bytes = cells
+            .checked_mul(size_of::<[u16; 4]>())
+            .ok_or_else(|| self.budget_overflow_err())?;
+        // 0 denotes the zero-heap direct-evaluate path when even one worker's mixed row does not fit.
+        let mut candidates = [(0usize, 0usize); MAX_BLUR_WORKERS + 1];
+        let mut len = 0;
+        for workers in (1..=max_workers).rev() {
+            if let Some(total) = workers.checked_mul(row_bytes) {
+                candidates[len] = (workers, total);
+                len += 1;
             }
         }
+        candidates[len] = (0, 0);
+        len += 1;
+        let (workers, _rows_res) = self.reserve_fitting(&candidates[..len])?;
+        if workers == 0 {
+            show_tables_direct(
+                tables,
+                [columns, rows],
+                corner,
+                holes,
+                passes,
+                rounding,
+                noise,
+                &mut pixels[..count],
+            );
+            return Ok(());
+        }
+        for_row_chunks(&mut pixels[..count], width, workers, |first, pixels| {
+            let mut mixed = vec![[0; 4]; cells];
+            let mut light = [[0.0; 4]; SHOW_BLOCK];
+            let mut offsets = [0.0; SHOW_BLOCK];
+            let mut stored = [[0; 4]; SHOW_BLOCK];
+            let mut sums = [[PASS_COUNT as u16 / 2; 4]; SHOW_BLOCK];
+            for (row, out) in (first..).zip(pixels.chunks_exact_mut(width)) {
+                // The tile wraps at a power of two, so the casts keep the phase of negative texels.
+                let y = corner[1].wrapping_add(row as i32).cast_unsigned();
+                for block_start in (0..width).step_by(SHOW_BLOCK) {
+                    let block_end = (block_start + SHOW_BLOCK).min(width);
+                    let block_len = block_end - block_start;
+                    let cols = &columns[block_start..block_end];
+                    let out = &mut out[block_start..block_end];
+                    let x = corner[0].wrapping_add(block_start as i32).cast_unsigned();
+                    noise.read_row(x, y, &mut offsets[..block_len]);
+                    for (pass, cells) in passes.range().zip(tables) {
+                        let at = (cols, &rows[row]);
+                        let seen =
+                            cells.read_row(&mut light[..block_len], &mut mixed, at, pass, rounding);
+                        let light = &mut light[seen.clone()];
+                        if let Some(weighed) = holes {
+                            for color in &mut *light {
+                                *color = weighed(*color);
+                            }
+                        }
+                        let offsets = &offsets[seen.clone()];
+                        if !multi_pass {
+                            out.fill([0; 4]);
+                            store_dithered(&mut out[seen], light, offsets);
+                            continue;
+                        }
+                        let stored = &mut stored[seen.clone()];
+                        store_dithered(stored, light, offsets);
+                        let sums = sums[seen].as_flattened_mut();
+                        for (sum, byte) in sums.iter_mut().zip(stored.as_flattened()) {
+                            *sum += u16::from(*byte);
+                        }
+                    }
+                    if multi_pass {
+                        for (out, sum) in out.iter_mut().zip(&mut sums[..block_len]) {
+                            *out = sum.map(|sum| (sum / PASS_COUNT as u16) as u8);
+                            *sum = [PASS_COUNT as u16 / 2; 4];
+                        }
+                    }
+                }
+            }
+        });
         Ok(())
     }
 
@@ -197,3 +366,62 @@ impl ReplayView {
         }
     }
 }
+
+/// Zero-heap bit-identical fallback for [`CpuTinySkiaBackend::show_tables`] when row buffers do not fit.
+#[allow(clippy::too_many_arguments)]
+fn show_tables_direct(
+    tables: &[&PictureCells],
+    [columns, rows]: [&[CanvasStep]; 2],
+    corner: [i32; 2],
+    holes: Option<fn([f32; 4]) -> [f32; 4]>,
+    passes: Passes,
+    rounding: FigmaRounding,
+    noise: &NoiseTile,
+    pixels: &mut [[u8; 4]],
+) {
+    let width = columns.len();
+    if width == 0 {
+        return;
+    }
+    for (row, out) in pixels.chunks_exact_mut(width).enumerate() {
+        let y = corner[1].wrapping_add(row as i32).cast_unsigned();
+        for (col, pixel) in out.iter_mut().enumerate() {
+            let x = corner[0].wrapping_add(col as i32).cast_unsigned();
+            let offset = noise.at(x, y);
+            if tables.len() == 1 {
+                let pass = passes.range().start;
+                let mut color = tables[0].evaluate([&columns[col], &rows[row]], pass, rounding);
+                if let Some(weighed) = holes {
+                    color = weighed(color);
+                }
+                store_dithered(
+                    std::slice::from_mut(pixel),
+                    std::slice::from_ref(&color),
+                    std::slice::from_ref(&offset),
+                );
+                continue;
+            }
+            let mut sums = [PASS_COUNT as u16 / 2; 4];
+            for (pass, cells) in passes.range().zip(tables) {
+                let mut color = cells.evaluate([&columns[col], &rows[row]], pass, rounding);
+                if let Some(weighed) = holes {
+                    color = weighed(color);
+                }
+                let mut stored = [0_u8; 4];
+                store_dithered(
+                    std::slice::from_mut(&mut stored),
+                    std::slice::from_ref(&color),
+                    std::slice::from_ref(&offset),
+                );
+                for (sum, byte) in sums.iter_mut().zip(stored) {
+                    *sum += u16::from(byte);
+                }
+            }
+            *pixel = sums.map(|sum| (sum / PASS_COUNT as u16) as u8);
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "picture_tests.rs"]
+mod tests;

@@ -4,6 +4,9 @@ mod overlap;
 mod style;
 #[cfg(test)]
 mod tests;
+mod token_match;
+#[cfg(test)]
+mod token_match_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
@@ -14,10 +17,9 @@ use serde::{Deserialize, Serialize};
 use crate::error::{DesignError, DesignResult};
 use crate::ir::binding::{BindingField, effective_binding};
 use crate::ir::{
-    AkDesignDocument, AutoLayout, ColorRgba, CornerRadii, LayoutMode, LintIssue, LintSeverity,
-    NodeId, NodeKind, NodeRecord, NumberSemantic, OccurrenceId, ProjectManifest,
-    ProjectSourceIndex, ResolvedView, SharedStyle, TextRun, TextStyle, VariableValue,
-    is_valid_spacing_grid,
+    AkDesignDocument, AutoLayout, CornerRadii, LayoutMode, LintIssue, LintSeverity, NodeId,
+    NodeKind, NodeRecord, NumberSemantic, OccurrenceId, ProjectManifest, ProjectSourceIndex,
+    ResolvedView, SharedStyle, TextRun, TextStyle, VariableValue, is_valid_spacing_grid,
 };
 use crate::limits::{MAX_OVERLAP_CHECKS, MAX_OVERLAP_REPORTS};
 
@@ -31,6 +33,11 @@ pub use overlap::{
 };
 pub use style::{STYLE_RULE_IDS, is_style_rule};
 pub(crate) use style::{StyleChecker, StyleFix};
+pub(crate) use token_match::{
+    ColorToken, DeclaredTokens, Stability, StabilityCheck, Unstable, collect_color_tokens_with,
+    declared_tokens, find_matching_color_token,
+};
+use token_match::{hardcoded_color_text, kept_hint};
 
 pub const RULE_WCAG_CONTRAST: &str = "wcag-contrast";
 pub const RULE_NO_HARDCODED_COLORS: &str = "no-hardcoded-colors";
@@ -411,39 +418,6 @@ pub(crate) fn make_issue(
     }
 }
 
-pub(crate) fn collect_color_tokens(resolved: &ResolvedView) -> Vec<(String, ColorRgba)> {
-    let mut tokens = Vec::new();
-    for (name, value) in &resolved.tokens.values {
-        if let VariableValue::Color(color) = value {
-            tokens.push((name.clone(), *color));
-        }
-    }
-    tokens.sort_by(|a, b| a.0.cmp(&b.0));
-    tokens
-}
-
-pub(crate) fn find_matching_color_token(
-    color: ColorRgba,
-    tokens: &[(String, ColorRgba)],
-    tolerance: f32,
-) -> Option<&str> {
-    let mut best: Option<(&str, f32)> = None;
-    for (name, tok) in tokens {
-        let dr = (color.r - tok.r).abs();
-        let dg = (color.g - tok.g).abs();
-        let db = (color.b - tok.b).abs();
-        let da = (color.a - tok.a).abs();
-        let max_delta = dr.max(dg).max(db).max(da);
-        if max_delta <= tolerance {
-            match best {
-                Some((_, best_delta)) if max_delta >= best_delta => {}
-                _ => best = Some((name.as_str(), max_delta)),
-            }
-        }
-    }
-    best.map(|(name, _)| name)
-}
-
 /// Float tokens usable for one kind of number, split by how strongly they match it.
 #[derive(Debug, Default)]
 pub(crate) struct FloatTokenCandidates {
@@ -451,6 +425,8 @@ pub(crate) struct FloatTokenCandidates {
     declared: Vec<(String, f32)>,
     /// Tokens without any declared semantic whose name contains a keyword.
     named: Vec<(String, f32)>,
+    /// Tokens whose value a literal may stand for, but that must not be bound (`(name, value, reason, is_declared)`).
+    kept: Vec<(String, f32, Unstable, bool)>,
 }
 
 impl FloatTokenCandidates {
@@ -459,26 +435,43 @@ impl FloatTokenCandidates {
         find_matching_float_token(value, &self.declared, tolerance)
             .or_else(|| find_matching_float_token(value, &self.named, tolerance))
     }
+
+    /// Best token within `tolerance` because of which a literal must stay, though it can't be bound.
+    pub(crate) fn find_kept(&self, value: f32, tolerance: f32) -> Option<(&str, Unstable)> {
+        self.kept
+            .iter()
+            .filter_map(|(name, own, reason, is_declared)| {
+                let diff = (value - own).abs();
+                (diff <= tolerance).then_some((name.as_str(), *reason, *is_declared, diff))
+            })
+            .min_by(|a, b| {
+                (!a.2)
+                    .cmp(&(!b.2))
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.3.total_cmp(&b.3))
+            })
+            .map(|(name, reason, _, _)| (name, reason))
+    }
 }
 
-pub(crate) fn collect_radius_tokens(
-    doc: &AkDesignDocument,
+pub(crate) fn collect_radius_tokens_with(
+    check: &mut StabilityCheck<'_>,
     resolved: &ResolvedView,
 ) -> FloatTokenCandidates {
     collect_float_tokens(
-        doc,
+        check,
         resolved,
         NumberSemantic::Radius,
         &["radius", "radii", "corner"],
     )
 }
 
-pub(crate) fn collect_spacing_tokens(
-    doc: &AkDesignDocument,
+pub(crate) fn collect_spacing_tokens_with(
+    check: &mut StabilityCheck<'_>,
     resolved: &ResolvedView,
 ) -> FloatTokenCandidates {
     collect_float_tokens(
-        doc,
+        check,
         resolved,
         NumberSemantic::Space,
         &["space", "spacing", "gap", "pad"],
@@ -487,35 +480,41 @@ pub(crate) fn collect_spacing_tokens(
 
 /// A declared semantic is authoritative: a `radius` token named `space.x` is never a spacing candidate.
 fn collect_float_tokens(
-    doc: &AkDesignDocument,
+    check: &mut StabilityCheck<'_>,
     resolved: &ResolvedView,
     wanted: NumberSemantic,
     keywords: &[&str],
 ) -> FloatTokenCandidates {
-    let semantics: BTreeMap<String, NumberSemantic> = doc
-        .collections
-        .iter()
-        .flat_map(|(col_key, col)| {
-            col.variables.iter().filter_map(move |(var_key, var)| {
-                var.semantic
-                    .map(|semantic| (format!("{col_key}.{var_key}"), semantic))
-            })
-        })
-        .collect();
     let mut out = FloatTokenCandidates::default();
     for (name, value) in &resolved.tokens.values {
         let VariableValue::Float(v) = value else {
             continue;
         };
-        match semantics.get(name) {
-            Some(semantic) if *semantic == wanted => out.declared.push((name.clone(), *v)),
-            Some(_) => {}
+        let semantic = check
+            .declared
+            .get(name)
+            .and_then(|(_, _, var)| var.semantic);
+        let is_declared = match semantic {
+            Some(semantic) if semantic == wanted => true,
+            Some(_) => continue,
             None => {
                 let lower = name.to_ascii_lowercase();
-                if keywords.iter().any(|kw| lower.contains(kw)) {
+                if !keywords.iter().any(|kw| lower.contains(kw)) {
+                    continue;
+                }
+                false
+            }
+        };
+        match check.of(name, value) {
+            Stability::Fixed => {
+                if is_declared {
+                    out.declared.push((name.clone(), *v));
+                } else {
                     out.named.push((name.clone(), *v));
                 }
             }
+            Stability::Unstable(Unstable::ByMode) => {}
+            Stability::Unstable(reason) => out.kept.push((name.clone(), *v, reason, is_declared)),
         }
     }
     out

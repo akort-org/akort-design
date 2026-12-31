@@ -432,6 +432,7 @@ mod tests {
                 .iter()
                 .map(|(k, v)| ((*k).to_owned(), v.clone()))
                 .collect(),
+            ..ResolvedTokens::default()
         }
     }
 

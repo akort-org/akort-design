@@ -14,11 +14,16 @@ mod canvas;
 mod cells;
 mod fading;
 mod picture;
+#[cfg(test)]
+mod reference;
+mod row_tent;
+#[cfg(test)]
+mod row_tent_tests;
 mod silhouette;
 mod turned;
 
 pub use canvas::{BlurredCanvas, CanvasAxis, CanvasStep, LEVEL_SLACK};
-pub use cells::PictureCells;
+pub use cells::{BlurOptions, PictureCells};
 pub use fading::{
     FadingGradient, FadingImage, ImageAlphaMask, ImageAlphaMaskWriter, ImageCutout, SilhouetteMask,
 };

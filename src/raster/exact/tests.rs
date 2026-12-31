@@ -403,3 +403,58 @@ fn a_box_holds_the_samples_right_of_its_left_edge_and_left_of_its_right_one() {
     assert!(on_sample.holds([0, 0], 0) && !on_sample.holds([0, 0], 2));
     assert!(SampleBox::ALL.holds([-1 << 20, 1 << 20], 3));
 }
+
+#[test]
+fn a_row_over_another_equals_its_pixels() {
+    for alpha in 0..=255_u8 {
+        for below in 0..=255_u8 {
+            // Also colours above their alpha, which dither makes.
+            let sources: Vec<[u8; 4]> = (0..17)
+                .map(|at| [at * 15, alpha, alpha.wrapping_add(at), alpha])
+                .collect();
+            let mut found = vec![[below, 255 - below, below / 2, below]; sources.len()];
+            let want: Vec<_> = (sources.iter().zip(&found))
+                .map(|(source, below)| over(*source, *below))
+                .collect();
+            over_row(&sources, &mut found);
+            assert_eq!(found, want, "{alpha} {below}");
+        }
+    }
+}
+
+#[test]
+fn a_row_is_dithered_and_stored_as_its_texels() {
+    let noise = noise::NoiseTile::get().unwrap();
+    let edges = [
+        0.0,
+        1e-9,
+        1.0 - 1e-6,
+        1.0 - 1.0 / 4_194_304.0,
+        1.0,
+        1.000_001,
+    ];
+    let mut offsets = vec![0.0; 1100];
+    for row in 0..200_u32 {
+        let start = row.wrapping_mul(97).wrapping_sub(5_000);
+        noise.read_row(start, row.wrapping_sub(100), &mut offsets);
+        let colors: Vec<[f32; 4]> = (0..1100_u32)
+            .map(|at| {
+                let unit = |by: u32| (at.wrapping_mul(by) % 65_537) as f32 / 65_536.0;
+                let alpha = edges.get(at as usize % 9).copied();
+                let alpha = alpha.unwrap_or(unit(7_919 + row));
+                [unit(104_729 + row), unit(31 * row + 1), alpha, alpha]
+            })
+            .collect();
+        let mut found = vec![[9; 4]; colors.len()];
+        store_dithered(&mut found, &colors, &offsets);
+        for (at, (color, found)) in (0..).zip(colors.iter().zip(&found)) {
+            let offset = noise.at(start.wrapping_add(at), row.wrapping_sub(100));
+            let want = if color[3] <= 0.0 {
+                [0; 4]
+            } else {
+                dithered(*color, offset).map(store)
+            };
+            assert_eq!(*found, want, "{color:?} {offset}");
+        }
+    }
+}

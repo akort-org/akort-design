@@ -206,7 +206,7 @@ fn a_fix_on_an_instance_is_a_statement_of_it() {
     ops.extend(corners.iter().map(|corner| op("free", corner, 8.0)));
     let plan = LintFixPlan {
         ops,
-        summary: String::new(),
+        ..LintFixPlan::default()
     };
     assert_eq!(apply_fix_plan(&mut doc, &plan), 5);
 

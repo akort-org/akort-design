@@ -40,6 +40,23 @@ pub fn dithered(color: [f32; 4], offset: f32) -> [f32; 4] {
     [red, green, blue, if is_opaque { 1.0 } else { alpha }]
 }
 
+/// `store` of `dithered` for all of a row, whose empty texels stay empty.
+#[inline(never)]
+pub fn store_dithered(out: &mut [[u8; 4]], colors: &[[f32; 4]], offsets: &[f32]) {
+    const ALPHA: u32 = 0xFF00_0000;
+    for ((out, color), offset) in out.iter_mut().zip(colors).zip(offsets) {
+        // All four channels in the same steps, which the compiler runs side by side.
+        let stored = color.map(|channel| {
+            let level = (channel + offset).abs() * STORE_LEVELS as f32;
+            (level.min(STORE_LEVELS as f32) as i32 * 255 + 2047) >> 12
+        });
+        let stored = u32::from_le_bytes(stored.map(|byte| byte as u8));
+        let is_full = color[3] >= FULL_ALPHA;
+        let stored = if is_full { stored | ALPHA } else { stored };
+        *out = if color[3] <= 0.0 { 0 } else { stored }.to_le_bytes();
+    }
+}
+
 /// S9 for an inner shadow blurred as a picture of the light, which is stored with the noise on it; the shadow is what the stored light leaves.
 ///
 /// Read from Figma's cells `in-ell` in `SHA-inner` and `ci-*-b6` in `N10-casters`, all in opaque black.
@@ -68,6 +85,24 @@ pub fn over(source: [u8; 4], destination: [u8; 4]) -> [u8; 4] {
         let backdrop = (2 * u32::from(destination[channel]) * transparency + 255) / 510;
         saturate(u32::from(source[channel]) + backdrop)
     })
+}
+
+/// `over` for all of a row, two channels at a time in the halves of a word.
+#[inline(never)]
+pub fn over_row(sources: &[[u8; 4]], destinations: &mut [[u8; 4]]) {
+    const PAIR: u32 = 0x00FF_00FF;
+    for (source, below) in sources.iter().zip(destinations) {
+        let (source, own) = (u32::from_le_bytes(*source), u32::from_le_bytes(*below));
+        let transparency = 255 - (source >> 24);
+        let pair = |source: u32, own: u32| {
+            // Whole numbers have their 255th with these two shifts, halves upwards.
+            let parts = (own & PAIR) * transparency + 0x0080_0080;
+            let sum = (source & PAIR) + (((parts + ((parts >> 8) & PAIR)) >> 8) & PAIR);
+            let over = sum & 0x0100_0100;
+            (sum | (over - (over >> 8))) & PAIR
+        };
+        *below = (pair(source, own) | (pair(source >> 8, own >> 8) << 8)).to_le_bytes();
+    }
 }
 
 /// What a pixel of a luminance mask leaves: the brightness of the premultiplied colour, times the alpha once more.

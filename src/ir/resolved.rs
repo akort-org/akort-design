@@ -387,11 +387,17 @@ impl PreparedRenderData {
 pub struct ResolvedTokens {
     pub active_modes: BTreeMap<String, String>,
     pub values: BTreeMap<String, VariableValue>,
+    /// What a theme or `--set` put in place of the authored values, by `collection.name`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub overrides: BTreeMap<String, VariableValue>,
 }
 
 impl ResolvedTokens {
     pub fn normalize(&mut self) {
         for val in self.values.values_mut() {
+            val.normalize();
+        }
+        for val in self.overrides.values_mut() {
             val.normalize();
         }
     }
@@ -518,7 +524,21 @@ pub struct LintFixOp {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct LintFixPlan {
     pub ops: Vec<LintFixOp>,
+    /// Fixes that a finding asks for but that are left to the author.
+    #[serde(default)]
+    pub skipped: Vec<LintFixSkip>,
     pub summary: String,
+}
+
+/// A token or style that `property` matches and that is not bound, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LintFixSkip {
+    pub node_id: NodeId,
+    #[serde(default)]
+    pub file: Option<String>,
+    pub property: String,
+    pub token: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

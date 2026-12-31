@@ -1,7 +1,6 @@
 //! The two directional passes of the progressive blur, row by row on several threads.
 
 use std::ops::Range;
-use std::sync::Mutex;
 
 use super::super::FigmaRounding;
 use super::plan::{BlurPlan, BoxLimits, ROW_PAD, Run, Span, quantize_shift, tap_coord};
@@ -9,45 +8,11 @@ use super::rows::{
     Light, Reaches, Texel, add_one, add_pair, divide_row, mix_rows, read_row, taps_of, weigh,
 };
 use super::{ProgressiveAxis, ProgressiveTable, div_exact};
-use crate::engine::render_pool::run_ordered;
 use crate::ir::BlurKernel;
+use crate::raster::exact::row_chunks::for_row_chunks;
 
-/// Chunks of rows per thread, since rows of a small radius take less time.
-const CHUNKS_PER_WORKER: usize = 4;
 /// Cells of a row that are blurred together, so that their sums and looks stay in the nearest cache.
 const BLOCK_CELLS: usize = 256;
-
-/// Calls `job` with chunks of the rows of `out` on up to `workers` threads; each row is written by one thread, so their number changes nothing.
-pub fn for_row_chunks<T: Send>(
-    out: &mut [T],
-    width: usize,
-    workers: usize,
-    job: impl Fn(usize, &mut [T]) + Sync,
-) {
-    if width == 0 || out.is_empty() {
-        return;
-    }
-    let cores = std::thread::available_parallelism().map_or(1, usize::from);
-    let workers = workers.min(cores).min(out.len().div_ceil(width)).max(1);
-    if workers == 1 {
-        job(0, out);
-        return;
-    }
-    let rows = out
-        .len()
-        .div_ceil(width)
-        .div_ceil(workers * CHUNKS_PER_WORKER);
-    let chunks: Vec<Mutex<&mut [T]>> = out.chunks_mut(rows * width).map(Mutex::new).collect();
-    run_ordered(
-        &chunks,
-        workers,
-        |index, chunk| {
-            let mut chunk = chunk.lock().unwrap_or_else(|held| held.into_inner());
-            job(index * rows, &mut chunk);
-        },
-        |()| false,
-    );
-}
 
 /// What one thread needs for a row of the table.
 pub(super) struct RowBuffers {

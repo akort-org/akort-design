@@ -10,6 +10,7 @@ pub mod paint_space;
 pub mod pattern;
 pub mod progressive_blur;
 mod resolve;
+mod row_chunks;
 mod sampler;
 mod store;
 pub mod tent;
@@ -23,7 +24,8 @@ pub use resolve::{
 };
 pub use sampler::sampled;
 pub use store::{
-    dithered, fade_seeded, is_shaded, luminance, masked, over, store, tinted, under_light,
+    dithered, fade_seeded, is_shaded, luminance, masked, over, over_row, store, store_dithered,
+    tinted, under_light,
 };
 
 #[cfg(test)]

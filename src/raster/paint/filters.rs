@@ -6,7 +6,7 @@ use super::fill::mixed;
 use crate::error::DesignResult;
 use crate::ir::{BlendMode, FigmaRounding};
 use crate::raster::RequestMemoryBudget;
-use crate::raster::exact::{blend, blend_layer, fade_seeded, over, store};
+use crate::raster::exact::{blend, blend_layer, fade_seeded, over, over_row, store};
 
 /// Blends `src` as a fill or a shadow, whose source is stored before it is blended.
 pub fn composite_custom_blend(
@@ -47,7 +47,7 @@ pub(crate) fn composite_layer(
 ) {
     if mode == BlendMode::PassThrough {
         let fade = store(opacity);
-        composite_pixels(dst, layer, corner, mask, Empty::Skipped, |source, below| {
+        lay_over(dst, layer, corner, mask, fade == 255, |source, below| {
             fade_seeded(over(source, below), below, fade)
         });
         return;
@@ -57,13 +57,38 @@ pub(crate) fn composite_layer(
         let stored: [u8; 256] = std::array::from_fn(|byte| {
             blend_layer(mode, [byte as u8; 4], opacity, nothing, rounding)[0]
         });
-        composite_pixels(dst, layer, corner, mask, Empty::Skipped, |source, below| {
+        let mut bytes = (0..).zip(stored);
+        let is_whole = bytes.all(|(byte, stored)| byte == usize::from(stored));
+        lay_over(dst, layer, corner, mask, is_whole, |source, below| {
             over(source.map(|byte| stored[usize::from(byte)]), below)
         });
         return;
     }
     composite_pixels(dst, layer, corner, mask, Empty::Skipped, |source, below| {
         blend_layer(mode, source, opacity, below, rounding)
+    });
+}
+
+/// `composite_pixels` for a layer that `is_whole` if `blended` is no more than `over`; runs that nothing covers in part then go by the row.
+fn lay_over(
+    dst: &mut Pixmap,
+    layer: &Pixmap,
+    corner: [i32; 2],
+    mask: Option<&Mask>,
+    is_whole: bool,
+    blended: impl Fn([u8; 4], [u8; 4]) -> [u8; 4],
+) {
+    let coverage = coverage_of(dst, mask);
+    each_run_below(dst, layer, corner, |first, run, targets| {
+        if is_empty(run) {
+            return;
+        }
+        let covered = coverage.map(|data| &data[first..first + run.len()]);
+        if is_whole && covered.is_none_or(|run| run.iter().all(|covered| *covered == 255)) {
+            over_row(run, targets);
+        } else {
+            blend_run(run, targets, covered, Empty::Skipped, &blended);
+        }
     });
 }
 
@@ -77,14 +102,12 @@ pub(crate) enum Empty {
 /// Empty pixels are left out in runs of this length, because most of a layer is empty.
 const EMPTY_RUN: usize = 16;
 
-/// Replaces every pixel under one of `src` with what `blended` gives for both, as far as `mask` covers it.
-pub(crate) fn composite_pixels(
+/// Calls `job` with runs of [`EMPTY_RUN`] pixels at most of `src` and those of `dst` below them, and where in `dst` these begin.
+fn each_run_below(
     dst: &mut Pixmap,
     src: &Pixmap,
     [offset_x, offset_y]: [i32; 2],
-    mask: Option<&Mask>,
-    empty: Empty,
-    blended: impl Fn([u8; 4], [u8; 4]) -> [u8; 4],
+    mut job: impl FnMut(usize, &[[u8; 4]], &mut [[u8; 4]]),
 ) {
     let size = |pixmap: &Pixmap| [pixmap.width() as i32, pixmap.height() as i32];
     let ([dst_w, dst_h], [src_w, src_h]) = (size(dst), size(src));
@@ -93,29 +116,63 @@ pub(crate) fn composite_pixels(
     if left >= right || top >= bottom {
         return;
     }
-    let mask = mask.filter(|mask| [mask.width() as i32, mask.height() as i32] == [dst_w, dst_h]);
-    let coverage = mask.map(Mask::data);
+    let count = (right - left) as usize;
     let sources = src.data().as_chunks::<4>().0;
     let targets = dst.data_mut().as_chunks_mut::<4>().0;
     for y in top..bottom {
         let from = ((y - offset_y) * src_w + (left - offset_x)) as usize;
-        let to = (y * dst_w + left) as usize..(y * dst_w + right) as usize;
-        let row = &sources[from..from + to.len()];
-        for (first, run) in to.step_by(EMPTY_RUN).zip(row.chunks(EMPTY_RUN)) {
-            let skips = empty == Empty::Skipped;
-            if skips && run == &[[0; 4]; EMPTY_RUN][..run.len()] {
-                continue;
-            }
-            for (at, source) in (first..).zip(run) {
-                let covered = coverage.map_or(255, |data| data[at]);
-                if covered == 0 || (skips && *source == [0; 4]) {
-                    continue;
-                }
-                let below = targets[at];
-                targets[at] = mixed(blended(*source, below), below, covered);
-            }
+        let to = (y * dst_w + left) as usize;
+        let row = sources[from..from + count].chunks(EMPTY_RUN);
+        let below = targets[to..to + count].chunks_mut(EMPTY_RUN);
+        for ((first, run), below) in (to..).step_by(EMPTY_RUN).zip(row).zip(below) {
+            job(first, run, below);
         }
     }
+}
+
+/// Replaces every pixel under one of `src` with what `blended` gives for both, as far as `mask` covers it.
+pub(crate) fn composite_pixels(
+    dst: &mut Pixmap,
+    src: &Pixmap,
+    corner: [i32; 2],
+    mask: Option<&Mask>,
+    empty: Empty,
+    blended: impl Fn([u8; 4], [u8; 4]) -> [u8; 4],
+) {
+    let coverage = coverage_of(dst, mask);
+    each_run_below(dst, src, corner, |first, run, targets| {
+        if empty == Empty::Blended || !is_empty(run) {
+            let covered = coverage.map(|data| &data[first..first + run.len()]);
+            blend_run(run, targets, covered, empty, &blended);
+        }
+    });
+}
+
+/// The bytes of a mask as large as `dst`.
+fn coverage_of<'m>(dst: &Pixmap, mask: Option<&'m Mask>) -> Option<&'m [u8]> {
+    let size = [dst.width(), dst.height()];
+    let mask = mask.filter(|mask| [mask.width(), mask.height()] == size);
+    mask.map(Mask::data)
+}
+
+fn blend_run(
+    run: &[[u8; 4]],
+    targets: &mut [[u8; 4]],
+    covered: Option<&[u8]>,
+    empty: Empty,
+    blended: impl Fn([u8; 4], [u8; 4]) -> [u8; 4],
+) {
+    for (at, (source, target)) in run.iter().zip(targets).enumerate() {
+        let covered = covered.map_or(255, |covered| covered[at]);
+        if covered == 0 || (empty == Empty::Skipped && *source == [0; 4]) {
+            continue;
+        }
+        *target = mixed(blended(*source, *target), *target, covered);
+    }
+}
+
+fn is_empty(run: &[[u8; 4]]) -> bool {
+    run == &[[0; 4]; EMPTY_RUN][..run.len()]
 }
 
 fn sliding_extrema_1d(
@@ -234,4 +291,67 @@ pub fn dilate_or_erode_alpha(
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_layer_laid_over_by_rows_equals_its_single_pixels() {
+        let noise = |at: usize| (at.wrapping_mul(2_654_435_761) >> 7) as u8;
+        let picture = |[width, height]: [u32; 2], seed: usize| {
+            let mut picture = Pixmap::new(width, height).unwrap();
+            let pixels = picture.data_mut().as_chunks_mut::<4>().0;
+            for (at, pixel) in pixels.iter_mut().enumerate() {
+                let alpha = [0, 255, noise(at + seed)][at / 23 % 3];
+                *pixel = [1, 2, 3]
+                    .map(|c| noise(at * 5 + c + seed).min(alpha))
+                    .into_iter()
+                    .chain([alpha])
+                    .collect::<Vec<_>>()
+                    .try_into()
+                    .unwrap();
+            }
+            picture
+        };
+        let below = picture([75, 40], 11);
+        let layer = picture([61, 44], 97);
+        let mut mask = Mask::new(75, 40).unwrap();
+        for (at, covered) in mask.data_mut().iter_mut().enumerate() {
+            *covered = [255, 255, noise(at), 0][at / 40 % 4];
+        }
+        let rounding = FigmaRounding::Export;
+        for mode in [BlendMode::PassThrough, BlendMode::Normal] {
+            for opacity in [1.0, 0.999, 0.4, 0.0] {
+                for corner in [[0, 0], [-7, 5], [30, -9], [200, 0]] {
+                    for mask in [None, Some(&mask)] {
+                        let (mut found, mut want) = (below.clone(), below.clone());
+                        composite_layer(
+                            &mut found,
+                            &layer,
+                            corner,
+                            (opacity, mode, rounding),
+                            mask,
+                        );
+                        composite_pixels(
+                            &mut want,
+                            &layer,
+                            corner,
+                            mask,
+                            Empty::Skipped,
+                            |source, below| {
+                                if mode == BlendMode::Normal {
+                                    blend_layer(mode, source, opacity, below, rounding)
+                                } else {
+                                    fade_seeded(over(source, below), below, store(opacity))
+                                }
+                            },
+                        );
+                        assert!(found.data() == want.data(), "{mode:?} {opacity} {corner:?}");
+                    }
+                }
+            }
+        }
+    }
 }

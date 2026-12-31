@@ -479,6 +479,8 @@ At most 16 textures are drawn per node.
 
 Glass refracts whatever is behind the node, so give the node a transparent fill and place something under it.
 
+On an `ellipse`, `polygon`, `star`, `vector`, or `boolean`, the light follows the outline from both sides, so a narrow shape shows a hard line down its middle, as it does in Figma. For a smooth thin bar, use a `rect` with a `radius` and leave `bevel` at 0.
+
 Glass isn't drawn on `text`, `text-path`, `icon`, or `line`. It is preserved in the `.fig`, and `check` warns with `glass-not-drawn` and `render` with `GlassNotDrawn`. Put the glass on a frame or shape behind the layer instead.
 
 SVG export doesn't support glass, noise, texture, or background blur, and warns when it leaves them out.

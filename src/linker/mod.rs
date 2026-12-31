@@ -18,11 +18,14 @@ pub use graph::{
     load_project_graph_with_budget, load_project_graph_with_limits, validate_folder_dag_edge,
     validate_module_contents, validate_rel_module_path,
 };
+pub(crate) use link::{
+    AliasTables, alias_tables, empty_slot_anchors, resolve_style_ref, resolve_token_ref,
+    strip_collection_prefix,
+};
 pub use link::{
     BuildCacheKeyInput, LinkedProject, build_cache_key_for_project, compute_build_cache_key,
     link_project, link_project_with_limits,
 };
-pub(crate) use link::{empty_slot_anchors, strip_collection_prefix};
 pub use manifest::{
     LoadedManifest, MANIFEST_FILE, PRESERVATION_SIDECAR_PATH, PeekedManifestSnapshot,
     estimate_sidecar_json_parse_peak_bytes, load_manifest_or_fallback, load_preservation_sidecar,

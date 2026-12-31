@@ -5,12 +5,13 @@ use super::reference::evaluate_texel;
 use super::rows::{Light, READS, divide_row, mix_rows, read_row};
 use super::*;
 use crate::raster::exact::FigmaRounding::{self, Export, Plugin};
+use crate::raster::exact::row_chunks::most_threads_of;
 use crate::raster::exact::sampled;
 
 type Texel = [u8; 4];
 
 /// xorshift64*, so that a failing case comes back.
-struct Random(u64);
+pub(in crate::raster::exact) struct Random(pub u64);
 
 impl Random {
     fn next(&mut self) -> u64 {
@@ -20,20 +21,20 @@ impl Random {
         self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
     }
 
-    fn below(&mut self, end: u64) -> u64 {
+    pub(in crate::raster::exact) fn below(&mut self, end: u64) -> u64 {
         (self.next() >> 16) % end
     }
 
-    fn unit(&mut self) -> f64 {
+    pub(in crate::raster::exact) fn unit(&mut self) -> f64 {
         self.below(1 << 24) as f64 / f64::from(1 << 24)
     }
 
-    fn pick<T: Copy>(&mut self, all: &[T]) -> T {
+    pub(in crate::raster::exact) fn pick<T: Copy>(&mut self, all: &[T]) -> T {
         all[self.below(all.len() as u64) as usize]
     }
 
     /// Premultiplied noise with flat and empty blocks, as designs have them.
-    fn picture(&mut self, [width, height]: [usize; 2]) -> Vec<Texel> {
+    pub(in crate::raster::exact) fn picture(&mut self, [width, height]: [usize; 2]) -> Vec<Texel> {
         let blocks: Vec<Texel> = (0..16)
             .map(|_| {
                 let alpha = self.pick(&[0, 0, 255, 255, self.0 as u8]);
@@ -226,6 +227,7 @@ impl Case {
 
 fn check(seed: u64, count: usize, longest: u64) {
     let mut random = Random(seed);
+    let mut most_threads = 0;
     for number in 0..count {
         let case = Case::random(&mut random, longest);
         let src = random.picture(case.table.size);
@@ -242,8 +244,12 @@ fn check(seed: u64, count: usize, longest: u64) {
             let plan = case.plan(limits, true);
             let one = case.fast(&src, &plan.clone().on_workers(1), limits, pass);
             for workers in [2, 7, MAX_BLUR_WORKERS] {
-                let many = case.fast(&src, &plan.clone().on_workers(workers), limits, pass);
-                assert!(many == one, "{workers} threads, {name}");
+                let threads = most_threads_of(|| {
+                    let many = case.fast(&src, &plan.clone().on_workers(workers), limits, pass);
+                    assert!(many == one, "{workers} threads, {name}");
+                });
+                assert!(threads > 0, "{workers} threads, {name}");
+                most_threads = most_threads.max(threads);
             }
             let texels: Vec<Texel> = src.iter().copied().cycle().take(48 * 48).collect();
             let sharp = SharpPicture {
@@ -261,6 +267,7 @@ fn check(seed: u64, count: usize, longest: u64) {
         let bound = BlurPlan::estimate_bytes(&case.axis, &case.axes).unwrap();
         assert!(plan.heap_bytes() <= bound, "bytes, {name}");
     }
+    assert!(most_threads >= 2, "{most_threads}");
 }
 
 #[test]

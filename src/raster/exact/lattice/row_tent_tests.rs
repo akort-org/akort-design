@@ -77,21 +77,32 @@ fn whole_rows_give_the_bytes_of_single_cells() {
         for size in sizes {
             let cells = PictureCells::from_raw(size, random.picture(size));
             let want = cells.clone().blurred_by_cells(lattice, is_opaque, mode);
-            for (workers, most) in [1, 3, 16].into_iter().zip(&mut most_threads) {
-                let threads = most_threads_of(|| {
-                    let tent = RowTent::new(&lattice.tent(), mode);
-                    let all = size.map(all_cells);
-                    let weights = [Weights::Same(1.0); 2];
-                    let blur = || cells.clone().blurred_by(&tent, all, is_opaque, weights);
-                    let found = on_workers(workers, blur);
-                    assert!(
-                        found.cells() == want.cells(),
-                        "{lattice:?} {mode:?} {is_opaque} {size:?} {workers}"
-                    );
-                });
-                let has_rows = size[0] > 0 && size[1] > 1;
-                assert_eq!(threads > 0, workers > 1 && has_rows, "{size:?} {workers}");
-                *most = threads.max(*most);
+            let modes: &[bool] = if is_opaque { &[true, false] } else { &[false] };
+            for &cache_products in modes {
+                for (workers, most) in [1, 3, 16].into_iter().zip(&mut most_threads) {
+                    let threads = most_threads_of(|| {
+                        let tent = RowTent::new(&lattice.tent(), mode);
+                        let all = size.map(all_cells);
+                        let weights = [Weights::Same(1.0); 2];
+                        let opts = BlurOptions {
+                            max_workers: workers,
+                            cache_products,
+                        };
+                        let blur = || {
+                            cells
+                                .clone()
+                                .blurred_by(&tent, all, is_opaque, weights, opts)
+                        };
+                        let found = on_workers(workers, blur);
+                        assert!(
+                            found.cells() == want.cells(),
+                            "{lattice:?} {mode:?} {is_opaque} cache={cache_products} {size:?} {workers}"
+                        );
+                    });
+                    let has_rows = size[0] > 0 && size[1] > 1;
+                    assert_eq!(threads > 0, workers > 1 && has_rows, "{size:?} {workers}");
+                    *most = threads.max(*most);
+                }
             }
         }
     }
@@ -111,10 +122,29 @@ fn a_large_table_goes_to_several_threads_by_itself() {
         let threads = most_threads_of(|| {
             let tent = RowTent::new(&lattice.tent(), Export);
             let weights = [Weights::Same(1.0); 2];
-            let found = (cells.clone()).blurred_by(&tent, size.map(all_cells), is_opaque, weights);
+            let found = (cells.clone()).blurred_by(
+                &tent,
+                size.map(all_cells),
+                is_opaque,
+                weights,
+                BlurOptions::full(is_opaque),
+            );
             assert!(found.cells() == want.cells(), "{is_opaque}");
         });
         assert!(threads >= 2, "{threads}");
+        let single_threads = most_threads_of(|| {
+            let tent = RowTent::new(&lattice.tent(), Export);
+            let weights = [Weights::Same(1.0); 2];
+            let found = (cells.clone()).blurred_by(
+                &tent,
+                size.map(all_cells),
+                is_opaque,
+                weights,
+                BlurOptions::SINGLE,
+            );
+            assert!(found.cells() == want.cells(), "single {is_opaque}");
+        });
+        assert_eq!(single_threads, 0, "max_workers=1 must stay on one thread");
     }
 }
 
@@ -253,7 +283,13 @@ fn looks_at_disc(radius: f64) -> (usize, usize) {
     let tent = RowTent::new(&tent, Export);
     let whole = [SIDE; 2].map(all_cells);
     on_workers(1, || {
-        cells.blurred_by(&tent, whole, false, [Weights::Same(1.0); 2])
+        cells.blurred_by(
+            &tent,
+            whole,
+            false,
+            [Weights::Same(1.0); 2],
+            BlurOptions::SINGLE,
+        )
     });
     (LOOKS.get(), all)
 }

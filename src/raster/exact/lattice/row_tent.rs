@@ -83,6 +83,14 @@ pub(super) enum Weights<'w> {
     Cells(&'w [f32]),
 }
 
+/// How `across` reads alpha-weighted or plain cells.
+#[derive(Clone, Copy)]
+pub(super) enum AcrossSource<'p> {
+    Plain,
+    Products(&'p [Product]),
+    WeighedOnTheFly,
+}
+
 /// Which cells of a table are blurred, and how.
 #[derive(Clone, Copy)]
 pub(super) struct Blur<'b> {
@@ -143,11 +151,22 @@ fn bytes_of<T>(count: usize) -> usize {
     count.saturating_mul(size_of::<T>())
 }
 
-/// Heap bytes at most of a tent that reaches so far and of the threads of one pass over a table.
-pub(super) fn scratch_bytes([width, height]: [usize; 2], reach: usize, is_weighed: bool) -> usize {
+/// Most workers a pass over `size` cells with `reach` would use.
+pub(super) fn max_workers_for([width, height]: [usize; 2], reach: usize) -> usize {
     let taps = reach.div_ceil(2);
-    let workers = workers_for(width.saturating_mul(height), 2 * taps + 1).min(height);
-    let row = AlongBuffers::bytes(width, 2 * taps).max(AcrossBuffers::bytes(width, is_weighed));
+    workers_for(width.saturating_mul(height), 2 * taps + 1).min(height)
+}
+
+/// Heap bytes at most of a tent that reaches so far and of up to `max_workers` threads of one pass over a table.
+pub(super) fn scratch_bytes_for(
+    [width, height]: [usize; 2],
+    reach: usize,
+    has_products: bool,
+    max_workers: usize,
+) -> usize {
+    let taps = reach.div_ceil(2);
+    let workers = max_workers_for([width, height], reach).min(max_workers);
+    let row = AlongBuffers::bytes(width, 2 * taps).max(AcrossBuffers::bytes(width, has_products));
     // A `Vec` that is collected has room for 4.
     let tent = bytes_of::<Tap>(taps.max(4)).saturating_add(bytes_of::<Look>(taps.max(4)));
     workers.saturating_mul(row).saturating_add(tent)
@@ -255,10 +274,17 @@ impl RowTent {
         heap_bytes(&self.looks)
     }
 
-    /// Blurs along the rows of `cells`.
-    pub(super) fn along(&self, cells: &[Pixel], blur: Blur<'_>, out: &mut [Pixel]) {
+    /// Blurs along the rows of `cells`, using at most `max_workers` threads.
+    pub(super) fn along(
+        &self,
+        cells: &[Pixel],
+        blur: Blur<'_>,
+        max_workers: usize,
+        out: &mut [Pixel],
+    ) {
         let (width, reach) = (blur.width, self.reach);
-        for_row_chunks(out, width, self.workers(cells.len()), |first, out| {
+        let workers = self.workers(cells.len()).min(max_workers.max(1));
+        for_row_chunks(out, width, workers, |first, out| {
             let AlongBuffers { mut line, mut flat } = AlongBuffers::new(width, reach);
             for (y, out) in (first..).zip(out.chunks_exact_mut(width)) {
                 out.fill([0; 4]);
@@ -285,12 +311,13 @@ impl RowTent {
         });
     }
 
-    /// Blurs across the rows of `cells`; with their `products`, the alpha of each says what its colour weighs.
+    /// Blurs across the rows of `cells`, using at most `max_workers` threads; `source` chooses plain, precomputed products, or on-the-fly alpha weighting.
     pub(super) fn across(
         &self,
         cells: &[Pixel],
-        products: Option<&[Product]>,
+        source: AcrossSource<'_>,
         blur: Blur<'_>,
+        max_workers: usize,
         out: &mut [Pixel],
     ) {
         let (width, reach) = (blur.width, self.reach as isize);
@@ -300,14 +327,18 @@ impl RowTent {
         let height = cells.len() / width;
         let is_held = |y: usize| y < height && blur.held.is_none_or(|held| held[y]);
         let wanted: usize = blur.wanted[1].iter().map(Range::len).sum();
-        let workers = self.workers(wanted.saturating_mul(width));
+        let workers = self
+            .workers(wanted.saturating_mul(width))
+            .min(max_workers.max(1));
+        let is_weighed = !matches!(source, AcrossSource::Plain);
+        let has_products = matches!(source, AcrossSource::Products(_));
         for_row_chunks(out, width, workers, |first, out| {
             let AcrossBuffers {
                 nothing,
                 no_product,
                 mut equal,
                 mut flat,
-            } = AcrossBuffers::new(width, products.is_some());
+            } = AcrossBuffers::new(width, has_products);
             // What lies beside the table is empty.
             let place = |y: isize| usize::try_from(y).ok().filter(|y| is_held(*y));
             let row = |y: isize| place(y).map_or(&nothing[..], |y| &cells[y * width..][..width]);
@@ -330,20 +361,24 @@ impl RowTent {
                 for columns in blur.wanted[0] {
                     flat_columns(&equal, columns, 2 * self.reach, &mut flat);
                     for run in &flat {
-                        self.fill_flat(run.clone(), |x| own[x], weights, products.is_some(), out);
+                        self.fill_flat(run.clone(), |x| own[x], weights, is_weighed, out);
                     }
-                    each_gap(columns, &flat, |cells| match products {
-                        None => {
+                    each_gap(columns, &flat, |cells| match source {
+                        AcrossSource::Plain => {
                             let look = |from: usize, away: isize| &row(at + away)[from..];
                             self.blur_cells(cells, look, weights, out);
                         }
-                        Some(products) => {
+                        AcrossSource::Products(products) => {
                             let look = |from: usize, away: isize| {
                                 let row = place(at + away)
                                     .map_or(&no_product[..], |y| &products[y * width..][..width]);
                                 &row[from..]
                             };
                             self.blur_cells(cells, look, weights, out);
+                        }
+                        AcrossSource::WeighedOnTheFly => {
+                            let look = |from: usize, away: isize| &row(at + away)[from..];
+                            self.blur_cells_weighed(cells, look, weights, out);
                         }
                     });
                 }
@@ -401,6 +436,39 @@ impl RowTent {
         weights: Weights<'_>,
         out: &mut [Pixel],
     ) {
+        self.blur_blocks(cells, weights, out, |start, sums| {
+            let look = |away: isize| look(start, away);
+            match self.mode {
+                FigmaRounding::Export => self.sum::<C, Export>(sums, look),
+                FigmaRounding::Plugin => self.sum::<C, Plugin>(sums, look),
+            }
+        });
+    }
+
+    /// Like [`Self::blur_cells`], computing alpha-weighted products on the fly without a precomputed table.
+    fn blur_cells_weighed<'c>(
+        &self,
+        cells: Range<usize>,
+        look: impl Fn(usize, isize) -> &'c [Pixel],
+        weights: Weights<'_>,
+        out: &mut [Pixel],
+    ) {
+        self.blur_blocks(cells, weights, out, |start, sums| {
+            let look = |away: isize| look(start, away);
+            match self.mode {
+                FigmaRounding::Export => self.sum_weighed::<Export>(sums, look),
+                FigmaRounding::Plugin => self.sum_weighed::<Plugin>(sums, look),
+            }
+        });
+    }
+
+    fn blur_blocks(
+        &self,
+        cells: Range<usize>,
+        weights: Weights<'_>,
+        out: &mut [Pixel],
+        mut sum_block: impl FnMut(usize, &mut [Light]),
+    ) {
         let mut sums = [[0.0; 4]; BLOCK_CELLS];
         let mut divisors = [1.0; BLOCK_CELLS];
         for start in cells.clone().step_by(BLOCK_CELLS) {
@@ -408,11 +476,7 @@ impl RowTent {
             let out = &mut out[start..end];
             let sums = &mut sums[..out.len()];
             let divisors = &mut divisors[..out.len()];
-            let look = |away: isize| look(start, away);
-            match self.mode {
-                FigmaRounding::Export => self.sum::<C, Export>(sums, look),
-                FigmaRounding::Plugin => self.sum::<C, Plugin>(sums, look),
-            }
+            sum_block(start, sums);
             match weights {
                 Weights::Same(weight) => divisors.fill(weight),
                 Weights::Cells(weights) => divisors.copy_from_slice(&weights[start..end]),
@@ -450,6 +514,22 @@ impl RowTent {
             add_looks::<C, R>(sums, sides, *share, *weight);
         }
     }
+
+    /// Bit-identical to [`Self::sum`] on `Product`, computing each cell's product on the fly.
+    fn sum_weighed<'c, R: Reader>(&self, sums: &mut [Light], look: impl Fn(isize) -> &'c [Pixel]) {
+        #[cfg(test)]
+        LOOKS.set(LOOKS.get() + sums.len() * (2 * self.looks.len() + 1));
+        begin_weighed::<R>(sums, look(0), self.middle);
+        for Look {
+            near,
+            share,
+            weight,
+        } in &self.looks
+        {
+            let sides = [-near, -near - 1, *near, near + 1].map(&look);
+            add_looks_weighed::<R>(sums, sides, *share, *weight);
+        }
+    }
 }
 
 // These two are not inlined: only as arguments are their slices known not to overlap, which lets them run on four lanes.
@@ -480,6 +560,35 @@ fn add_looks<C: Channel, R: Reader>(
         let after = C::look(after[at], far_after[at], kept, share);
         let sum = sums[at] + R::unit(u32::from(before)) * weight;
         sums[at] = sum + R::unit(u32::from(after)) * weight;
+    }
+}
+
+#[inline(never)]
+fn begin_weighed<R: Reader>(sums: &mut [Light], cells: &[Pixel], weight: f32) {
+    for (sum, cell) in sums.iter_mut().zip(cells) {
+        for (sum, ch) in sum.iter_mut().zip(product(cell)) {
+            let read = u16::look(ch, ch, SHARE_ONE as u16, 0);
+            *sum = R::unit(u32::from(read)) * weight;
+        }
+    }
+}
+
+#[inline(never)]
+fn add_looks_weighed<R: Reader>(sums: &mut [Light], sides: [&[Pixel]; 4], share: u16, weight: f32) {
+    let count = sums.len();
+    let [before, far_before, after, far_after] = sides.map(|cells| &cells[..count]);
+    let kept = SHARE_ONE as u16 - share;
+    for at in 0..count {
+        let pb = product(&before[at]);
+        let pfb = product(&far_before[at]);
+        let pa = product(&after[at]);
+        let pfa = product(&far_after[at]);
+        for ch in 0..4 {
+            let before = u16::look(pb[ch], pfb[ch], kept, share);
+            let after = u16::look(pa[ch], pfa[ch], kept, share);
+            let sum = sums[at][ch] + R::unit(u32::from(before)) * weight;
+            sums[at][ch] = sum + R::unit(u32::from(after)) * weight;
+        }
     }
 }
 

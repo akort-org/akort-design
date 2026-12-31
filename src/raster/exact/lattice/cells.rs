@@ -6,17 +6,40 @@ use std::slice::from_ref;
 use super::canvas::divided;
 use super::picture::FAR;
 use super::row_tent::{
-    Blur, Product, RowTent, Weights, most_ranges, products_of, read_cells, scratch_bytes,
+    AcrossSource, Blur, Product, RowTent, Weights, max_workers_for, most_ranges, products_of,
+    read_cells, scratch_bytes_for,
 };
 use super::{
     CanvasStep, CellArea, FigmaRounding, Lattice, PASS_COUNT, PictureAxis, PicturePart, SHARE_ONE,
     Tent,
 };
+use crate::raster::exact::progressive_blur::MAX_BLUR_WORKERS;
 use crate::raster::exact::progressive_blur::rows::{Light, mix_rows, read_pairs};
 use crate::raster::exact::sampler::{half_float, linear_read, sampled};
 use crate::raster::exact::store::{STORE_LEVELS, store_level};
 
 type Pixel = [u8; 4];
+
+/// Worker limit and alpha-product table choice for a lattice blur pass.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlurOptions {
+    pub max_workers: usize,
+    pub cache_products: bool,
+}
+
+impl BlurOptions {
+    pub const SINGLE: Self = Self {
+        max_workers: 1,
+        cache_products: false,
+    };
+
+    pub const fn full(is_opaque: bool) -> Self {
+        Self {
+            max_workers: MAX_BLUR_WORKERS,
+            cache_products: is_opaque,
+        }
+    }
+}
 
 /// The cells of one pass in the table of two axes.
 #[derive(Debug, Clone)]
@@ -58,10 +81,30 @@ impl PictureCells {
             .saturating_add(blur)
     }
 
+    /// Most workers a blur pass over `size` cells with `lattice` would use.
+    pub fn max_blur_workers(size: [usize; 2], lattice: Lattice) -> usize {
+        max_workers_for(size, lattice.reach())
+    }
+
     /// Heap bytes at most that a blur of so many columns and rows works in, beside the cells themselves.
     pub fn blur_bytes(size: [usize; 2], lattice: Lattice, is_opaque: bool) -> usize {
+        Self::blur_bytes_for(size, lattice, is_opaque, BlurOptions::full(is_opaque))
+    }
+
+    /// Like [`Self::blur_bytes`], bounded to `options.max_workers` and optional `Product` table caching.
+    pub fn blur_bytes_for(
+        size: [usize; 2],
+        lattice: Lattice,
+        is_opaque: bool,
+        options: BlurOptions,
+    ) -> usize {
         let [across, down] = size;
-        let products = if is_opaque { size_of::<Product>() } else { 0 };
+        let has_products = is_opaque && options.cache_products;
+        let products = if has_products {
+            size_of::<Product>()
+        } else {
+            0
+        };
         let tables = across
             .saturating_mul(down)
             .saturating_mul(size_of::<Pixel>() + products);
@@ -73,7 +116,12 @@ impl PictureCells {
         tables
             .saturating_add(lines)
             .saturating_add(ranges.saturating_mul(size_of::<Range<usize>>()))
-            .saturating_add(scratch_bytes(size, lattice.reach(), is_opaque))
+            .saturating_add(scratch_bytes_for(
+                size,
+                lattice.reach(),
+                has_products,
+                options.max_workers.max(1),
+            ))
     }
 
     pub fn empty(axes: &[PictureAxis; 2]) -> Self {
@@ -167,9 +215,27 @@ impl PictureCells {
         is_opaque: bool,
         mode: FigmaRounding,
     ) -> Self {
+        self.blurred_with(
+            lattice,
+            steps,
+            is_opaque,
+            mode,
+            BlurOptions::full(is_opaque),
+        )
+    }
+
+    /// Like [`Self::blurred`], bounded by `options`.
+    pub fn blurred_with(
+        self,
+        lattice: Lattice,
+        steps: [&[CanvasStep]; 2],
+        is_opaque: bool,
+        mode: FigmaRounding,
+        options: BlurOptions,
+    ) -> Self {
         let tent = RowTent::new(&lattice.tent(), mode);
         let weights = [Weights::Same(1.0); 2];
-        self.blurred_by(&tent, steps.map(read_cells), is_opaque, weights)
+        self.blurred_by(&tent, steps.map(read_cells), is_opaque, weights, options)
     }
 
     /// The same with what the cells along each axis weigh, unless they are `is_opaque`.
@@ -179,6 +245,7 @@ impl PictureCells {
         [columns, rows]: [Vec<Range<usize>>; 2],
         is_opaque: bool,
         weights: [Weights<'_>; 2],
+        options: BlurOptions,
     ) -> Self {
         let [width, height] = self.size;
         let [first, second] = if is_opaque {
@@ -194,15 +261,21 @@ impl PictureCells {
             held: None,
             weights: first,
         };
+        let max_workers = options.max_workers.max(1);
         let mut half = vec![[0; 4]; self.cells.len()];
-        tent.along(&self.cells, along, &mut half);
-        let products = is_opaque.then(|| products_of(&half));
+        tent.along(&self.cells, along, max_workers, &mut half);
+        let products = (is_opaque && options.cache_products).then(|| products_of(&half));
+        let source = match products.as_deref() {
+            Some(products) => AcrossSource::Products(products),
+            None if is_opaque => AcrossSource::WeighedOnTheFly,
+            None => AcrossSource::Plain,
+        };
         let across = Blur {
             wanted: [&columns, &rows],
             weights: second,
             ..along
         };
-        tent.across(&half, products.as_deref(), across, &mut self.cells);
+        tent.across(&half, source, across, max_workers, &mut self.cells);
         self
     }
 
@@ -216,8 +289,32 @@ impl PictureCells {
         pass: usize,
         mode: FigmaRounding,
     ) -> Self {
+        self.boxed_with(
+            lattice,
+            beyond,
+            places,
+            steps,
+            pass,
+            mode,
+            BlurOptions::full(false),
+        )
+    }
+
+    /// Like [`Self::boxed`], bounded by `options`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn boxed_with(
+        self,
+        lattice: Lattice,
+        beyond: Option<&Self>,
+        places: &[Vec<[i32; PASS_COUNT]>; 2],
+        steps: [&[CanvasStep]; 2],
+        pass: usize,
+        mode: FigmaRounding,
+        options: BlurOptions,
+    ) -> Self {
         let tent = lattice.tent();
         let row_tent = RowTent::new(&tent, mode);
+        let max_workers = options.max_workers.max(1);
         let [columns, rows] = places;
         let shown = steps.map(read_cells);
         let along_rows = BoxedPass {
@@ -236,7 +333,7 @@ impl PictureCells {
         let beside: Vec<Range<usize>> = beside.collect();
         let all_rows = 0..rows.len();
         let wanted = [beside.as_slice(), from_ref(&all_rows)];
-        let across = along_rows.blurred(&tent, &row_tent, wanted, mode);
+        let across = along_rows.blurred(&tent, &row_tent, wanted, max_workers, mode);
         drop(self);
         let along_columns = BoxedPass {
             source: &across,
@@ -246,10 +343,10 @@ impl PictureCells {
             others: columns,
             pass,
         };
-        along_columns.blurred(&tent, &row_tent, [&shown[0], &shown[1]], mode)
+        along_columns.blurred(&tent, &row_tent, [&shown[0], &shown[1]], max_workers, mode)
     }
 
-    /// Reads a row of canvas texels between the cells, premultiplied and in units, and returns which of them may show something; `out` holds nothing else. `mixed` is as wide as the table.
+    /// Reads a row (or contiguous span) of canvas texels between the cells, premultiplied and in units, and returns which of them may show something; `out` holds nothing else. `mixed` is as wide as the table.
     pub fn read_row(
         &self,
         out: &mut [Light],
@@ -258,14 +355,26 @@ impl PictureCells {
         pass: usize,
         mode: FigmaRounding,
     ) -> Range<usize> {
-        let width = self.size[0];
-        let (near, next) = self.cells[row.low as usize * width..][..2 * width].split_at(width);
-        mix_rows(mixed, near, next, row.shares[pass]);
-        let is_seen = |cell: &[u16; 4]| *cell != [0; 4];
-        let Some(first) = mixed.iter().position(is_seen) else {
+        let Some((first_col, last_col)) = columns.first().zip(columns.last()) else {
             return 0..0;
         };
-        let last = mixed.iter().rposition(is_seen).unwrap_or(first);
+        let c_start = first_col.low as usize;
+        let c_end = last_col.low as usize + 2;
+        let width = self.size[0];
+        let (near, next) = self.cells[row.low as usize * width..][..2 * width].split_at(width);
+        let span = &mut mixed[c_start..c_end];
+        mix_rows(
+            span,
+            &near[c_start..c_end],
+            &next[c_start..c_end],
+            row.shares[pass],
+        );
+        let is_seen = |cell: &[u16; 4]| *cell != [0; 4];
+        let Some(first) = span.iter().position(is_seen) else {
+            return 0..0;
+        };
+        let last = span.iter().rposition(is_seen).unwrap_or(first);
+        let (first, last) = (c_start + first, c_start + last);
         // Later texels read later cells.
         let start = columns.partition_point(|step| (step.low as usize) + 1 < first);
         let end = columns.partition_point(|step| step.low as usize <= last);
@@ -281,7 +390,6 @@ impl PictureCells {
     }
 
     /// What a canvas texel interpolates between its cells, premultiplied and in units.
-    #[cfg(test)]
     pub fn evaluate(&self, [x, y]: [&CanvasStep; 2], pass: usize, mode: FigmaRounding) -> [f32; 4] {
         let at = y.low as usize * self.size[0] + x.low as usize;
         let (above, below) = (&self.cells[at..], &self.cells[at + self.size[0]..]);
@@ -366,6 +474,7 @@ impl BoxedPass<'_> {
         tent: &Tent,
         rows: &RowTent,
         wanted: [&[Range<usize>]; 2],
+        max_workers: usize,
         mode: FigmaRounding,
     ) -> PictureCells {
         let mut out = PictureCells {
@@ -380,9 +489,15 @@ impl BoxedPass<'_> {
             weights: Weights::Cells(&weights),
         };
         if self.axis == 0 {
-            rows.along(&self.source.cells, blur, &mut out.cells);
+            rows.along(&self.source.cells, blur, max_workers, &mut out.cells);
         } else {
-            rows.across(&self.source.cells, None, blur, &mut out.cells);
+            rows.across(
+                &self.source.cells,
+                AcrossSource::Plain,
+                blur,
+                max_workers,
+                &mut out.cells,
+            );
         }
         let [lines, others] = [wanted[self.axis], wanted[1 - self.axis]];
         for other in others.iter().cloned().flatten() {
@@ -688,28 +803,45 @@ mod tests {
                         let lines = BoxLines::new(&tent, places, 0);
                         heap_bytes(&lines.held) + heap_bytes(&lines.weights)
                     });
-                    let workers = rows.workers(table).min(size[1]);
+                    let natural_workers = rows.workers(table).min(size[1]);
                     for is_opaque in [false, true] {
-                        let along = AlongBuffers::new(size[0], 2 * tent.taps.len()).heap_bytes();
-                        let across = AcrossBuffers::new(size[0], is_opaque).heap_bytes();
-                        let products = if is_opaque { size_of::<Product>() } else { 0 };
-                        let used = table * (size_of::<Pixel>() + products)
-                            + 2 * ranges[0]
-                            + ranges[1]
-                            + lines[0].max(lines[1])
-                            + heap_bytes(&tent.taps)
-                            + rows.heap_bytes()
-                            + workers * along.max(across);
-                        let bound = PictureCells::blur_bytes(size, lattice, is_opaque);
-                        assert!(
-                            used <= bound,
-                            "{used} > {bound}: {kernel:?} {radius} {size:?}"
-                        );
-                        // What it may hold too much is small beside the tables or a few KiB.
-                        assert!(
-                            bound <= used + used / 4 + (8 << 10),
-                            "{bound} for {used}, {size:?}"
-                        );
+                        let modes: &[bool] = if is_opaque { &[true, false] } else { &[false] };
+                        for &cache_products in modes {
+                            let has_products = is_opaque && cache_products;
+                            let along =
+                                AlongBuffers::new(size[0], 2 * tent.taps.len()).heap_bytes();
+                            let across = AcrossBuffers::new(size[0], has_products).heap_bytes();
+                            let products = if has_products {
+                                size_of::<Product>()
+                            } else {
+                                0
+                            };
+                            for max_workers in 1..=MAX_BLUR_WORKERS {
+                                let workers = natural_workers.min(max_workers);
+                                let used = table * (size_of::<Pixel>() + products)
+                                    + 2 * ranges[0]
+                                    + ranges[1]
+                                    + lines[0].max(lines[1])
+                                    + heap_bytes(&tent.taps)
+                                    + rows.heap_bytes()
+                                    + workers * along.max(across);
+                                let opts = BlurOptions {
+                                    max_workers,
+                                    cache_products,
+                                };
+                                let bound =
+                                    PictureCells::blur_bytes_for(size, lattice, is_opaque, opts);
+                                assert!(
+                                    used <= bound,
+                                    "{used} > {bound}: {kernel:?} {radius} {size:?} w={max_workers} cache={cache_products}"
+                                );
+                                // What it may hold too much is small beside the tables or a few KiB.
+                                assert!(
+                                    bound <= used + used / 4 + (8 << 10),
+                                    "{bound} for {used}, {size:?} w={max_workers} cache={cache_products}"
+                                );
+                            }
+                        }
                     }
                 }
             }

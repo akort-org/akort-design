@@ -4,8 +4,8 @@ use std::ops::Range;
 
 use super::row_tent::{RowTent, Weights, read_cells};
 use super::{
-    FigmaRounding, Lattice, PASS_COUNT, PictureCells, SAMPLE_OFFSETS_SIXTEENTHS, SHARE_ONE,
-    TilePart, TilePartSpan, TurnedAxes,
+    BlurOptions, FigmaRounding, Lattice, PASS_COUNT, PictureCells, SAMPLE_OFFSETS_SIXTEENTHS,
+    SHARE_ONE, TilePart, TilePartSpan, TurnedAxes,
 };
 use crate::raster::exact::store::{STORE_LEVELS, store, store_level};
 
@@ -251,9 +251,28 @@ impl BlurredCanvas {
     /// Of some passes; the cells of the others say nothing. `texel` is the canvas at the texel of a column and a row that the axes read; if it `is_opaque`, its alpha is what weighs.
     pub fn new(
         lattice: Lattice,
+        axes: [&CanvasAxis; 2],
+        is_opaque: bool,
+        samples: (Range<usize>, FigmaRounding),
+        texel: impl Fn(i32, i32) -> Pixel,
+    ) -> Self {
+        Self::new_with(
+            lattice,
+            axes,
+            is_opaque,
+            samples,
+            BlurOptions::full(is_opaque),
+            texel,
+        )
+    }
+
+    /// Like [`Self::new`], bounded by `options`.
+    pub fn new_with(
+        lattice: Lattice,
         [across, down]: [&CanvasAxis; 2],
         is_opaque: bool,
         (passes, mode): (Range<usize>, FigmaRounding),
+        options: BlurOptions,
         texel: impl Fn(i32, i32) -> Pixel,
     ) -> Self {
         let tent = RowTent::new(&lattice.tent(), mode);
@@ -266,6 +285,7 @@ impl BlurredCanvas {
                 [across, down].map(|axis| read_cells(&axis.steps)),
                 is_opaque,
                 [Weights::Cells(&weights[0]), Weights::Cells(&weights[1])],
+                options,
             )
         });
         Self {

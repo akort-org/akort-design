@@ -23,7 +23,7 @@ mod silhouette;
 mod turned;
 
 pub use canvas::{BlurredCanvas, CanvasAxis, CanvasStep, LEVEL_SLACK};
-pub use cells::PictureCells;
+pub use cells::{BlurOptions, PictureCells};
 pub use fading::{
     FadingGradient, FadingImage, ImageAlphaMask, ImageAlphaMaskWriter, ImageCutout, SilhouetteMask,
 };

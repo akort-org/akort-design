@@ -14,7 +14,8 @@ use crate::raster::cpu::{CpuTinySkiaBackend, ReplayView};
 use crate::raster::display_list::{Backdrop, Cut, DisplayList, PathData, Reach};
 use crate::raster::effects::CanvasPage;
 use crate::raster::exact::lattice::{
-    BlurredCanvas, CanvasAxis, Lattice, PictureAxis, PictureCells, TilePartSpan, TurnedAxes, Wanted,
+    BlurOptions, BlurredCanvas, CanvasAxis, Lattice, PictureAxis, PictureCells, TilePartSpan,
+    TurnedAxes, Wanted,
 };
 use crate::raster::exact::{PASS_COUNT, over};
 use crate::raster::layer_bounds::Toucher;
@@ -352,8 +353,8 @@ impl CpuTinySkiaBackend<'_> {
             .checked_mul(cell_bytes)
             .ok_or_else(|| self.budget_overflow_err())?;
         let out_res = self.try_reserve_evicting(out_bytes)?;
-        let work_bytes = if pass_count == 0 {
-            0
+        let _turned_res = if pass_count == 0 {
+            None
         } else if let Some(turned) = redrawn.turned_axes {
             let size = axes.each_ref().map(|a| a.cells);
             let staging = turned
@@ -366,13 +367,12 @@ impl CpuTinySkiaBackend<'_> {
                 .and_then(|n| n.checked_mul(size_of::<TilePartSpan>()))
                 .ok_or_else(|| self.budget_overflow_err())?;
             // Peak live tables: up to (pass_count - 1) completed in `blurred` + 2 active (source + pass1, or pass1 + out).
-            cell_bytes
+            let work_bytes = cell_bytes
                 .checked_add(staging)
                 .and_then(|b| b.checked_add(spans))
-                .ok_or_else(|| self.budget_overflow_err())?
+                .ok_or_else(|| self.budget_overflow_err())?;
+            Some(self.try_reserve_evicting(work_bytes)?)
         } else {
-            let beyond_bytes = if has_beyond { cell_bytes } else { 0 };
-            let size = axes.each_ref().map(|axis| axis.cells as usize);
             let places_bytes = if need_places {
                 (axes[0].cells as usize)
                     .checked_add(axes[1].cells as usize)
@@ -381,12 +381,9 @@ impl CpuTinySkiaBackend<'_> {
             } else {
                 0
             };
-            beyond_bytes
-                .checked_add(PictureCells::blur_bytes(size, ground, !need_places))
-                .and_then(|b| b.checked_add(places_bytes))
-                .ok_or_else(|| self.budget_overflow_err())?
+            Some(self.try_reserve_evicting(places_bytes)?)
         };
-        let _work_res = self.try_reserve_evicting(work_bytes)?;
+        let size = axes.each_ref().map(|axis| axis.cells as usize);
         let places =
             need_places.then(|| [0, 1].map(|axis: usize| axes[axis].places(redrawn.edges[axis])));
         let mut blurred = Vec::with_capacity(pass_count);
@@ -398,6 +395,7 @@ impl CpuTinySkiaBackend<'_> {
             let below = &redrawn.backdrop.below;
             let mut cells = self.backdrop_cells(clip, below, &axes, (view, pass), kept)?;
             if let Some(list) = &redrawn.backdrop.inside {
+                let _inside_res = self.try_reserve_evicting(cell_bytes)?;
                 let kept = Kept {
                     wanted,
                     below: Some(&cells),
@@ -409,26 +407,39 @@ impl CpuTinySkiaBackend<'_> {
                 continue;
             }
             let Some(places) = places.as_ref() else {
-                blurred.push(cells.blurred(ground, steps_of(&axes), true, self.rounding));
+                let (blur_opts, _blur_res) = self.reserve_blur_work(size, ground, true)?;
+                blurred.push(cells.blurred_with(
+                    ground,
+                    steps_of(&axes),
+                    true,
+                    self.rounding,
+                    blur_opts,
+                ));
                 continue;
             };
-            let beyond = if has_beyond {
+            let (beyond, _beyond_res) = if has_beyond {
+                let res = self.try_reserve_evicting(cell_bytes)?;
                 let kept = Kept {
                     wanted: Wanted::Beside(edges),
                     below: None,
                 };
                 let list = &redrawn.backdrop.beyond;
-                Some(self.backdrop_cells(None, list, &axes_of(inside), (view, pass), kept)?)
+                (
+                    Some(self.backdrop_cells(None, list, &axes_of(inside), (view, pass), kept)?),
+                    Some(res),
+                )
             } else {
-                None
+                (None, None)
             };
-            blurred.push(cells.boxed(
+            let (blur_opts, _blur_res) = self.reserve_blur_work(size, ground, false)?;
+            blurred.push(cells.boxed_with(
                 ground,
                 beyond.as_ref(),
                 places,
                 steps_of(&axes),
                 pass,
                 self.rounding,
+                blur_opts,
             ));
         }
         let has_holes = match redrawn.turned_axes {
@@ -527,17 +538,23 @@ impl CpuTinySkiaBackend<'_> {
         }
         let retained_bytes = BlurredCanvas::retained_bytes(axes.each_ref())
             .ok_or_else(|| self.budget_overflow_err())?;
-        let total_bytes = match turned_axes {
-            Some(turned) => BlurredCanvas::turned_bytes(axes.each_ref(), &turned, lattice)
-                .ok_or_else(|| self.budget_overflow_err())?,
-            None => BlurredCanvas::bytes(axes.each_ref(), lattice),
-        };
         let retained_res = self.try_reserve_evicting(retained_bytes)?;
-        let _work_res = self.try_reserve_evicting(total_bytes.saturating_sub(retained_bytes))?;
+        let is_opaque = page.is_weighed_by_alpha();
+        let (blur_opts, _work_res) = match turned_axes {
+            Some(turned) => {
+                let total_bytes = BlurredCanvas::turned_bytes(axes.each_ref(), &turned, lattice)
+                    .ok_or_else(|| self.budget_overflow_err())?;
+                let res = self.try_reserve_evicting(total_bytes.saturating_sub(retained_bytes))?;
+                (BlurOptions::SINGLE, res)
+            }
+            None => {
+                let size = axes.each_ref().map(|axis| axis.samples.len());
+                self.reserve_blur_work(size, lattice, is_opaque)?
+            }
+        };
         let corner = view.frame.texel();
         let data = pixels.data().as_chunks::<4>().0;
         let samples = (self.passes.range(), self.rounding);
-        let is_opaque = page.is_weighed_by_alpha();
         let read_texel = |x: i32, y: i32| {
             let [x, y] = [x - corner[0], y - corner[1]].map(|at| at as usize);
             data[y * size[0] as usize + x]
@@ -551,7 +568,14 @@ impl CpuTinySkiaBackend<'_> {
                 samples,
                 read_texel,
             ),
-            None => BlurredCanvas::new(lattice, axes.each_ref(), is_opaque, samples, read_texel),
+            None => BlurredCanvas::new_with(
+                lattice,
+                axes.each_ref(),
+                is_opaque,
+                samples,
+                blur_opts,
+                read_texel,
+            ),
         };
         Ok(Some((BlurredCells::Canvas(axes, blurred), retained_res)))
     }

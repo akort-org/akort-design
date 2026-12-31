@@ -3,13 +3,12 @@
 use super::resolve_occ::{resolve_occurrence, resolve_occurrence_node};
 use super::style_map::is_auto_layout;
 use super::transforms::{is_resized, sanitize_coord, sanitize_non_neg};
-use crate::ir::binding::{BindingField, binding_covers_field, effective_binding};
+use crate::ir::binding::{BindingField, binding_covers_field};
 use crate::ir::{
     AkDesignDocument, Constraints, NodeId, NodeKind, NodeRecord, OccurrenceId, ResolvedView,
-    SizingMode, VariableValue, normalize_f32,
+    SizingMode, normalize_f32,
 };
 use crate::layout::bounds::{build_local_transform2d, transform_point_2d, transformed_rect_aabb};
-use crate::variables::resolve::resolve_occurrence_token_ref;
 
 /// Entries of a rotation below this are zero, and factors this close (relatively) are equal.
 const TURN_EPSILON: f32 = 1e-4;
@@ -112,37 +111,22 @@ fn reference_size(
     };
     let authored = [authored_node.width, authored_node.height].map(sanitize_non_neg);
     let effective = [shown.effective_node.width, shown.effective_node.height];
-    let active_modes = if !resolved.active_modes.is_empty() {
-        &resolved.active_modes
-    } else {
-        &resolved.tokens.active_modes
-    };
-    let authored_bound = |field: BindingField| -> Option<f32> {
-        let token_ref = effective_binding(&authored_node.variable_bindings.fields, field)?;
-        match resolve_occurrence_token_ref(
-            doc,
-            occ_id,
-            &resolved.instances,
-            active_modes,
-            token_ref,
-        ) {
-            Ok(VariableValue::Float(value)) => {
-                let bound = sanitize_non_neg(value);
-                (bound > 0.0).then_some(bound)
-            }
-            _ => None,
-        }
-    };
-    let fields = [BindingField::Width, BindingField::Height];
+    let authored_bound = resolved
+        .bindings
+        .authored_sizes
+        .get(occ_id)
+        .copied()
+        .unwrap_or([None; 2]);
     [0, 1].map(|axis| {
         if authored[axis] > 0.0 {
             authored[axis]
-        } else if effective[axis] > 0.0 {
-            authored_bound(fields[axis]).unwrap_or(0.0)
-        } else if effective_binding(&shown.effective_node.variable_bindings.fields, fields[axis])
-            != effective_binding(&authored_node.variable_bindings.fields, fields[axis])
+        } else if let Some(bound) = authored_bound[axis]
+            .map(sanitize_non_neg)
+            .filter(|&v| v > 0.0)
         {
-            authored_bound(fields[axis]).unwrap_or(own[axis])
+            bound
+        } else if effective[axis] > 0.0 {
+            0.0
         } else {
             // Nothing but a variable states this side, so the operands were placed at its value.
             own[axis]

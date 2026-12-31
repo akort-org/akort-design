@@ -89,25 +89,6 @@ pub fn resolve_token_ref(
     Ok(value)
 }
 
-pub(crate) fn resolve_occurrence_token_ref(
-    doc: &AkDesignDocument,
-    occ_id: &OccurrenceId,
-    instances: &BTreeMap<OccurrenceId, ExpandedInstance>,
-    active_modes: &BTreeMap<String, String>,
-    raw_ref: &str,
-) -> DesignResult<VariableValue> {
-    let overlay = (!active_modes.is_empty()).then(|| ThemeOverlay {
-        active_modes: active_modes.clone(),
-        ..ThemeOverlay::default()
-    });
-    let ctx = ResolveCtx::new(doc, overlay.as_ref())?;
-    let parent_map = build_parent_map(doc);
-    let modes =
-        effective_modes_for_occurrence(doc, occ_id, instances, overlay.as_ref(), &parent_map)?;
-    let (_, value) = ctx.resolve_token_ref_str(raw_ref, &modes)?;
-    Ok(value)
-}
-
 pub fn resolve_shared_style(
     doc: &AkDesignDocument,
     style_name: &str,
@@ -375,6 +356,7 @@ fn resolve_view_bindings_inner(
 
     let mut node_values = BTreeMap::new();
     let mut resolved_styles = BTreeMap::new();
+    let mut authored_sizes = BTreeMap::new();
     let mut used_tokens = BTreeSet::new();
     let mut used_styles = BTreeSet::new();
     for (occ_id, inst) in instances {
@@ -398,6 +380,11 @@ fn resolve_view_bindings_inner(
         if !style_snaps.is_empty() {
             resolved_styles.insert(occ_id.clone(), style_snaps);
         }
+        if let Some(sizes) =
+            resolve_authored_size(&ctx, inst, &occ_modes, &mut used_tokens, &mut sink)?
+        {
+            authored_sizes.insert(occ_id.clone(), sizes);
+        }
     }
     diagnostics.extend(paint_opacity_ignored_diagnostic(
         instances,
@@ -417,6 +404,7 @@ fn resolve_view_bindings_inner(
     let mut resolved_bindings = ResolvedBindings {
         node_values,
         resolved_styles,
+        authored_sizes,
     };
     resolved_bindings.normalize();
     Ok((
@@ -424,6 +412,49 @@ fn resolve_view_bindings_inner(
         resolved_bindings,
         dedup_diagnostics(diagnostics),
     ))
+}
+
+fn resolve_authored_size(
+    ctx: &ResolveCtx<'_>,
+    inst: &ExpandedInstance,
+    occ_modes: &BTreeMap<String, String>,
+    used_tokens: &mut BTreeSet<String>,
+    sink: &mut DiagSink<'_>,
+) -> DesignResult<Option<[Option<f32>; 2]>> {
+    if !matches!(
+        inst.effective_node.kind,
+        NodeKind::BooleanOperation | NodeKind::Group
+    ) {
+        return Ok(None);
+    }
+    let Some(authored) = ctx.doc.nodes.get(&inst.source_node_id) else {
+        return Ok(None);
+    };
+    let mut sizes = [None; 2];
+    for (axis, field) in [BindingField::Width, BindingField::Height]
+        .into_iter()
+        .enumerate()
+    {
+        let Some(authored_ref) = effective_binding(&authored.variable_bindings.fields, field)
+        else {
+            continue;
+        };
+        if effective_binding(&inst.effective_node.variable_bindings.fields, field)
+            == Some(authored_ref)
+        {
+            continue;
+        }
+        if let Some(found) = ctx.resolve_token_or_stored(authored_ref, occ_modes, Some(sink))? {
+            used_tokens.insert(found.canonical);
+            if let VariableValue::Float(value) = found.value
+                && value.is_finite()
+                && value > 0.0
+            {
+                sizes[axis] = Some(value);
+            }
+        }
+    }
+    Ok(sizes.iter().any(Option::is_some).then_some(sizes))
 }
 
 pub fn resolve_document_bindings(
@@ -521,6 +552,7 @@ pub fn resolve_document_bindings_with_limits(
     let mut resolved_bindings = ResolvedBindings {
         node_values,
         resolved_styles,
+        authored_sizes: BTreeMap::new(),
     };
     resolved_bindings.normalize();
     Ok((resolved_tokens, resolved_bindings))

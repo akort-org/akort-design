@@ -53,6 +53,7 @@ fn has_occurrence_entry(resolved: &ResolvedView, occ: &OccurrenceId) -> bool {
         || resolved.layout.contains_key(occ)
         || resolved.bindings.node_values.contains_key(occ)
         || resolved.bindings.resolved_styles.contains_key(occ)
+        || resolved.bindings.authored_sizes.contains_key(occ)
         || resolved.world_transforms.contains_key(occ)
 }
 

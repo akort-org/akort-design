@@ -342,6 +342,9 @@ fn reach(
     bindings: &ResolvedBindings,
 ) -> DesignResult<Reach> {
     let base = &view.bindings;
+    if base.authored_sizes != bindings.authored_sizes {
+        return Ok(Reach::Layout);
+    }
     let occurrences: BTreeSet<&OccurrenceId> = base
         .node_values
         .keys()

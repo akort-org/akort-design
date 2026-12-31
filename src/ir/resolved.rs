@@ -433,6 +433,9 @@ pub struct ResolvedBindings {
     pub node_values: BTreeMap<OccurrenceId, BTreeMap<String, VariableValue>>,
     #[serde(default)]
     pub resolved_styles: BTreeMap<OccurrenceId, BTreeMap<String, ResolvedStyleSnapshot>>,
+    /// Authored width/height token values of booleans or groups whose effective node dropped or replaced that binding.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub authored_sizes: BTreeMap<OccurrenceId, [Option<f32>; 2]>,
 }
 
 impl ResolvedBindings {
@@ -445,6 +448,11 @@ impl ResolvedBindings {
         for styles in self.resolved_styles.values_mut() {
             for style in styles.values_mut() {
                 style.normalize();
+            }
+        }
+        for sizes in self.authored_sizes.values_mut() {
+            for side in sizes.iter_mut().flatten() {
+                *side = normalize_f32(*side);
             }
         }
     }

@@ -334,7 +334,9 @@ fn page_of_root<'a>(doc: &'a AkDesignDocument, id: &NodeId) -> Option<(&'a NodeI
 }
 
 fn bindings_are_empty(bindings: &ResolvedBindings) -> bool {
-    bindings.node_values.is_empty() && bindings.resolved_styles.is_empty()
+    bindings.node_values.is_empty()
+        && bindings.resolved_styles.is_empty()
+        && bindings.authored_sizes.is_empty()
 }
 
 /// Layout and recording ask whether the document binds anything at all, so a scope that binds nothing

@@ -306,6 +306,30 @@ fn another_mode_switches_the_whole_view_and_leaves_no_trace() {
 }
 
 #[test]
+fn a_mode_that_changes_only_an_overridden_boolean_nominal_relayouts() {
+    let source = r#"design "D" version=1 {
+  tokens "Size" modes=[wide, compact] default=wide {
+    number nominal = 160 compact=20
+  }
+  component "Badge" id="badge" w=100 h=40 {
+    boolean "Shape" id="shape" op=union w=$nominal h=40 fill=#111111 {
+      rect "Part" id="part" w=40 h=40
+    }
+  }
+  artboard "Screen" id="screen" w=400 h=200 fill=#ffffff {
+    instance "Chip" id="chip" component="badge" x=0 y=0 w=100 h=40 {
+      override "shape" size=[100, 40]
+    }
+    text "Label" id="label" x=120 y=10 size=14 color=#222222
+  }
+}
+"#;
+    let (found, work) = linted(source, &[]);
+    assert_eq!(work, [1, 1]);
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
 fn scoped_lint_reports_fallback_even_when_outside_node_pins_that_mode() {
     let tokens = "tokens \"Theme\" modes=[light, dark] default=light {
     color ink = #111111

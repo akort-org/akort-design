@@ -97,6 +97,7 @@ fn assert_part_of(whole: &ResolvedView, scoped: &ResolvedView, roots: &[&str], c
     same_part!(world_transforms);
     same_part!(bindings.node_values);
     same_part!(bindings.resolved_styles);
+    same_part!(bindings.authored_sizes);
     assert_eq!(scoped.tokens, whole.tokens, "{context}");
     assert_eq!(
         bindings_are_empty(&scoped.bindings),

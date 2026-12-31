@@ -9,11 +9,12 @@ use akort_design::ir::{
     ThemeOverlay, VariableCollection, VariableDef, VariableMode, VariableType, VariableValue,
 };
 use akort_design::layout::TaffyLayoutEngine;
-use akort_design::limits::RequestMemoryBudget;
-use akort_design::scene::expand_scene;
+use akort_design::limits::{DesignLimits, RequestMemoryBudget};
+use akort_design::scene::{expand_scene, expand_scene_with_limits};
 use akort_design::split_io::compute_baseline_digests;
 use akort_design::text_icons::CosmicTextShaper;
 use akort_design::traits::LayoutEngine;
+use akort_design::variables::resolve::resolve_view_bindings_with_diagnostics;
 use akort_design::variables::resolve_view_bindings;
 
 use crate::common::{MockTextShaper, make_doc, make_frame, make_rect};
@@ -401,6 +402,13 @@ fn a_size_override_on_a_bound_boolean_scales_from_its_authored_binding_per_mode(
     let wide_map = layout_with_bindings(&doc, Some(&wide));
     assert_box(&wide_map, "inst/bool/leaf", (0.0, 0.0, 25.0, 20.0));
 
+    let token_overridden = ThemeOverlay {
+        token_overrides: BTreeMap::from([("size.nominal".to_owned(), VariableValue::Float(200.0))]),
+        ..Default::default()
+    };
+    let overridden_map = layout_with_bindings(&doc, Some(&token_overridden));
+    assert_box(&overridden_map, "inst/bool/leaf", (0.0, 0.0, 20.0, 20.0));
+
     let mut pinned = doc.clone();
     pinned
         .nodes
@@ -456,18 +464,121 @@ fn a_size_override_on_a_bound_boolean_scales_from_its_authored_binding_per_mode(
     let both_map = layout_with_bindings(&both, None);
     assert_box(&both_map, "inst/bool/leaf", (0.0, 0.0, 50.0, 30.0));
 
-    // When the authored binding cannot resolve, fall back to operand extent.
-    let mut unresolved = doc;
-    let ubool = unresolved
+    // Unknown named refs fail resolution; dangling wire GUIDs report a diagnostic and fall back to extent.
+    let mut missing = doc.clone();
+    missing
         .nodes
         .get_mut(&NodeId::new("bool"))
-        .expect("bool");
-    ubool
+        .expect("bool")
         .variable_bindings
         .fields
         .insert("width".to_owned(), "$size.missing".to_owned());
-    let unresolved_map = layout_with_bindings(&unresolved, None);
-    assert_box(&unresolved_map, "inst/bool/leaf", (0.0, 0.0, 100.0, 20.0));
+    let page = NodeId::new("page-1");
+    let missing_instances = expand_scene(&missing, &page).expect("expand missing");
+    assert!(resolve_view_bindings(&missing, &missing_instances, None).is_err());
+
+    let mut dangling = doc;
+    dangling
+        .nodes
+        .get_mut(&NodeId::new("bool"))
+        .expect("bool")
+        .variable_bindings
+        .fields
+        .insert("width".to_owned(), "$99:1".to_owned());
+    let dangling_instances = expand_scene(&dangling, &page).expect("expand dangling");
+    let (tokens, bindings, diagnostics) =
+        resolve_view_bindings_with_diagnostics(&dangling, &dangling_instances, None)
+            .expect("dangling guid reports diagnostic");
+    assert!(
+        diagnostics
+            .iter()
+            .any(|diag| diag.code == "UnresolvedVariableBinding"),
+        "{diagnostics:?}"
+    );
+    let dangling_view = ResolvedView {
+        active_modes: tokens.active_modes.clone(),
+        tokens,
+        bindings,
+        instances: dangling_instances,
+        ..Default::default()
+    };
+    let dangling_map = TaffyLayoutEngine
+        .compute_layout(&dangling, &page, &dangling_view, &MockTextShaper)
+        .expect("layout dangling");
+    assert_box(&dangling_map, "inst/bool/leaf", (0.0, 0.0, 100.0, 20.0));
+}
+
+#[test]
+fn five_thousand_overridden_bound_booleans_lay_out_without_quadratic_blowup() {
+    // N = 5,000 instances overriding a bound boolean would do O(N^2) work if reference_size rebuilt doc maps per occurrence.
+    const COUNT: usize = 5_000;
+    let mut comp = make_frame("comp", 0.0, 0.0, 80.0, 40.0, vec!["bool"]);
+    comp.kind = NodeKind::Component;
+    let mut boolean = container(
+        "bool",
+        NodeKind::BooleanOperation,
+        [0.0, 0.0, 0.0, 40.0],
+        vec!["leaf"],
+    );
+    boolean
+        .variable_bindings
+        .fields
+        .insert("width".to_owned(), "$size.nominal".to_owned());
+    let leaf = make_rect("leaf", 0.0, 0.0, 40.0, 20.0);
+
+    let mut roots = Vec::with_capacity(COUNT);
+    let mut nodes = Vec::with_capacity(COUNT + 3);
+    nodes.push(comp);
+    nodes.push(boolean);
+    nodes.push(leaf);
+    for i in 0..COUNT {
+        let id = format!("inst_{i}");
+        roots.push(id.clone());
+        let mut inst = instance_of_comp(0.0, (i as f32) * 40.0, 100.0, 40.0);
+        inst.id = NodeId::new(&id);
+        inst.instance_overrides = vec![InstanceOverride {
+            target_path: "bool".to_owned(),
+            value: OverrideValue::Size {
+                width: 100.0,
+                height: 40.0,
+            },
+        }];
+        nodes.push(inst);
+    }
+    let root_refs: Vec<&str> = roots.iter().map(String::as_str).collect();
+    let mut doc = make_doc(root_refs, nodes);
+    doc.collections.insert(
+        "size".to_owned(),
+        size_collection(&[("nominal", 80.0, 160.0)]),
+    );
+
+    let started = std::time::Instant::now();
+    let page = NodeId::new("page-1");
+    let limits = DesignLimits::large_file();
+    let instances = expand_scene_with_limits(&doc, &page, &limits).expect("expand scene succeeds");
+    let (tokens, bindings) =
+        resolve_view_bindings(&doc, &instances, None).expect("resolve bindings succeeds");
+    let resolved = ResolvedView {
+        active_modes: tokens.active_modes.clone(),
+        tokens,
+        bindings,
+        instances,
+        ..Default::default()
+    };
+    let map = TaffyLayoutEngine
+        .compute_layout_with_limits(&doc, &page, &resolved, &MockTextShaper, &limits)
+        .expect("layout succeeds");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "5,000 overridden bound booleans took {elapsed:?}"
+    );
+    assert_box(&map, "inst_0/bool/leaf", (0.0, 0.0, 50.0, 20.0));
+    assert_box(
+        &map,
+        &format!("inst_{}/bool/leaf", COUNT - 1),
+        (0.0, ((COUNT - 1) as f32) * 40.0, 50.0, 20.0),
+    );
 }
 
 #[test]

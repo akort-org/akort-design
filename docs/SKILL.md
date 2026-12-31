@@ -156,4 +156,4 @@ There is no editing tool. Edit the `.akd` file, then run `check`.
 
 ## 8. Changing akort-design itself
 
-Read the Rust source only when you are changing the engine itself. Follow the repository's hardening rules, and build with `forge`, not `cargo`.
+Read the Rust source only when you are changing the engine itself. Follow the repository's hardening rules, and build with plain `cargo`, not `forge`. `cargo` runs through `mbx` on this machine: one shared place for all build folders (`target` in a worktree is a link into it), one cache, clean-up by itself. So never set `CARGO_TARGET_DIR`, and run `mbx clean` in a worktree you are done with.

@@ -1,7 +1,7 @@
 %global cargo_install_lib 0
 
 Name:           akort-design
-Version:        1.5.0
+Version:        1.5.1
 Release:        1%{?dist}
 Summary:        Pure-Rust headless UI design engine, .fig codec, linter, and MCP server
 

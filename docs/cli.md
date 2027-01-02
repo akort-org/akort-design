@@ -16,7 +16,7 @@ Global flags can appear before or after the command name.
 | `--json` | Print the result as JSON on stdout. Errors are written to stderr as `{"error":{"code","message"}}`. |
 | `--large-file` | Raise the limits: 100,000 nodes instead of 5,000, and 256 MB per project instead of 32 MB. |
 | `-h`, `--help`, `help [command]` | Show general help, or help for `build`, `render`, `inspect-at`, `diff`, `parity`, `icons`, `docs`, or `vcs`. |
-| `-V`, `--version` | Print the version, such as `akort-design 1.5.0`. |
+| `-V`, `--version` | Print the version, such as `akort-design 1.5.1`. |
 
 - Long flags accept `--flag value` or `--flag=value`. Short flags accept only `-o value`.
 - Without `--root`, relative paths use the current directory as the root. An absolute path uses the nearest parent directory that contains an `akdesign.toml`, or the file's own directory if there is none.

@@ -1,6 +1,6 @@
 # The .akd language
 
-This reference covers version 1.5.0. An `.akd` file is a static description of a design, with no expressions or loops. All keywords are lowercase: there is no `Canvas`, `Rect`, or `BooleanOp`.
+This reference covers version 1.5.1. An `.akd` file is a static description of a design, with no expressions or loops. All keywords are lowercase: there is no `Canvas`, `Rect`, or `BooleanOp`.
 
 In the tables, a name in parentheses, such as `row` (`horizontal`), is an alias you can use instead. Names labeled CSS or Figma are for comparison only and are errors in a file.
 
